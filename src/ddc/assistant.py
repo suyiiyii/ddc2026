@@ -46,6 +46,7 @@ def main(argv=None) -> int:
     ap.add_argument("--backend", choices=["sim", "real"], default="sim")
     ap.add_argument("--detector", choices=["vlm", "color"], default="vlm")
     ap.add_argument("-c", "--command", action="append", default=[], help="utterance to run (repeatable)")
+    ap.add_argument("-w", "--wav", action="append", default=[], type=Path, help="16 kHz mono WAV to transcribe as a command")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--text", action="store_true", help="read commands from stdin")
     mode.add_argument("--voice", action="store_true", help="push-to-talk microphone input")
@@ -73,13 +74,26 @@ def main(argv=None) -> int:
 
         def utterances():
             yield from args.command
+            for path in args.wav:
+                import wave
+
+                from .voice import transcribe
+
+                with wave.open(str(path)) as w:
+                    text = transcribe(w.readframes(w.getnframes()), w.getframerate())
+                print(f"(听到: {text})")
+                yield text
             if args.text:
                 for line in sys.stdin:
                     if line.strip():
                         yield line.strip()
             elif args.voice:
                 while True:
-                    text = listen()
+                    try:
+                        text = listen()
+                    except RuntimeError as e:  # mic or network hiccup: report and keep listening
+                        print(f"(语音出错: {e})")
+                        continue
                     if text:
                         yield text
 
