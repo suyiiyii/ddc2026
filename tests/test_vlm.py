@@ -67,3 +67,24 @@ def test_bbox_only_locate_matches_ground_truth(world, name, colour):
     obj = next(o for o in world.cfg.objects if o.name == name)
     np.testing.assert_allclose(loc.position[:2], T[:2, 3], atol=0.008)
     assert abs(loc.top_z - (T[2, 3] + obj.half_height)) < 0.005
+
+
+def test_bbox_locate_ignores_neighbour_in_box(world):
+    """A box around the red block that also clips the (taller) arm must still give the red block."""
+    from ddc import robot
+    from ddc.geometry import invert, make_transform, top_down_rotation
+
+    world.settle(0.3)
+    red = world.object_pose("red_block")[:3, 3]
+    # Park the gripper 6 cm beside the red block, low: inside a padded box around it in the image.
+    T = make_transform(top_down_rotation(0.0), (red[0] - 0.06, red[1], 0.10)) @ invert(robot.T_FLANGE_TCP)
+    assert world.arm.move_p(T)
+    cam = world.cameras["overhead"]
+    frame = cam.read()
+    det = ColorDetector().detect(frame.rgb, "red")[0]
+    x0, y0, x1, y1 = det.bbox
+    pad = 3 * (x1 - x0) // 2
+    loose = dataclasses.replace(det, mask=None, bbox=(x0 - pad, y0 - pad, x1 + pad, y1 + pad))
+    loc = locate(loose, frame, cam.true_pose())
+    np.testing.assert_allclose(loc.position[:2], red[:2], atol=0.01)
+    assert abs(loc.top_z - 0.04) < 0.006

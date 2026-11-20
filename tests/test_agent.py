@@ -1,0 +1,114 @@
+"""Agent tool loop with a scripted LLM on the sim backend (deterministic; no network)."""
+
+import json
+
+import numpy as np
+import pytest
+
+from ddc import poses, robot
+from ddc.agent import LLM, Agent, tool_schemas
+from ddc.perception import ColorDetector
+from ddc.skills import Skills
+
+
+def call(name, cid="c1", **args):
+    return {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+
+
+class Script:
+    """Transport returning queued assistant messages; keeps every request for assertions."""
+
+    def __init__(self, *messages):
+        self.queue = list(messages)
+        self.requests = []
+
+    def __call__(self, url, headers, body, timeout):
+        self.requests.append(json.loads(json.dumps(body)))
+        return {"choices": [{"message": self.queue.pop(0)}]}
+
+
+@pytest.fixture
+def make_agent(world, tmp_path):
+    world.settle(0.3)
+    cam = world.cameras["overhead"]
+    skills = Skills(world.arm, cam, cam.true_pose(), ColorDetector(), wrist=world.cameras["wrist"], poses=poses.load(tmp_path / "none.json"))
+
+    def make(script, **kw):
+        return Agent(skills, LLM("http://llm.invalid/v1", "k", "m", transport=script), photo_dir=tmp_path / "photos", **kw)
+
+    return make
+
+
+def tool_results(script):
+    return [json.loads(m["content"]) for m in script.requests[-1]["messages"] if m["role"] == "tool"]
+
+
+def test_point_flow(world, make_agent):
+    s = Script({"tool_calls": [call("point", query="红色方块")]}, {"content": "在这儿，我正指着它。"})
+    agent = make_agent(s)
+    assert agent.handle("红色方块在哪？指给我看") == "在这儿，我正指着它。"
+    assert tool_results(s) == [{"ok": True}]
+    tip = world.arm.flange_pose() @ robot.T_FLANGE_TCP
+    np.testing.assert_allclose(tip[:2, 3], world.object_pose("red_block")[:2, 3], atol=0.01)
+    req = s.requests[0]
+    assert req["messages"][0]["role"] == "system" and req["tools"] == tool_schemas()
+
+
+def test_pick_hand_over_then_recall(world, make_agent):
+    s = Script(
+        {"tool_calls": [call("pick", query="黄色方块")]},
+        {"tool_calls": [call("hand_over", cid="c2")]},
+        {"content": "给你。"},
+        {"tool_calls": [call("recall", question="黄色方块去哪了")]},
+        {"content": "刚才递给你了。"},
+    )
+    agent = make_agent(s)
+    assert agent.handle("把黄色方块递给我") == "给你。"
+    assert [e.action for e in agent.log] == ["pick", "hand_over"] and all(e.ok for e in agent.log)
+    agent.handle("黄色方块去哪了？")
+    mem = tool_results(s)[0]
+    assert any("hand_over 黄色方块 成功" in line for line in mem["robot_log"])
+    # The second turn carries the first turn's text, not its tool chatter.
+    roles = [m["role"] for m in s.requests[-2]["messages"]]
+    assert roles[:4] == ["system", "user", "assistant", "user"]
+
+
+def test_pick_then_put_back(world, make_agent):
+    p0 = world.object_pose("green_block")[:3, 3].copy()
+    s = Script({"tool_calls": [call("pick", query="绿色"), call("put_back", cid="c2")]}, {"content": "放回去了。"})
+    make_agent(s).handle("拿起绿色的再放回去")
+    assert [r["ok"] for r in tool_results(s)] == [True, True]
+    world.settle(0.5)
+    np.testing.assert_allclose(world.object_pose("green_block")[:2, 3], p0[:2], atol=0.01)
+
+
+def test_failures_are_reported_not_raised(make_agent):
+    s = Script(
+        {"tool_calls": [call("point", query="紫色茶壶"), call("hand_over", cid="c2"), call("fly", cid="c3"), call("pick", cid="c4", bogus="x")]},
+        {"content": "没找到紫色茶壶。"},
+    )
+    make_agent(s).handle("指一下紫色茶壶")
+    results = tool_results(s)
+    assert [r["ok"] for r in results] == [False] * 4
+    assert "没有" in results[0]["error"] and "unknown tool" in results[2]["error"] and "bad arguments" in results[3]["error"]
+
+
+def test_photo_saved(make_agent, tmp_path):
+    s = Script({"tool_calls": [call("photo", query="蓝色圆柱")]}, {"content": "拍好了。"})
+    make_agent(s).handle("给蓝色圆柱拍张照")
+    res = tool_results(s)[0]
+    assert res["ok"] and (tmp_path / "photos").exists() and res["saved"].endswith(".jpg")
+
+
+def test_step_limit(make_agent):
+    s = Script(*[{"tool_calls": [call("go_home", cid=f"c{i}")]} for i in range(3)])
+    assert "步数" in make_agent(s, max_steps=3).handle("一直回家")
+
+
+def test_memory_hook_errors_are_contained(make_agent):
+    def broken(q):
+        raise ConnectionError("alldayrec down")
+
+    s = Script({"tool_calls": [call("recall", question="进度")]}, {"content": "记录暂时查不到。"})
+    make_agent(s, memory=broken).handle("进度到哪了")
+    assert "alldayrec down" in tool_results(s)[0]["conversation_error"]

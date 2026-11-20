@@ -59,12 +59,18 @@ class Skills:
         self.detector = detector
         self.ws = workspace or Workspace()
         self.wrist = wrist
-        self.poses = poses or {"ready": robot.READY_JOINTS}
+        self.poses = poses or {"ready": robot.READY_JOINTS, "park": np.zeros(6)}
         self.holding = False
 
     # -- perception ------------------------------------------------------------------------------
-    def find(self, query: str) -> FindResult | None:
-        """Best match for ``query`` in the overhead view, localised in the base frame."""
+    def find(self, query: str, park: bool = True) -> FindResult | None:
+        """Best match for ``query`` in the overhead view, localised in the base frame.
+
+        Parks the arm out of the camera's view first: with only a box from a VLM, arm pixels inside
+        the box would otherwise be taken for the object.
+        """
+        if park and "park" in self.poses and np.max(np.abs(self.arm.joint_angles() - self.poses["park"])) > 0.05:
+            self.go_pose("park")
         frame = self.overhead.read()
         for det in self.detector.detect(frame.rgb, query):
             loc = locate(det, frame, self.T_base_overhead)

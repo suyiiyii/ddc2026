@@ -1,0 +1,226 @@
+"""The workbench assistant: an LLM with tool calls over ``Skills``.
+
+One ``handle(utterance)`` call runs the tool loop and returns a short Chinese reply for TTS. The LLM
+is any OpenAI-compatible /chat/completions endpoint with function calling (``DDC_LLM_*``, falling
+back to ``DDC_VLM_*``); tests inject a scripted transport.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from .perception import Located
+from .skills import Skills
+from .vlm import Transport, _http_post
+
+SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，队友用语音和你说话。
+你能用工具在桌面上找东西、用夹爪指给人看、用腕部相机拍特写、抓起来递给人、放回原处，还能查队友刚才的对话记录。
+规则：
+- 涉及桌上物体时必须调用工具，不要凭空回答位置。工具参数里用简短的中文描述物体（颜色、形状、用途），例如"红色方块""螺丝刀"。
+- 一次只处理用户这句话要求的事；需要几步就依次调用几个工具。
+- 工具失败时如实告诉用户原因，不要编造成功。
+- 回复会被语音播报：一到两句中文，口语化，不要列表、不要 markdown、不要报坐标数字。"""
+
+TOOLS = [
+    ("find", "在工作台上找某个物体，返回是否找到、位置和大小。只看不动。", {"query": "物体描述"}),
+    ("point", "找到物体并把夹爪悬停在它正上方，指给用户看。", {"query": "物体描述"}),
+    ("photo", "找到物体，用腕部相机近距离拍一张照片并保存。", {"query": "物体描述"}),
+    ("pick", "找到物体并用夹爪抓起来（宽度 8 厘米以内）。", {"query": "物体描述"}),
+    ("put_back", "把手里的物体放回它被抓起的位置。", {}),
+    ("hand_over", "把手里的物体递到交接位置并松开，让人接过去。", {}),
+    ("go_home", "机械臂回到待命姿态。", {}),
+    ("recall", "查询记忆：机械臂自己的操作记录，以及队友最近的对话记录（alldayrec）。用于回答'刚才X放哪了''进度到哪了'这类问题。", {"question": "要回忆的问题"}),
+]
+
+
+def tool_schemas() -> list[dict]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": desc,
+                "parameters": {"type": "object", "properties": {k: {"type": "string", "description": v} for k, v in params.items()}, "required": list(params)},
+            },
+        }
+        for name, desc, params in TOOLS
+    ]
+
+
+class LLM:
+    def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 60.0, transport: Transport = _http_post):
+        self.url = base_url.rstrip("/") + "/chat/completions"
+        self._headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        self.model, self.timeout, self._post = model, timeout, transport
+
+    @classmethod
+    def from_env(cls, **kw) -> LLM:
+        env = os.environ.get
+        url, key = env("DDC_LLM_BASE_URL") or env("DDC_VLM_BASE_URL"), env("DDC_LLM_API_KEY") or env("DDC_VLM_API_KEY")
+        if not url or not key:
+            raise RuntimeError("set DDC_LLM_BASE_URL / DDC_LLM_API_KEY (or the DDC_VLM_* pair)")
+        return cls(url, key, env("DDC_LLM_MODEL", "gpt-6-luna"), **kw)
+
+    def chat(self, messages: list[dict], tools: list[dict]) -> dict:
+        resp = self._post(self.url, self._headers, {"model": self.model, "messages": messages, "tools": tools}, self.timeout)
+        return resp["choices"][0]["message"]
+
+
+@dataclass
+class Event:
+    t: float
+    action: str
+    query: str
+    ok: bool
+    position: list[float] | None = None
+
+    def describe(self) -> str:
+        where = "" if self.position is None else f" 位置({self.position[0]:.2f},{self.position[1]:.2f})"
+        return f"{time.strftime('%H:%M:%S', time.localtime(self.t))} {self.action} {self.query} {'成功' if self.ok else '失败'}{where}"
+
+
+@dataclass
+class Agent:
+    skills: Skills
+    llm: LLM
+    memory: Callable[[str], str] | None = None  # team-conversation recall (alldayrec), optional
+    photo_dir: Path = Path("recordings/photos")
+    max_steps: int = 6
+    history_turns: int = 6
+    log: list[Event] = field(default_factory=list)
+    _history: list[dict] = field(default_factory=list)
+    _held: tuple[str, np.ndarray] | None = None  # (query, original position) of the held object
+    on_tool: Callable[[str, dict, dict], None] | None = None  # UI hook: (name, args, result)
+
+    def handle(self, utterance: str) -> str:
+        messages = [{"role": "system", "content": SYSTEM}, *self._history, {"role": "user", "content": utterance}]
+        reply = "抱歉，这件事我没能在限定步数内完成。"
+        for _ in range(self.max_steps):
+            msg = self.llm.chat(messages, tool_schemas())
+            calls = msg.get("tool_calls") or []
+            messages.append({"role": "assistant", "content": msg.get("content") or "", **({"tool_calls": calls} if calls else {})})
+            if not calls:
+                reply = (msg.get("content") or "").strip() or "好的。"
+                break
+            for call in calls:
+                name = call["function"]["name"]
+                try:
+                    args = json.loads(call["function"].get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                result = self.run_tool(name, args)
+                if self.on_tool:
+                    self.on_tool(name, args, result)
+                messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result, ensure_ascii=False)})
+        # Keep only user/assistant text across turns: tool chatter would bloat every later request.
+        self._history = (self._history + [{"role": "user", "content": utterance}, {"role": "assistant", "content": reply}])[-2 * self.history_turns :]
+        return reply
+
+    # -- tools -----------------------------------------------------------------------------------
+    def run_tool(self, name: str, args: dict) -> dict:
+        fn = getattr(self, f"_t_{name}", None)
+        if fn is None:
+            return {"ok": False, "error": f"unknown tool {name}"}
+        try:
+            return fn(**args)
+        except TypeError as e:
+            return {"ok": False, "error": f"bad arguments: {e}"}
+        except Exception as e:  # noqa: BLE001 - a hardware/perception failure becomes a tool error the LLM can explain
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    def _record(self, action: str, query: str, ok: bool, loc: Located | None = None) -> None:
+        pos = None if loc is None else [round(float(v), 3) for v in loc.position]
+        self.log.append(Event(time.time(), action, query, ok, pos))
+
+    def _find(self, query: str) -> Located | None:
+        res = self.skills.find(query)
+        return None if res is None else res.located
+
+    def _t_find(self, query: str) -> dict:
+        loc = self._find(query)
+        self._record("find", query, loc is not None, loc)
+        if loc is None:
+            return {"ok": False, "error": "没有在桌面上找到"}
+        reachable = self.skills.ws.contains_xy(loc.position)
+        return {
+            "ok": True,
+            "position_m": [round(float(v), 3) for v in loc.position],
+            "size_cm": [round(loc.length * 100, 1), round(loc.width * 100, 1)],
+            "reachable": reachable,
+        }
+
+    def _t_point(self, query: str) -> dict:
+        loc = self._find(query)
+        ok = loc is not None and self.skills.point_at(loc)
+        self._record("point", query, ok, loc)
+        if loc is None:
+            return {"ok": False, "error": "没有在桌面上找到"}
+        return {"ok": ok} if ok else {"ok": False, "error": "找到了但够不到（超出机械臂工作范围）"}
+
+    def _t_photo(self, query: str) -> dict:
+        loc = self._find(query)
+        if loc is None:
+            self._record("photo", query, False)
+            return {"ok": False, "error": "没有在桌面上找到"}
+        frame = self.skills.photo(loc)
+        self._record("photo", query, frame is not None, loc)
+        if frame is None:
+            return {"ok": False, "error": "拍照失败（没有腕部相机或够不到）"}
+        self.photo_dir.mkdir(parents=True, exist_ok=True)
+        path = self.photo_dir / f"{time.strftime('%Y%m%d-%H%M%S')}.jpg"
+        cv2.imwrite(str(path), cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2BGR))
+        return {"ok": True, "saved": str(path)}
+
+    def _t_pick(self, query: str) -> dict:
+        if self.skills.holding:
+            return {"ok": False, "error": "手里已经拿着东西了，先放下或递出去"}
+        loc = self._find(query)
+        if loc is None:
+            self._record("pick", query, False)
+            return {"ok": False, "error": "没有在桌面上找到"}
+        ok = self.skills.pick(loc)
+        self._record("pick", query, ok, loc)
+        if ok:
+            self._held = (query, loc.position.copy())
+            return {"ok": True}
+        return {"ok": False, "error": "没抓住（可能太宽、够不到或滑落）"}
+
+    def _t_put_back(self) -> dict:
+        if not self.skills.holding or self._held is None:
+            return {"ok": False, "error": "手里没有东西"}
+        query, pos = self._held
+        ok = self.skills.place(pos[:2])
+        self._record("put_back", query, ok)
+        if ok:
+            self._held = None
+        return {"ok": ok}
+
+    def _t_hand_over(self) -> dict:
+        if not self.skills.holding:
+            return {"ok": False, "error": "手里没有东西"}
+        query = self._held[0] if self._held else "物体"
+        ok = self.skills.hand_over()
+        self._record("hand_over", query, ok)
+        if ok:
+            self._held = None
+        return {"ok": ok}
+
+    def _t_go_home(self) -> dict:
+        return {"ok": self.skills.go_ready()}
+
+    def _t_recall(self, question: str) -> dict:
+        out: dict = {"ok": True, "robot_log": [e.describe() for e in self.log[-20:]]}
+        if self.memory is not None:
+            try:
+                out["conversation"] = self.memory(question)
+            except Exception as e:  # noqa: BLE001 - memory is best-effort
+                out["conversation_error"] = f"{type(e).__name__}: {e}"
+        return out

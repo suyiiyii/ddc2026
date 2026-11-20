@@ -22,6 +22,9 @@ DEFAULT_PATH = Path("calib/poses.json")
 # Sim defaults so the pipeline runs before anything is taught; real poses override them by name.
 SIM_DEFAULTS = {
     "ready": robot.READY_JOINTS.tolist(),
+    # Arm upright over its base (PiPER's zero/home pose): hides none of the workspace from the
+    # overhead camera (ready hides 7 %, sim-measured), so every overhead capture is taken from here.
+    "park": [0.0] * 6,
     # Gripper down at TCP (0.18, 0.30, 0.14), off to the left where a person can take the object.
     "hand_over": [1.0304, 1.7088, -1.4477, 1.3967, 0.0, -2.1112],
 }

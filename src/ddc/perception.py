@@ -139,6 +139,22 @@ def locate(
         above = pts[:, 2] > table_z + min_height
         if above.sum() < 5:
             return None
+        # A loose box can also cover part of a neighbour (or the arm): split the above-table pixels
+        # at depth jumps > 1 cm, then keep the blob that holds the most pixels in the box's centre.
+        blob = np.zeros((H, W), np.uint8)
+        blob[vs[above], us[above]] = 1
+        d = frame.depth_m
+        jump = np.zeros((H, W), bool)
+        jump[:, :-1] |= np.abs(np.diff(d, axis=1)) > 0.01
+        jump[:-1, :] |= np.abs(np.diff(d, axis=0)) > 0.01
+        blob[jump] = 0
+        n, labels = cv2.connectedComponents(blob, connectivity=8)
+        if n > 2:
+            cx0, cy0, cx1, cy1 = (x0 * 3 + x1) // 4, (y0 * 3 + y1) // 4, (x0 + x1 * 3) // 4 + 1, (y0 + y1 * 3) // 4 + 1
+            centre = np.bincount(labels[cy0:cy1, cx0:cx1].ravel(), minlength=n)
+            centre[0] = 0
+            keep = labels[vs, us] == int(np.argmax(centre))
+            above &= keep
         pts = pts[above]
 
     top_z = float(np.percentile(pts[:, 2], 80))
