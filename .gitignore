@@ -1,0 +1,7 @@
+vendor/
+.venv/
+__pycache__/
+*.pyc
+recordings/
+*.mp4
+.DS_Store
