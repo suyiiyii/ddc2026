@@ -1,0 +1,80 @@
+"""Backend-neutral hardware interfaces.
+
+Business logic (perception, agent, calibration) talks only to these. ``ddc.sim`` implements them with
+MuJoCo; ``ddc.real`` (to come) wraps pyAgxArm + pyorbbecsdk2. The method set deliberately mirrors
+what pyAgxArm offers so the real backend stays a thin adapter.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Protocol
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class CameraIntrinsics:
+    width: int
+    height: int
+    fx: float
+    fy: float
+    cx: float
+    cy: float
+
+    @property
+    def K(self) -> np.ndarray:
+        return np.array([[self.fx, 0.0, self.cx], [0.0, self.fy, self.cy], [0.0, 0.0, 1.0]])
+
+    def project(self, points_cam: np.ndarray) -> np.ndarray:
+        """OpenCV-frame points (N, 3) -> pixel coordinates (N, 2) (u right, v down)."""
+        p = np.atleast_2d(points_cam)
+        return np.stack([self.fx * p[:, 0] / p[:, 2] + self.cx, self.fy * p[:, 1] / p[:, 2] + self.cy], axis=1)
+
+    def deproject(self, u, v, depth_m) -> np.ndarray:
+        """Pixel + z-depth -> OpenCV-frame point(s). Broadcasts over array inputs."""
+        u, v, z = np.asarray(u, float), np.asarray(v, float), np.asarray(depth_m, float)
+        return np.stack([(u - self.cx) * z / self.fx, (v - self.cy) * z / self.fy, z], axis=-1)
+
+
+@dataclass
+class RGBDFrame:
+    rgb: np.ndarray  # (H, W, 3) uint8, RGB order
+    depth_m: np.ndarray  # (H, W) float32, z-depth in metres aligned to rgb; 0 = no reading
+    intrinsics: CameraIntrinsics
+    timestamp: float  # seconds; sim time for the sim backend
+
+
+class Camera(Protocol):
+    name: str
+
+    def intrinsics(self) -> CameraIntrinsics: ...
+
+    def read(self) -> RGBDFrame: ...
+
+
+class Arm(Protocol):
+    def joint_angles(self) -> np.ndarray:
+        """Six joint angles in rad (same zero and sign convention as pyAgxArm)."""
+        ...
+
+    def flange_pose(self) -> np.ndarray:
+        """``T_base_flange`` (4x4)."""
+        ...
+
+    def move_j(self, joints, timeout: float = 10.0) -> bool:
+        """Blocking joint-space move; True once the target is reached within tolerance."""
+        ...
+
+    def move_p(self, T_base_flange: np.ndarray, timeout: float = 10.0) -> bool:
+        """Blocking move of the flange to a base-frame pose (like pyAgxArm ``move_p``).
+
+        Returns False if the pose is unreachable or not reached before ``timeout``.
+        """
+        ...
+
+    def set_gripper(self, width_m: float, timeout: float = 3.0) -> bool:
+        """Command total finger opening in metres (0 = closed)."""
+        ...
+
+    def gripper_width(self) -> float: ...

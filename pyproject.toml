@@ -1,0 +1,28 @@
+[project]
+name = "ddc"
+version = "0.1.0"
+description = "DDC 2026 workbench robot-arm assistant"
+requires-python = ">=3.10,<3.11"
+dependencies = [
+    "mujoco>=3.3",
+    "numpy>=1.26,<2",
+    "scipy>=1.11",
+    "opencv-python-headless>=4.9",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    # Cross-check sim kinematics against the vendor's own FK (pinned commit).
+    "pyAgxArm @ git+https://github.com/agilexrobotics/pyAgxArm@d90e234ba8e408cfa964b38aa9120b3131fc9f85",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ddc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

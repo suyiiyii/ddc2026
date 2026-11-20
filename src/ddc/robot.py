@@ -1,0 +1,31 @@
+"""PiPER-X + AgileX gripper constants shared by the sim and real backends."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from .geometry import make_transform
+
+# From pyAgxArm ROBOT_JOINT_LIMIT_PRESET_RAD["piper_x"] (identical to the vendor URDF).
+JOINT_LIMITS = np.array(
+    [
+        [-2.617994, 2.617994],
+        [0.0, 3.141593],
+        [-2.967060, 0.0],
+        [-1.553344, 1.553344],
+        [-1.553344, 1.553344],
+        [-2.967060, 2.967060],
+    ]
+)
+
+# Fingertips sit 0.1425 m along flange +z (agx_arm_ros docs/tcp_offset; matches the URDF meshes).
+# Fingers open along flange +-x; total opening 0..0.10 m.
+FINGERTIP_Z = 0.1425
+GRIPPER_MAX_WIDTH = 0.10
+# Grasp point: 2 cm back from the tips, the middle of the finger pads.
+T_FLANGE_TCP = make_transform(translation=(0.0, 0.0, FINGERTIP_Z - 0.02))
+
+# Gripper pointing straight down with the grasp point at (0.25, 0, 0.15) in the base frame.
+# Note: on PiPER-X every top-down pose needs joint4 near +-1.40 rad (limit 1.553) and joint5 near 0,
+# and top-down poses only exist up to roughly 0.2 m above the table (found by sampling the model).
+READY_JOINTS = np.array([0.0, 1.3560, -1.0969, 1.3987, 0.0, -1.5708])

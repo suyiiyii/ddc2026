@@ -1,0 +1,8 @@
+WARNING Sat Nov 21 00:35:53 2026: Attaching a spec with an empty prefix may prevent the model from being saved correctly.
+
+WARNING Sat Nov 21 00:36:23 2026: Attaching a spec with an empty prefix may prevent the model from being saved correctly.
+
+WARNING Sat Nov 21 00:39:38 2026: ARB_clip_control unavailable while mjDEPTH_ZEROFAR requested, depth accuracy will be limited
+
+WARNING Sat Nov 21 00:39:56 2026: ARB_clip_control unavailable while mjDEPTH_ZEROFAR requested, depth accuracy will be limited
+
