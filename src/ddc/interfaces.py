@@ -62,6 +62,10 @@ class Arm(Protocol):
         """``T_base_flange`` (4x4)."""
         ...
 
+    def fk(self, joints) -> np.ndarray:
+        """``T_base_flange`` for the given joints, without moving (used to vet targets first)."""
+        ...
+
     def move_j(self, joints, timeout: float = 10.0) -> bool:
         """Blocking joint-space move; True once the target is reached within tolerance."""
         ...

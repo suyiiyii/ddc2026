@@ -1,0 +1,82 @@
+"""Hand-eye calibration in sim must recover the true camera poses: the same code runs on site."""
+
+import numpy as np
+import pytest
+
+from ddc import calib, robot
+from ddc.geometry import invert, make_transform, rotation_error, top_down_rotation
+from ddc.sim.scene import SceneConfig
+from ddc.sim.world import SimWorld
+
+# Board held across its long edge, facing the overhead camera from about (0.35, 0, 0.25).
+OVERHEAD_NOMINAL = [0.0, 0.59, -0.63, 0.5, 0.0, -1.57]
+
+
+def wrist_nominal(world):
+    T = make_transform(top_down_rotation(0.0), (*world.cfg.board_xy, 0.15)) @ invert(robot.T_FLANGE_TCP)
+    return world.arm.solve_ik(T)
+
+
+@pytest.fixture
+def gripper_board_world():
+    w = SimWorld(SceneConfig(board="gripper", objects=[]))
+    yield w
+    w.close()
+
+
+@pytest.fixture
+def table_board_world():
+    w = SimWorld(SceneConfig(board="table", objects=[]))
+    yield w
+    w.close()
+
+
+def test_detect_board_pose_matches_truth(table_board_world):
+    w = table_board_world
+    assert w.arm.move_j(wrist_nominal(w))
+    cam = w.cameras["wrist"]
+    frame = cam.read()
+    bp = calib.detect_board(frame.rgb, frame.intrinsics)
+    assert bp is not None and bp.n_corners >= 20 and bp.reproj_px < 0.5
+    # Board origin (first chessboard corner) in base frame, from the detection and from the truth.
+    T_base_board = cam.true_pose() @ bp.T_cam_board
+    assert abs(T_base_board[2, 3] - 0.002) < 2e-3  # on the table surface (board is 2 mm thick)
+    assert abs(T_base_board[2, 2]) > 0.999  # board normal is vertical
+
+
+def test_overhead_eye_to_hand(gripper_board_world):
+    w = gripper_board_world
+    cam = w.cameras["overhead"]
+    samples = calib.collect(w.arm, cam, OVERHEAD_NOMINAL, n=20)
+    assert len(samples) == 20
+    res = calib.solve(samples, eye_in_hand=False)
+    truth = cam.true_pose()
+    assert np.linalg.norm(res.T[:3, 3] - truth[:3, 3]) < 3e-3
+    assert np.degrees(rotation_error(res.T[:3, :3], truth[:3, :3])) < 0.3
+    assert res.residual_mm < 5 and res.residual_deg < 0.5
+
+
+def test_wrist_eye_in_hand(table_board_world):
+    w = table_board_world
+    cam = w.cameras["wrist"]
+    samples = calib.collect(w.arm, cam, wrist_nominal(w), n=20)
+    assert len(samples) == 20
+    res = calib.solve(samples, eye_in_hand=True)
+    truth = invert(w.arm.flange_pose()) @ cam.true_pose()
+    assert np.linalg.norm(res.T[:3, 3] - truth[:3, 3]) < 3e-3
+    assert np.degrees(rotation_error(res.T[:3, :3], truth[:3, :3])) < 0.3
+    assert res.residual_mm < 5 and res.residual_deg < 0.5
+
+
+def test_solve_needs_samples():
+    with pytest.raises(ValueError):
+        calib.solve([], eye_in_hand=True)
+
+
+def test_save_load_merges(tmp_path):
+    p = tmp_path / "h.json"
+    calib.save(p, T_base_overhead=np.eye(4))
+    calib.save(p, T_flange_wrist=2 * np.eye(4))
+    got = calib.load(p)
+    assert set(got) == {"T_base_overhead", "T_flange_wrist"}
+    np.testing.assert_array_equal(got["T_flange_wrist"], 2 * np.eye(4))
