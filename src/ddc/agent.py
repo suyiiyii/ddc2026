@@ -36,6 +36,7 @@ TOOLS = [
     ("pick", "找到物体并用夹爪抓起来（宽度 8 厘米以内）。", {"query": "物体描述"}),
     ("put_back", "把手里的物体放回它被抓起的位置。", {}),
     ("hand_over", "把手里的物体递到交接位置并松开，让人接过去。", {}),
+    ("put_in_slot", "把手里的物体放进工具盒的某个示教格位（如 slot_1）。可用格位见 recall 返回的 slots。", {"slot": "格位名，如 slot_1"}),
     ("go_home", "机械臂回到待命姿态。", {}),
     ("recall", "查询记忆：机械臂自己的操作记录，以及队友最近的对话记录（alldayrec）。用于回答'刚才X放哪了''进度到哪了'这类问题。", {"question": "要回忆的问题"}),
 ]
@@ -213,11 +214,26 @@ class Agent:
             self._held = None
         return {"ok": ok}
 
+    def _t_put_in_slot(self, slot: str) -> dict:
+        if not self.skills.holding:
+            return {"ok": False, "error": "手里没有东西"}
+        if slot not in self.skills.poses:
+            return {"ok": False, "error": f"没有示教过 {slot}", "slots": self._slots()}
+        query = self._held[0] if self._held else "物体"
+        ok = self.skills.put_in_slot(slot)
+        self._record(f"put_in_slot:{slot}", query, ok)
+        if ok:
+            self._held = None
+        return {"ok": ok}
+
+    def _slots(self) -> list[str]:
+        return sorted(k for k in self.skills.poses if k.startswith("slot"))
+
     def _t_go_home(self) -> dict:
         return {"ok": self.skills.go_ready()}
 
     def _t_recall(self, question: str) -> dict:
-        out: dict = {"ok": True, "robot_log": [e.describe() for e in self.log[-20:]]}
+        out: dict = {"ok": True, "robot_log": [e.describe() for e in self.log[-20:]], "slots": self._slots()}
         if self.memory is not None:
             try:
                 out["conversation"] = self.memory(question)

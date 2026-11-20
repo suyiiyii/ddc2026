@@ -1,16 +1,20 @@
-"""Named joint poses (taught points): the hand-over spot, tool-box slots, a camera-clear "park".
+"""Taught points and routines.
 
-Stored as JSON {name: [6 joint angles]}. On the real arm, drag it in teach mode, then record:
+Poses: named joint poses (hand-over spot, tool-box slots ``slot_*``, the camera-clear "park"),
+JSON {name: [6 joints]}. Routines: recorded joint paths (a wave, a fixed fallback move), JSON
+{name: [[6 joints], ...]}. On the real arm, put it in teach (drag) mode with its button, then:
 
-    python -m ddc.poses record hand_over --backend real
+    python -m ddc.poses record hand_over --backend real        # current joints -> pose
+    python -m ddc.poses record-path wave --seconds 8 --backend real
     python -m ddc.poses list
-    python -m ddc.poses goto slot_1 --backend sim
+    python -m ddc.poses goto slot_1 | play wave --backend sim
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import time
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +22,7 @@ import numpy as np
 from . import robot
 
 DEFAULT_PATH = Path("calib/poses.json")
+PATHS_PATH = Path("calib/routines.json")
 
 # Sim defaults so the pipeline runs before anything is taught; real poses override them by name.
 SIM_DEFAULTS = {
@@ -39,9 +44,9 @@ def load(path: Path = DEFAULT_PATH) -> dict[str, np.ndarray]:
 
 def save(name: str, joints, path: Path = DEFAULT_PATH) -> None:
     q = np.asarray(joints, float)
-    lim = robot.JOINT_LIMITS
-    if q.shape != (6,) or np.any(q < lim[:, 0]) or np.any(q > lim[:, 1]):
-        raise ValueError(f"{name}: joints outside limits: {q}")
+    if q.shape != (6,):
+        raise ValueError(f"{name}: need 6 joints")
+    _check(q, name)
     path = Path(path)
     data = json.loads(path.read_text()) if path.exists() else {}
     data[name] = [round(float(v), 5) for v in q]
@@ -49,18 +54,64 @@ def save(name: str, joints, path: Path = DEFAULT_PATH) -> None:
     path.write_text(json.dumps(data, indent=2))
 
 
+def _check(q: np.ndarray, what: str) -> None:
+    lim = robot.JOINT_LIMITS
+    if q.shape[-1] != 6 or np.any(q < lim[:, 0]) or np.any(q > lim[:, 1]):
+        raise ValueError(f"{what}: joints outside limits")
+
+
+def record_path(arm, seconds: float, hz: float = 10.0, min_step: float = 0.05, clock=time.monotonic, sleep=time.sleep) -> list[list[float]]:
+    """Sample joints while the arm is dragged; keep a waypoint each time any joint moved ``min_step``
+    rad since the last kept one (plus the final pose)."""
+    pts: list[np.ndarray] = []
+    t0 = clock()
+    while clock() - t0 < seconds:
+        q = np.asarray(arm.joint_angles(), float)
+        if not pts or np.max(np.abs(q - pts[-1])) >= min_step:
+            pts.append(q)
+        sleep(1.0 / hz)
+    last = np.asarray(arm.joint_angles(), float)
+    if np.max(np.abs(last - pts[-1])) > 1e-4:
+        pts.append(last)
+    return [[round(float(v), 5) for v in q] for q in pts]
+
+
+def load_paths(path: Path = PATHS_PATH) -> dict[str, np.ndarray]:
+    return {k: np.array(v, float) for k, v in json.loads(Path(path).read_text()).items()} if Path(path).exists() else {}
+
+
+def save_path(name: str, waypoints, path: Path = PATHS_PATH) -> None:
+    w = np.asarray(waypoints, float)
+    if w.ndim != 2 or len(w) < 2:
+        raise ValueError(f"{name}: need at least 2 waypoints")
+    _check(w, name)
+    path = Path(path)
+    data = json.loads(path.read_text()) if path.exists() else {}
+    data[name] = w.round(5).tolist()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+
+
+def play_path(arm, waypoints) -> bool:
+    """Replay waypoints with joint moves; stops at the first one not reached."""
+    return all(arm.move_j(q) for q in np.asarray(waypoints, float))
+
+
 def main(argv=None) -> int:
     from .backend import open_rig
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("action", choices=["record", "goto", "list"])
+    ap.add_argument("action", choices=["record", "goto", "list", "record-path", "play"])
     ap.add_argument("name", nargs="?")
+    ap.add_argument("--seconds", type=float, default=8.0)
     ap.add_argument("--backend", choices=["sim", "real"], default="sim")
     ap.add_argument("--file", type=Path, default=DEFAULT_PATH)
     args = ap.parse_args(argv)
     if args.action == "list":
         for k, v in load(args.file).items():
             print(f"{k:12s} {np.round(v, 3).tolist()}")
+        for k, v in load_paths().items():
+            print(f"{k:12s} routine, {len(v)} waypoints")
         return 0
     if not args.name:
         ap.error("name required")
@@ -70,6 +121,18 @@ def main(argv=None) -> int:
             save(args.name, rig.arm.joint_angles(), args.file)
             print(f"saved {args.name}")
             return 0
+        if args.action == "record-path":
+            print(f"recording {args.seconds:.0f} s: drag the arm now")
+            pts = record_path(rig.arm, args.seconds)
+            save_path(args.name, pts)
+            print(f"saved routine {args.name}: {len(pts)} waypoints")
+            return 0
+        if args.action == "play":
+            paths = load_paths()
+            if args.name not in paths:
+                print(f"unknown routine {args.name}; known: {sorted(paths)}")
+                return 1
+            return 0 if play_path(rig.arm, paths[args.name]) else 1
         poses = load(args.file)
         if args.name not in poses:
             print(f"unknown pose {args.name}; known: {sorted(poses)}")

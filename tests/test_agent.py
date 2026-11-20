@@ -112,3 +112,24 @@ def test_memory_hook_errors_are_contained(make_agent):
     s = Script({"tool_calls": [call("recall", question="进度")]}, {"content": "记录暂时查不到。"})
     make_agent(s, memory=broken).handle("进度到哪了")
     assert "alldayrec down" in tool_results(s)[0]["conversation_error"]
+
+
+def test_put_in_slot(world, make_agent):
+    from ddc import kinematics
+
+    # Teach slot_1 as a pose 10 cm above the table at (0.20, -0.25).
+    from ddc.geometry import invert, make_transform, top_down_rotation
+
+    T = make_transform(top_down_rotation(0.0), (0.20, -0.25, 0.10)) @ invert(robot.T_FLANGE_TCP)
+    q = kinematics.solve_ik(world.arm.fk, T, robot.READY_JOINTS)
+    s = Script(
+        {"tool_calls": [call("pick", query="红色方块"), call("put_in_slot", cid="c2", slot="slot_9"), call("put_in_slot", cid="c3", slot="slot_1")]},
+        {"content": "放好了。"},
+    )
+    agent = make_agent(s)
+    agent.skills.poses["slot_1"] = q
+    agent.handle("把红色方块放进一号格")
+    r = tool_results(s)
+    assert r[0]["ok"] and not r[1]["ok"] and r[1]["slots"] == ["slot_1"] and r[2]["ok"]
+    world.settle(1.0)
+    np.testing.assert_allclose(world.object_pose("red_block")[:2, 3], (0.20, -0.25), atol=0.02)

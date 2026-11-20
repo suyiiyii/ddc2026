@@ -173,6 +173,16 @@ class Skills:
             self.move_tcp((xy[0], xy[1], self.ws.transit_z), yaw)
         return ok
 
+    def put_in_slot(self, slot: str) -> bool:
+        """Release the held object at a taught tool-box slot pose (``slot_*``)."""
+        if not self.holding or not slot.startswith("slot") or not self.go_pose(slot):
+            return False
+        self.arm.set_gripper(robot.GRIPPER_MAX_WIDTH / 2)
+        self.holding = False
+        here = self.tcp_pose()[:3, 3]
+        self.move_tcp((here[0], here[1], self.ws.transit_z), self._yaw())  # back out of the box
+        return True
+
     def hand_over(self) -> bool:
         """Bring the held object to the taught "hand_over" pose and open the gripper."""
         if not self.go_pose("hand_over"):
