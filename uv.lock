@@ -36,9 +36,14 @@ dependencies = [
     { name = "scipy" },
 ]
 
+[package.optional-dependencies]
+real = [
+    { name = "pyagxarm" },
+]
+
 [package.dev-dependencies]
 dev = [
-    { name = "pyagxarm" },
+    { name = "ddc", extra = ["real"] },
     { name = "pytest" },
 ]
 
@@ -47,12 +52,14 @@ requires-dist = [
     { name = "mujoco", specifier = ">=3.3" },
     { name = "numpy", specifier = ">=1.26,<2" },
     { name = "opencv-python-headless", specifier = ">=4.9" },
+    { name = "pyagxarm", marker = "extra == 'real'", git = "https://github.com/agilexrobotics/pyAgxArm?rev=d90e234ba8e408cfa964b38aa9120b3131fc9f85" },
     { name = "scipy", specifier = ">=1.11" },
 ]
+provides-extras = ["real"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "pyagxarm", git = "https://github.com/agilexrobotics/pyAgxArm?rev=d90e234ba8e408cfa964b38aa9120b3131fc9f85" },
+    { name = "ddc", extras = ["real"] },
     { name = "pytest", specifier = ">=8" },
 ]
 

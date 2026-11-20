@@ -70,11 +70,12 @@ def detect_board(rgb: np.ndarray, intr: CameraIntrinsics, board: Board = BOARD, 
     # Collinear corners (e.g. a single visible row) give a degenerate pose.
     if np.linalg.matrix_rank(obj[:, :2] - obj[:, :2].mean(0), tol=1e-6) < 2:
         return None
-    ok, rvec, tvec = cv2.solvePnP(obj, img, intr.K, None, flags=cv2.SOLVEPNP_IPPE)
+    dist = np.array(intr.dist, float) if intr.dist else None
+    ok, rvec, tvec = cv2.solvePnP(obj, img, intr.K, dist, flags=cv2.SOLVEPNP_IPPE)
     if not ok:
         return None
-    rvec, tvec = cv2.solvePnPRefineLM(obj, img, intr.K, None, rvec, tvec)
-    proj, _ = cv2.projectPoints(obj, rvec, tvec, intr.K, None)
+    rvec, tvec = cv2.solvePnPRefineLM(obj, img, intr.K, dist, rvec, tvec)
+    proj, _ = cv2.projectPoints(obj, rvec, tvec, intr.K, dist)
     err = float(np.sqrt(np.mean(np.sum((proj.reshape(-1, 2) - img) ** 2, axis=1))))
     return BoardPose(make_transform(cv2.Rodrigues(rvec)[0], tvec.ravel()), len(ids), err)
 

@@ -4,12 +4,10 @@ import numpy as np
 import pytest
 
 from ddc import calib, robot
+from ddc.calibrate import SIM_OVERHEAD_NOMINAL as OVERHEAD_NOMINAL
 from ddc.geometry import invert, make_transform, rotation_error, top_down_rotation
 from ddc.sim.scene import SceneConfig
 from ddc.sim.world import SimWorld
-
-# Board held across its long edge, facing the overhead camera from about (0.35, 0, 0.25).
-OVERHEAD_NOMINAL = [0.0, 0.59, -0.63, 0.5, 0.0, -1.57]
 
 
 def wrist_nominal(world):

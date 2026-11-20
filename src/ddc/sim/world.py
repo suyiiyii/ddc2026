@@ -13,7 +13,7 @@ from collections.abc import Callable
 import mujoco
 import numpy as np
 
-from .. import robot
+from .. import kinematics, robot
 from ..geometry import T_MJCAM_CVCAM, make_transform
 from ..interfaces import CameraIntrinsics, RGBDFrame
 from .scene import GEMINI_305, GEMINI_335, CameraMount, SceneConfig, build_model
@@ -158,61 +158,8 @@ class SimArm:
         mujoco.mj_kinematics(m, d)
         return make_transform(d.site_xmat[self._flange].reshape(3, 3).copy(), d.site_xpos[self._flange].copy())
 
-    def solve_ik(
-        self,
-        T_target: np.ndarray,
-        seeds: list[np.ndarray] | None = None,
-        pos_tol: float = 5e-4,
-        rot_tol: float = 2e-3,
-    ) -> np.ndarray | None:
-        """Damped-least-squares IK for the flange pose, within joint limits.
-
-        Sim-only stand-in for the arm firmware's IK. Tries the current joints first so consecutive
-        targets stay on the same branch, then the ready pose, then deterministic pseudo-random seeds.
-        Returns the solution closest to the current joints, or None if none converges.
-        """
-        current = self.joint_angles()
-        if seeds is None:
-            rng = np.random.default_rng(0)
-            seeds = [current, robot.READY_JOINTS] + [rng.uniform(self._limits[:, 0], self._limits[:, 1]) for _ in range(12)]
-        best = None
-        for seed in seeds:
-            q = self._dls(T_target, np.asarray(seed, float), pos_tol, rot_tol)
-            if q is not None and (best is None or np.linalg.norm(q - current) < np.linalg.norm(best - current)):
-                best = q
-                if np.linalg.norm(q - current) < 0.5:
-                    break  # good enough and on the current branch
-        return best
-
-    def _dls(self, T_target, q, pos_tol, rot_tol, iters: int = 200, damping: float = 1e-2):
-        m, d = self.world.model, self._ik_data
-        jacp = np.zeros((3, m.nv))
-        jacr = np.zeros((3, m.nv))
-        lo, hi = self._limits[:, 0], self._limits[:, 1]
-        q = np.clip(q, lo, hi)
-        target_quat = np.empty(4)
-        mujoco.mju_mat2Quat(target_quat, T_target[:3, :3].flatten())
-        cur_quat = np.empty(4)
-        for _ in range(iters):
-            d.qpos[self._qadr] = q
-            mujoco.mj_kinematics(m, d)
-            mujoco.mj_comPos(m, d)
-            pos_err = T_target[:3, 3] - d.site_xpos[self._flange]
-            mujoco.mju_mat2Quat(cur_quat, d.site_xmat[self._flange])
-            rot_err = np.empty(3)
-            neg = np.empty(4)
-            mujoco.mju_negQuat(neg, cur_quat)
-            dq_quat = np.empty(4)
-            mujoco.mju_mulQuat(dq_quat, target_quat, neg)
-            mujoco.mju_quat2Vel(rot_err, dq_quat, 1.0)
-            if np.linalg.norm(pos_err) < pos_tol and np.linalg.norm(rot_err) < rot_tol:
-                return q
-            mujoco.mj_jacSite(m, d, jacp, jacr, self._flange)
-            J = np.vstack([jacp[:, self._dadr], jacr[:, self._dadr]])
-            err = np.concatenate([pos_err, rot_err])
-            step = J.T @ np.linalg.solve(J @ J.T + damping * np.eye(6), err)
-            q = np.clip(q + step, lo, hi)
-        return None
+    def solve_ik(self, T_target: np.ndarray, seeds=None, **kw) -> np.ndarray | None:
+        return kinematics.solve_ik(self.fk, T_target, self.joint_angles(), seeds, **kw)
 
 
 class SimCamera:

@@ -1,0 +1,76 @@
+"""PiperArm against a fake PiPER-X controller on a python-can virtual bus: exercises the real
+pyAgxArm driver path (frame encoding, feedback parsing, our wait/IK logic) without hardware."""
+
+import uuid
+
+import numpy as np
+import pytest
+
+from ddc import robot
+from ddc.geometry import invert, make_transform, rotation_error, top_down_rotation
+from ddc.real.arm import PiperArm
+
+from .fake_piper import FakePiperX
+
+
+@pytest.fixture
+def rig():
+    channel = f"ddc_{uuid.uuid4().hex[:8]}"
+    with FakePiperX(channel, joint_speed=4.0) as fw:
+        arm = PiperArm(channel=channel, interface="virtual", speed_percent=100)
+        yield arm, fw
+        arm.close()
+
+
+def test_connect_enables_and_reads_zero(rig):
+    arm, fw = rig
+    assert fw.enabled
+    np.testing.assert_allclose(arm.joint_angles(), 0.0, atol=1e-5)
+
+
+def test_move_j_waits_until_reached(rig):
+    arm, fw = rig
+    assert arm.move_j(robot.READY_JOINTS)
+    np.testing.assert_allclose(arm.joint_angles(), robot.READY_JOINTS, atol=1e-4)  # 0.001 deg resolution
+    np.testing.assert_allclose(fw.q_target, robot.READY_JOINTS, atol=1e-4)
+
+
+def test_move_j_rejects_out_of_limits_without_sending(rig):
+    arm, fw = rig
+    bad = robot.READY_JOINTS.copy()
+    bad[2] = 0.5  # joint3 must be <= 0
+    assert not arm.move_j(bad)
+    assert fw.q_target == [0.0] * 6
+
+
+def test_move_j_times_out(rig):
+    arm, fw = rig
+    fw.joint_speed = 0.05
+    assert not arm.move_j(robot.READY_JOINTS, timeout=0.3)
+
+
+def test_flange_pose_matches_controller_fk(rig):
+    arm, _ = rig
+    assert arm.move_j(robot.READY_JOINTS)
+    T_tcp = arm.flange_pose() @ robot.T_FLANGE_TCP
+    np.testing.assert_allclose(T_tcp[:3, 3], [0.25, 0.0, 0.15], atol=2e-3)
+
+
+def test_move_p_uses_our_ik_not_firmware(rig):
+    arm, fw = rig
+    assert arm.move_j(robot.READY_JOINTS)
+    T = make_transform(top_down_rotation(0.4), (0.32, -0.08, 0.06)) @ invert(robot.T_FLANGE_TCP)
+    assert arm.move_p(T)
+    got = arm.flange_pose()
+    assert np.linalg.norm(got[:3, 3] - T[:3, 3]) < 1e-3
+    assert rotation_error(got[:3, :3], T[:3, :3]) < np.radians(0.2)
+    assert fw.move_p_frames == 0
+
+
+def test_gripper_width_and_blocked_grasp(rig):
+    arm, fw = rig
+    assert arm.set_gripper(0.06)
+    assert abs(arm.gripper_width() - 0.06) < 3e-3
+    fw.gripper_speed = 0.0  # fingers stall on an object
+    assert arm.set_gripper(0.0)
+    assert arm.gripper_width() > 0.05

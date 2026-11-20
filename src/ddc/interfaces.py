@@ -1,7 +1,7 @@
 """Backend-neutral hardware interfaces.
 
 Business logic (perception, agent, calibration) talks only to these. ``ddc.sim`` implements them with
-MuJoCo; ``ddc.real`` (to come) wraps pyAgxArm + pyorbbecsdk2. The method set deliberately mirrors
+MuJoCo; ``ddc.real`` wraps pyAgxArm + pyorbbecsdk2. The method set deliberately mirrors
 what pyAgxArm offers so the real backend stays a thin adapter.
 """
 
@@ -21,6 +21,9 @@ class CameraIntrinsics:
     fy: float
     cx: float
     cy: float
+    # OpenCV order (k1, k2, p1, p2, k3); empty = no distortion (sim). project/deproject ignore it:
+    # shortcut: distortion only used for PnP; undistort if pixel-level 3D error shows up on site.
+    dist: tuple[float, ...] = ()
 
     @property
     def K(self) -> np.ndarray:

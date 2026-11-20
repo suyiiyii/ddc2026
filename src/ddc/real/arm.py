@@ -1,0 +1,134 @@
+"""PiPER-X over CAN via pyAgxArm, implementing ``ddc.interfaces.Arm``.
+
+Bring-up on the RDK X5: ``can_activate.sh`` (socketcan ``can0`` at 1 Mbit/s), arm powered (24 V).
+The firmware profile must match the arm: read ``get_firmware()`` once on site and pass it via
+``firmware`` (see vendor/pyAgxArm/docs/piper/piper_api.md, "Firmware Version").
+"""
+
+from __future__ import annotations
+
+import time
+
+import numpy as np
+
+from .. import kinematics, robot
+from ..geometry import pose6_to_matrix
+
+ARM_STATUS_NORMAL = 0x00
+
+
+class ArmError(RuntimeError):
+    pass
+
+
+class PiperArm:
+    joint_tolerance = 0.01  # rad (firmware reports in 0.001 deg; settles within a few mdeg)
+    gripper_tolerance = 0.003  # m
+
+    def __init__(
+        self,
+        channel: str = "can0",
+        interface: str = "socketcan",
+        firmware: str = "default",
+        speed_percent: int = 30,
+        gripper_force: float = 1.0,
+        connect_timeout: float = 3.0,
+    ):
+        from pyAgxArm import AgxArmFactory, ArmModel, create_agx_arm_config
+
+        cfg = create_agx_arm_config(robot=ArmModel.PIPER_X, firmeware_version=firmware, interface=interface, channel=channel)
+        self._r = AgxArmFactory.create_arm(cfg)
+        self._grip = self._r.init_effector(self._r.OPTIONS.EFFECTOR.AGX_GRIPPER)
+        self._r.connect()
+        self.gripper_force = gripper_force
+        self._wait(lambda: self._r.get_joint_angles() is not None, connect_timeout, "no joint feedback on CAN (power, can0 up, bitrate?)")
+        self._wait(self._r.enable, connect_timeout, "arm did not enable")
+        self._r.set_speed_percent(speed_percent)
+
+    @staticmethod
+    def _wait(pred, timeout: float, msg: str, poll: float = 0.01) -> None:
+        t0 = time.monotonic()
+        while not pred():
+            if time.monotonic() - t0 > timeout:
+                raise ArmError(msg)
+            time.sleep(poll)
+
+    # -- state -----------------------------------------------------------------------------------
+    def joint_angles(self) -> np.ndarray:
+        ja = self._r.get_joint_angles()
+        if ja is None:
+            raise ArmError("no joint feedback")
+        return np.array(ja.msg, float)
+
+    def flange_pose(self) -> np.ndarray:
+        # FK of measured joints rather than the 0x2A2-4 pose frames: one source of truth, and the
+        # same MDH model the sim was verified against.
+        return self.fk(self.joint_angles())
+
+    def fk(self, joints) -> np.ndarray:
+        return pose6_to_matrix(self._r.fk([float(v) for v in joints]))
+
+    def gripper_width(self) -> float:
+        gs = self._grip.get_gripper_status()
+        if gs is None:
+            raise ArmError("no gripper feedback")
+        return float(gs.msg.value)
+
+    def status_error(self) -> int | None:
+        """Non-normal ``arm_status`` code (e.g. 0x02 no solution, 0x07 collision), else None."""
+        st = self._r.get_arm_status()
+        if st is not None and st.msg.arm_status != ARM_STATUS_NORMAL:
+            return int(st.msg.arm_status)
+        return None
+
+    # -- motion ----------------------------------------------------------------------------------
+    def move_j(self, joints, timeout: float = 10.0) -> bool:
+        target = np.asarray(joints, float)
+        lim = robot.JOINT_LIMITS
+        if target.shape != (6,) or np.any(target < lim[:, 0] - 1e-6) or np.any(target > lim[:, 1] + 1e-6):
+            return False
+        self._r.move_j([float(v) for v in target])
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            time.sleep(0.02)
+            if self.status_error() is not None:
+                return False
+            st = self._r.get_arm_status()
+            # Require both: motion_status alone can still read 0 right after the command is sent.
+            if st is not None and st.msg.motion_status == 0 and np.max(np.abs(self.joint_angles() - target)) < self.joint_tolerance:
+                return True
+        return False
+
+    def move_p(self, T_base_flange: np.ndarray, timeout: float = 10.0) -> bool:
+        q = kinematics.solve_ik(self.fk, T_base_flange, self.joint_angles())
+        if q is None:
+            return False
+        return self.move_j(q, timeout=timeout)
+
+    def set_gripper(self, width_m: float, timeout: float = 3.0) -> bool:
+        """True once the fingers stop: at the target, or blocked by a grasped object."""
+        target = float(np.clip(width_m, 0.0, robot.GRIPPER_MAX_WIDTH))
+        self._grip.move_gripper_m(value=target, force=self.gripper_force)
+        t0 = time.monotonic()
+        last, still_since = self.gripper_width(), None
+        while time.monotonic() - t0 < timeout:
+            time.sleep(0.05)
+            w = self.gripper_width()
+            if abs(w - target) < self.gripper_tolerance:
+                return True
+            if abs(w - last) < 2e-4:  # not moving: blocked by an object
+                still_since = still_since or time.monotonic()
+                if time.monotonic() - still_since > 0.3:
+                    return True
+            else:
+                still_since = None
+            last = w
+        return False
+
+    def stop(self) -> None:
+        """Electronic e-stop: joints brake with damping. Needs ``reset()`` + re-enable afterwards."""
+        self._r.electronic_emergency_stop()
+
+    def close(self) -> None:
+        self._r.disconnect()
+
