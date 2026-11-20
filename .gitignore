@@ -8,3 +8,4 @@ recordings/
 MUJOCO_LOG.TXT
 calib/
 Log/
+scripts/env.sh

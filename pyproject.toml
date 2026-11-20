@@ -4,13 +4,13 @@ version = "0.1.0"
 description = "DDC 2026 workbench robot-arm assistant"
 requires-python = ">=3.10,<3.11"
 dependencies = [
-    "mujoco>=3.3",
     "numpy>=1.26,<2",
     "scipy>=1.11",
     "opencv-python-headless>=4.9",
 ]
 
 [project.optional-dependencies]
+sim = ["mujoco>=3.3"]
 # Hardware backend (RDK X5 / any Linux with can0 + Orbbec cameras). Offline aarch64 wheels: vendor/.
 real = [
     "pyAgxArm @ git+https://github.com/agilexrobotics/pyAgxArm@d90e234ba8e408cfa964b38aa9120b3131fc9f85",
@@ -22,7 +22,7 @@ real = [
 dev = [
     "pytest>=8",
     # Tests drive the real backend against a fake controller and cross-check FK with the vendor's.
-    "ddc[real]",
+    "ddc[sim,real]",
 ]
 
 [build-system]

@@ -8,7 +8,7 @@ import pytest
 
 from ddc import robot
 from ddc.geometry import invert, make_transform, rotation_error, top_down_rotation
-from ddc.real.arm import PiperArm
+from ddc.real.arm import PiperArm, detect_firmware
 
 from .fake_piper import FakePiperX
 
@@ -74,3 +74,10 @@ def test_gripper_width_and_blocked_grasp(rig):
     fw.gripper_speed = 0.0  # fingers stall on an object
     assert arm.set_gripper(0.0)
     assert arm.gripper_width() > 0.05
+
+
+@pytest.mark.parametrize("version,profile", [("S-V1.8-8", "v188"), ("S-V1.8-9", "v189"), (None, "default")])
+def test_firmware_auto_detect(version, profile):
+    channel = f"ddc_{uuid.uuid4().hex[:8]}"
+    with FakePiperX(channel, software_version=version):
+        assert detect_firmware(channel, "virtual", timeout=0.5) == profile

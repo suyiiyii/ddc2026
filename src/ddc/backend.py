@@ -2,7 +2,7 @@
 
 Real-backend settings come from the environment so the same command lines work on every machine::
 
-    DDC_CAN_CHANNEL=can0  DDC_CAN_INTERFACE=socketcan  DDC_FIRMWARE=default
+    DDC_CAN_CHANNEL=can0  DDC_CAN_INTERFACE=socketcan  DDC_FIRMWARE=auto
     DDC_OVERHEAD_SERIAL=...  DDC_WRIST_SERIAL=...      (python -m ddc.selfcheck lists serials)
     DDC_OVERHEAD_MODE=1280x720@30  DDC_WRIST_MODE=1280x800@30
     DDC_SPEED_PERCENT=30
@@ -65,7 +65,7 @@ def open_rig(backend: str, board: str | None = None) -> Rig:
         arm = PiperArm(
             channel=env("DDC_CAN_CHANNEL", "can0"),
             interface=env("DDC_CAN_INTERFACE", "socketcan"),
-            firmware=env("DDC_FIRMWARE", "default"),
+            firmware=env("DDC_FIRMWARE", "auto"),
             speed_percent=int(env("DDC_SPEED_PERCENT", "30")),
         )
         rig = Rig("real", arm, {}, None, [arm.close])

@@ -24,8 +24,16 @@ def _i32(v: float) -> bytes:
 
 
 class FakePiperX:
-    def __init__(self, channel: str, joint_speed: float = 2.0, gripper_speed: float = 0.2, rate_hz: float = 200.0):
-        self._bus = can.Bus(interface="virtual", channel=channel, receive_own_messages=False)
+    def __init__(
+        self,
+        channel: str,
+        joint_speed: float = 2.0,
+        gripper_speed: float = 0.2,
+        rate_hz: float = 200.0,
+        software_version: str | None = "S-V1.8-8",
+        interface: str = "virtual",
+    ):
+        self._bus = can.Bus(interface=interface, channel=channel, receive_own_messages=False)
         self.joint_speed = joint_speed  # rad/s at 100 %
         self.gripper_speed = gripper_speed  # m/s
         self.dt = 1.0 / rate_hz
@@ -37,6 +45,7 @@ class FakePiperX:
         self.grip_target = 0.0
         self.move_p_frames = 0  # firmware IK must not be used by our driver
         self.estop = False
+        self.software_version = software_version  # None: ignore firmware queries like old controllers
         self._mdh = list(get_mdh("piper_x"))
         self._stop = threading.Event()
         self._th = threading.Thread(target=self._run, daemon=True)
@@ -70,6 +79,9 @@ class FakePiperX:
             if d[0] == 0x01:
                 self.estop = True
                 self.enabled = False
+        elif aid == 0x4AF and self.software_version:
+            for f in self._firmware_frames():
+                self._bus.send(f)
         elif aid == 0x159:
             self.grip_target = struct.unpack(">i", d[:4])[0] * 1e-6
 
@@ -90,6 +102,13 @@ class FakePiperX:
             frames.append((0x261 + i, bytes([0x01, 0xE0, 0x00, 0x19, 0x19, foc, 0x00, 0x00])))
         frames.append((0x2A8, _i32(self.grip * 1e6) + struct.pack(">h", 1000) + bytes([0x00, 0x00])))
         return [can.Message(arbitration_id=a, data=p, is_extended_id=False) for a, p in frames]
+
+    def _firmware_frames(self) -> list[can.Message]:
+        """88-byte info block in 11 frames; field offsets as decoded by pyAgxArm get_firmware()."""
+        blob = bytearray(b" " * 88)
+        for off, text in [(0, "H-V1.2-1"), (16, "10"), (32, "PIPERX"), (60, self.software_version), (68, "251001"), (76, "01")]:
+            blob[off : off + len(text)] = text.encode()
+        return [can.Message(arbitration_id=0x4AF, data=bytes(blob[i : i + 8]), is_extended_id=False) for i in range(0, 88, 8)]
 
     def _run(self) -> None:
         next_t = time.monotonic()
