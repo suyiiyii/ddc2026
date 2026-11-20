@@ -27,7 +27,7 @@ Result = tuple[str, str]  # (PASS|FAIL|SKIP, detail)
 
 def check_imports() -> Result:
     missing = []
-    for mod in ["numpy", "scipy", "cv2", "can", "pyAgxArm", "pyorbbecsdk"]:
+    for mod in ["numpy", "scipy", "cv2", "can", "pyAgxArm", "pyorbbecsdk", "websockets"]:
         try:
             importlib.import_module(mod)
         except Exception as e:  # noqa: BLE001 - report any import failure

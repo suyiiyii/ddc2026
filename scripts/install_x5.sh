@@ -17,7 +17,7 @@ python3 -c 'import sys; assert sys.version_info[:2] == (3, 10), sys.version' \
 
 pip_() { python3 "$(ls "$W"/pip-*.whl)/pip" "$@"; }  # a pip wheel runs as a zipapp
 pip_ install --no-index --find-links "$W" --target "$SITE" --upgrade \
-  numpy scipy opencv-python-headless python-can typing_extensions pyagxarm
+  numpy scipy opencv-python-headless python-can typing_extensions pyagxarm websockets
 # pyorbbecsdk2 metadata pulls open3d/dash/pygame that the SDK does not need: install without deps.
 pip_ install --no-index --no-deps --target "$SITE" --upgrade "$W"/pyorbbecsdk2-*.whl
 

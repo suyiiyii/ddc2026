@@ -21,11 +21,27 @@ from .perception import ColorDetector
 from .skills import Skills
 
 
+class FallbackDetector:
+    """VLM first; on a network/API error or no match, the offline colour detector (it only answers
+    queries that name a colour, so it cannot invent a screwdriver)."""
+
+    def __init__(self, primary, backup):
+        self.primary, self.backup = primary, backup
+
+    def detect(self, rgb, query):
+        try:
+            dets = self.primary.detect(rgb, query)
+        except RuntimeError as e:  # VLMError
+            print(f"  (视觉大模型不可用，改用颜色识别: {e})", flush=True)
+            dets = []
+        return dets or self.backup.detect(rgb, query)
+
+
 def build_agent(rig, detector: str) -> Agent:
     if detector == "vlm":
         from .vlm import VLMDetector
 
-        det = VLMDetector.from_env()
+        det = FallbackDetector(VLMDetector.from_env(), ColorDetector())
     else:
         det = ColorDetector()
     skills = Skills(rig.arm, rig.cameras["overhead"], rig.T_base_overhead(), det, wrist=rig.cameras.get("wrist"), poses=poses.load())
@@ -99,7 +115,11 @@ def main(argv=None) -> int:
 
         for text in utterances():
             print(f"> {text}", flush=True)
-            reply = agent.handle(text)
+            try:
+                reply = agent.handle(text)
+            except Exception as e:  # noqa: BLE001 - LLM down: say so and keep the session alive
+                print(f"  (大模型调用失败: {type(e).__name__}: {e})", flush=True)
+                reply = "抱歉，我的大脑暂时连不上网络，请再说一次。"
             print(f"< {reply}", flush=True)
             if speak:
                 speak(reply)
