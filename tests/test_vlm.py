@@ -1,0 +1,69 @@
+"""VLM detector: response parsing, request shape (mocked transport), and bbox-only localisation."""
+
+import dataclasses
+
+import numpy as np
+import pytest
+
+from ddc.perception import ColorDetector, locate
+from ddc.vlm import VLMDetector, VLMError, parse_detections
+
+
+def test_parse_tolerates_fences_and_drops_bad_boxes():
+    text = """Sure:
+```json
+[{"label": "screwdriver", "bbox_2d": [10, 20, 50, 60], "confidence": 0.9},
+ {"label": "bad", "bbox_2d": [1, 2, 3]},
+ {"label": "tiny", "bbox_2d": [5, 5, 6, 6]},
+ {"label": "clipped", "bbox_2d": [600, -10, 700, 40]}]
+```"""
+    dets = parse_detections(text, 640, 360)
+    assert [d.label for d in dets] == ["screwdriver", "clipped"]
+    assert dets[0].bbox == (10, 20, 50, 60) and dets[0].score == 0.9
+    assert dets[1].bbox == (600, 0, 640, 40)
+
+
+@pytest.mark.parametrize("text", ["", "no idea", "[]", "[not json]", '{"label": "x"}'])
+def test_parse_garbage_is_empty(text):
+    assert parse_detections(text, 640, 360) == []
+
+
+def test_detect_sends_image_and_query():
+    seen = {}
+
+    def fake_post(url, headers, body, timeout):
+        seen.update(url=url, headers=headers, body=body)
+        return {"choices": [{"message": {"content": '[{"label": "red block", "bbox_2d": [1, 2, 30, 40]}]'}}]}
+
+    det = VLMDetector("https://example.invalid/v1/", "k", model="m", transport=fake_post)
+    out = det.detect(np.zeros((360, 640, 3), np.uint8), "红色方块")
+    assert seen["url"] == "https://example.invalid/v1/chat/completions"
+    assert seen["headers"]["Authorization"] == "Bearer k"
+    content = seen["body"]["messages"][0]["content"]
+    assert content[0]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert "红色方块" in content[1]["text"] and "640x360" in content[1]["text"]
+    assert out[0].bbox == (1, 2, 30, 40)
+
+
+def test_detect_wraps_transport_errors():
+    def boom(*a):
+        raise OSError("connection refused")
+
+    with pytest.raises(VLMError):
+        VLMDetector("http://x", "k", transport=boom).detect(np.zeros((10, 10, 3), np.uint8), "q")
+
+
+@pytest.mark.parametrize("name,colour", [("red_block", "red"), ("blue_cylinder", "blue"), ("green_block", "green")])
+def test_bbox_only_locate_matches_ground_truth(world, name, colour):
+    """A loose bbox (as a VLM returns: padded, no mask) still localises via height segmentation."""
+    world.settle(0.3)
+    cam = world.cameras["overhead"]
+    frame = cam.read()
+    det = ColorDetector().detect(frame.rgb, colour)[0]
+    x0, y0, x1, y1 = det.bbox
+    loose = dataclasses.replace(det, mask=None, bbox=(x0 - 4, y0 - 4, x1 + 4, y1 + 4))
+    loc = locate(loose, frame, cam.true_pose())
+    T = world.object_pose(name)
+    obj = next(o for o in world.cfg.objects if o.name == name)
+    np.testing.assert_allclose(loc.position[:2], T[:2, 3], atol=0.008)
+    assert abs(loc.top_z - (T[2, 3] + obj.half_height)) < 0.005

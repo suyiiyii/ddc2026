@@ -94,33 +94,48 @@ class Located:
     n_points: int  # depth pixels used
 
 
-def locate(det: Detection, frame: RGBDFrame, T_base_cam: np.ndarray, erode_px: int = 2) -> Located | None:
+def locate(
+    det: Detection,
+    frame: RGBDFrame,
+    T_base_cam: np.ndarray,
+    erode_px: int = 2,
+    table_z: float = 0.0,
+    min_height: float = 0.004,
+) -> Located | None:
     """Base-frame position of a detected object from aligned depth.
 
-    Uses the depth pixels inside the mask (or the central half of the bbox when there is no mask),
-    eroded to drop edge pixels where depth bleeds onto the background. The top surface is the 80th
+    With a mask: use the mask's depth pixels, eroded to drop edges where depth bleeds onto the
+    background. With only a bbox (e.g. from a VLM): keep the bbox pixels standing at least
+    ``min_height`` above the table plane, i.e. segment by height. The top surface is the 80th
     percentile of height so a few stray background points cannot pull it down.
     """
     H, W = frame.depth_m.shape
+    valid = frame.depth_m > 0
     if det.mask is not None:
         region = det.mask.astype(np.uint8)
         if erode_px > 0:
             eroded = cv2.erode(region, np.ones((2 * erode_px + 1,) * 2, np.uint8))
             if eroded.sum() >= 5:
                 region = eroded
-        region = region.astype(bool)
+        region = region.astype(bool) & valid
+        vs, us = np.nonzero(region)
+        if len(us) < 5:
+            return None
+        pts = transform_points(T_base_cam, frame.intrinsics.deproject(us, vs, frame.depth_m[vs, us]))
     else:
-        x0, y0, x1, y1 = det.bbox
-        cx, cy, hw, hh = (x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0) / 4, (y1 - y0) / 4
-        region = np.zeros((H, W), bool)
-        region[int(cy - hh) : int(np.ceil(cy + hh)), int(cx - hw) : int(np.ceil(cx + hw))] = True
+        x0, y0, x1, y1 = (int(c) for c in det.bbox)
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(W, x1), min(H, y1)
+        box = np.zeros((H, W), bool)
+        box[y0:y1, x0:x1] = True
+        vs, us = np.nonzero(box & valid)
+        if len(us) < 5:
+            return None
+        pts = transform_points(T_base_cam, frame.intrinsics.deproject(us, vs, frame.depth_m[vs, us]))
+        above = pts[:, 2] > table_z + min_height
+        if above.sum() < 5:
+            return None
+        pts = pts[above]
 
-    region &= frame.depth_m > 0
-    vs, us = np.nonzero(region)
-    if len(us) < 5:
-        return None
-    pts_cam = frame.intrinsics.deproject(us, vs, frame.depth_m[vs, us])
-    pts = transform_points(T_base_cam, pts_cam)
     top_z = float(np.percentile(pts[:, 2], 80))
     top = pts[pts[:, 2] >= top_z - 0.01]  # points on (or near) the top face
     xy = np.median(top[:, :2], axis=0)

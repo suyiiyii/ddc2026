@@ -1,6 +1,7 @@
 """Run the find -> point pipeline in sim and save what happened.
 
     uv run python -m ddc.demo "红色方块" --out recordings/demo
+    uv run python -m ddc.demo "the thing next to the yellow block" --detector vlm   # needs DDC_VLM_* env
 
 Writes overhead.png (detection overlay), wrist.png (wrist camera after pointing) and run.mp4
 (third-person view of the whole motion).
@@ -59,6 +60,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="find -> point demo in sim")
     ap.add_argument("query")
     ap.add_argument("--out", type=Path, default=Path("recordings/demo"))
+    ap.add_argument("--detector", choices=["color", "vlm"], default="color")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
@@ -67,7 +69,13 @@ def main() -> None:
     try:
         world.settle(0.3)
         cam = world.cameras["overhead"]
-        skills = Skills(world.arm, cam, cam.true_pose(), ColorDetector())
+        if args.detector == "vlm":
+            from .vlm import VLMDetector
+
+            detector = VLMDetector.from_env()
+        else:
+            detector = ColorDetector()
+        skills = Skills(world.arm, cam, cam.true_pose(), detector)
         res = skills.find(args.query)
         if res is None:
             print(f"not found: {args.query!r}")
