@@ -11,19 +11,28 @@ from .geometry import invert, make_transform, top_down_rotation
 from .interfaces import Arm, Camera, RGBDFrame
 from .perception import Detection, Detector, Located, locate
 
+FINGERTIP_BELOW_TCP = robot.FINGERTIP_Z - robot.T_FLANGE_TCP[2, 3]  # fingertips are this far below the TCP
+
 
 @dataclass(frozen=True)
 class Workspace:
-    """Safety envelope for the grasp point (TCP) in the base frame. Targets outside are refused."""
+    """Safety envelope for the grasp point (TCP) in the base frame. Targets outside are refused.
 
-    x: tuple[float, float] = (0.12, 0.55)
-    y: tuple[float, float] = (-0.35, 0.35)
+    PiPER-X top-down reach (sim, both sign of yaw): max TCP height 0.16 m at 0.15 m radius, 0.19 m
+    at 0.25-0.30, 0.16 m at 0.40, 0.13 m at 0.45, 0.08 m at 0.50. Hence a ring of 0.15-0.42 m in
+    front of the base with transit at 0.14 m. Keep demo objects within it and under ~6 cm tall.
+    """
+
+    r_min: float = 0.15
+    r_max: float = 0.42
+    min_x: float = 0.05  # front half only: the cameras and people are not behind the arm
     min_z: float = 0.01  # never drive the TCP into the table
-    transit_z: float = 0.15  # travel height between targets (top-down reach ends near 0.2 m)
+    transit_z: float = 0.14  # travel height between targets
     hover_clearance: float = 0.05  # pointing height above an object's top face
 
     def contains_xy(self, p) -> bool:
-        return self.x[0] <= p[0] <= self.x[1] and self.y[0] <= p[1] <= self.y[1]
+        r = float(np.hypot(p[0], p[1]))
+        return self.r_min <= r <= self.r_max and p[0] >= self.min_x
 
 
 @dataclass
@@ -34,12 +43,24 @@ class FindResult:
 
 
 class Skills:
-    def __init__(self, arm: Arm, overhead: Camera, T_base_overhead: np.ndarray, detector: Detector, workspace: Workspace | None = None):
+    def __init__(
+        self,
+        arm: Arm,
+        overhead: Camera,
+        T_base_overhead: np.ndarray,
+        detector: Detector,
+        workspace: Workspace | None = None,
+        wrist: Camera | None = None,
+        poses: dict[str, np.ndarray] | None = None,
+    ):
         self.arm = arm
         self.overhead = overhead
         self.T_base_overhead = T_base_overhead
         self.detector = detector
         self.ws = workspace or Workspace()
+        self.wrist = wrist
+        self.poses = poses or {"ready": robot.READY_JOINTS}
+        self.holding = False
 
     # -- perception ------------------------------------------------------------------------------
     def find(self, query: str) -> FindResult | None:
@@ -64,22 +85,92 @@ class Skills:
         return self.arm.move_p(T_flange)
 
     def go_ready(self) -> bool:
-        return self.arm.move_j(robot.READY_JOINTS)
+        return self.go_pose("ready")
 
-    def point_at(self, target: Located, yaw: float = 0.0) -> bool:
-        """Hover the fingertips just above the object's top face.
-
-        Travels at ``transit_z``: rise in place, cross over, then descend, so the gripper never sweeps
-        low across the table.
-        """
-        p = target.position
-        if not self.ws.contains_xy(p):
+    def go_pose(self, name: str) -> bool:
+        """Joint move to a taught pose, rising to transit height first so it never sweeps the table."""
+        if name not in self.poses:
             return False
-        hover_z = max(target.top_z + self.ws.hover_clearance + (robot.FINGERTIP_Z - robot.T_FLANGE_TCP[2, 3]), self.ws.min_z)
-        transit_z = max(self.ws.transit_z, hover_z)
+        here = self.tcp_pose()[:3, 3]
+        if here[2] < self.ws.transit_z - 0.01 and self.ws.contains_xy(here):
+            if not self.move_tcp((here[0], here[1], self.ws.transit_z), self._yaw()):
+                return False
+        return self.arm.move_j(self.poses[name])
+
+    def _yaw(self) -> float:
+        """Current tool yaw for top-down moves (keeps joint 6 from spinning between steps)."""
+        x = self.tcp_pose()[:3, 0]
+        return float(np.arctan2(x[1], x[0]))
+
+    def _travel(self, xy, z: float, yaw: float) -> bool:
+        """Rise in place, cross at transit height, descend to ``z``: never sweep low over the table."""
+        transit_z = max(self.ws.transit_z, z)
         here = self.tcp_pose()[:3, 3]
         steps = []
         if here[2] < transit_z - 0.01:
             steps.append((here[0], here[1], transit_z))
-        steps += [(p[0], p[1], transit_z), (p[0], p[1], hover_z)]
+        steps += [(xy[0], xy[1], transit_z), (xy[0], xy[1], z)]
         return all(self.move_tcp(s, yaw) for s in steps)
+
+    def point_at(self, target: Located, yaw: float = 0.0) -> bool:
+        """Hover the fingertips ``hover_clearance`` above the object's top face."""
+        if not self.ws.contains_xy(target.position):
+            return False
+        hover_z = max(target.top_z + self.ws.hover_clearance + FINGERTIP_BELOW_TCP, self.ws.min_z)
+        return self._travel(target.position, hover_z, yaw)
+
+    def photo(self, target: Located, clearances=(0.12, 0.09, 0.06)) -> RGBDFrame | None:
+        """Wrist-camera close-up of the object: hover above it and grab a frame.
+
+        The wrist camera's axis crosses the tool axis ~12 cm past the fingertips, so that clearance
+        centres the object; lower ones are fallbacks when the top-down reach does not allow it.
+        """
+        if self.wrist is None or not self.ws.contains_xy(target.position):
+            return None
+        for c in clearances:
+            z = target.top_z + c + FINGERTIP_BELOW_TCP
+            if self._travel(target.position, z, 0.0):
+                return self.wrist.read()
+        return None
+
+    def pick(self, target: Located, max_width: float = 0.08) -> bool:
+        """Top-down grasp across the object's short side; True if something is held after lifting."""
+        if self.holding or not self.ws.contains_xy(target.position) or target.width > max_width:
+            return False
+        p, yaw = target.position, target.grasp_yaw
+        open_w = min(target.width + 0.03, robot.GRIPPER_MAX_WIDTH)
+        # Fingertips 1.5 cm below the top face (or half the height for flat things), never into the table.
+        tip_z = max(target.top_z - min(0.015, target.top_z / 2), 0.005)
+        pre_z = target.top_z + 0.03 + FINGERTIP_BELOW_TCP
+        if not (self._travel(p, max(pre_z, self.ws.transit_z), yaw) and self.arm.set_gripper(open_w)):
+            return False
+        if not (self.move_tcp((p[0], p[1], pre_z), yaw) and self.move_tcp((p[0], p[1], tip_z + FINGERTIP_BELOW_TCP), yaw)):
+            return False
+        self.arm.set_gripper(0.0)
+        self.move_tcp((p[0], p[1], self.ws.transit_z), yaw)
+        self.holding = self.arm.gripper_width() > 0.003  # fingers stopped on the object, not closed
+        return self.holding
+
+    def place(self, xy, height: float = 0.0, release: bool = True) -> bool:
+        """Lower the held object onto the table at ``xy`` (its bottom at ``height``) and let go."""
+        if not self.holding or not self.ws.contains_xy(xy):
+            return False
+        yaw = self._yaw()
+        if not self._travel(xy, self.ws.transit_z, yaw):
+            return False
+        # Bottom of a grasped object sits ~1.5 cm below the fingertips at most; stop just above.
+        z = height + 0.02 + FINGERTIP_BELOW_TCP
+        ok = self.move_tcp((xy[0], xy[1], z), yaw)
+        if ok and release:
+            self.arm.set_gripper(robot.GRIPPER_MAX_WIDTH / 2)
+            self.holding = False
+            self.move_tcp((xy[0], xy[1], self.ws.transit_z), yaw)
+        return ok
+
+    def hand_over(self) -> bool:
+        """Bring the held object to the taught "hand_over" pose and open the gripper."""
+        if not self.go_pose("hand_over"):
+            return False
+        self.arm.set_gripper(robot.GRIPPER_MAX_WIDTH / 2)
+        self.holding = False
+        return True

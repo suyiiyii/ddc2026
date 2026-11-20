@@ -92,6 +92,11 @@ class Located:
     position: np.ndarray  # base-frame point at the centre of the object's top surface (m)
     top_z: float  # height of the top surface above the table (m)
     n_points: int  # depth pixels used
+    # Top-face footprint from PCA of the top points: extent along its long and short axes (m) and
+    # the base-frame yaw of the short axis, i.e. the direction fingers should close along.
+    length: float = 0.0
+    width: float = 0.0
+    grasp_yaw: float = 0.0
 
 
 def locate(
@@ -139,4 +144,17 @@ def locate(
     top_z = float(np.percentile(pts[:, 2], 80))
     top = pts[pts[:, 2] >= top_z - 0.01]  # points on (or near) the top face
     xy = np.median(top[:, :2], axis=0)
-    return Located(position=np.array([xy[0], xy[1], top_z]), top_z=top_z, n_points=len(pts))
+    length, width, yaw = _footprint(top[:, :2])
+    return Located(np.array([xy[0], xy[1], top_z]), top_z, len(pts), length, width, yaw)
+
+
+def _footprint(xy: np.ndarray) -> tuple[float, float, float]:
+    """(length, width, yaw of the short axis in [-pi/2, pi/2)) of a 2D point set."""
+    if len(xy) < 3:
+        return 0.0, 0.0, 0.0
+    c = xy - xy.mean(0)
+    _, vecs = np.linalg.eigh(np.cov(c.T))  # ascending: vecs[:, 0] is the short axis
+    ext = [float(np.ptp(c @ vecs[:, i])) for i in (1, 0)]
+    yaw = float(np.arctan2(vecs[1, 0], vecs[0, 0]))
+    yaw = (yaw + np.pi / 2) % np.pi - np.pi / 2  # fingers are symmetric: yaw and yaw+pi are equal
+    return ext[0], ext[1], yaw

@@ -33,6 +33,7 @@ dependencies = [
     { name = "numpy" },
     { name = "opencv-python-headless" },
     { name = "scipy" },
+    { name = "websockets" },
 ]
 
 [package.optional-dependencies]
@@ -56,6 +57,7 @@ requires-dist = [
     { name = "opencv-python-headless", specifier = ">=4.9" },
     { name = "pyagxarm", marker = "extra == 'real'", git = "https://github.com/agilexrobotics/pyAgxArm?rev=d90e234ba8e408cfa964b38aa9120b3131fc9f85" },
     { name = "scipy", specifier = ">=1.11" },
+    { name = "websockets", specifier = ">=13" },
 ]
 provides-extras = ["sim", "real"]
 

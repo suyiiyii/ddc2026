@@ -7,6 +7,7 @@ dependencies = [
     "numpy>=1.26,<2",
     "scipy>=1.11",
     "opencv-python-headless>=4.9",
+    "websockets>=13",
 ]
 
 [project.optional-dependencies]
