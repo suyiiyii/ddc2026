@@ -78,3 +78,21 @@ def test_save_load_merges(tmp_path):
     got = calib.load(p)
     assert set(got) == {"T_base_overhead", "T_flange_wrist"}
     np.testing.assert_array_equal(got["T_flange_wrist"], 2 * np.eye(4))
+
+
+def test_printable_board_detects_at_scale(tmp_path):
+    """The A4 PNG decodes as the board, at 300 dpi -> 30 mm squares."""
+    import cv2
+
+    from ddc import calibrate
+    from ddc.calib import BOARD
+
+    out = tmp_path / "b.png"
+    assert calibrate.write_board(out) == 0
+    img = cv2.imread(str(out), cv2.IMREAD_GRAYSCALE)
+    assert img.shape == (3508, 2480)
+    corners, ids, _, _ = cv2.aruco.CharucoDetector(BOARD.cv()).detectBoard(img)
+    assert ids is not None and len(ids) == (BOARD.squares[0] - 1) * (BOARD.squares[1] - 1)
+    c = corners.reshape(-1, 2)
+    d = np.linalg.norm(np.diff(c[:2], axis=0))  # neighbouring corners along the board's first row
+    assert abs(d / (300 / 25.4) - BOARD.square * 1000) < 0.5

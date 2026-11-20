@@ -14,7 +14,9 @@ the requested samples kept. Otherwise move the nominal so the board is larger in
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 
+import cv2
 import numpy as np
 
 from . import calib, robot
@@ -25,13 +27,31 @@ from .geometry import invert, make_transform, rotation_error, top_down_rotation
 SIM_OVERHEAD_NOMINAL = np.array([0.0, 0.59, -0.63, 0.5, 0.0, -1.57])
 
 
+def write_board(path: Path, dpi: int = 300) -> int:
+    """A4 page with the board centred. Print at 100 % ("actual size"), then measure a square: it must
+    be 30.0 mm, or the calibration's translations come out scaled."""
+    px_per_m = dpi / 0.0254
+    page = np.full((round(0.297 * px_per_m), round(0.210 * px_per_m)), 255, np.uint8)
+    board = calib.BOARD.image(px_per_m)
+    if board.shape[0] < board.shape[1]:  # landscape board on a portrait page
+        board = np.rot90(board)
+    y, x = (page.shape[0] - board.shape[0]) // 2, (page.shape[1] - board.shape[1]) // 2
+    page[y : y + board.shape[0], x : x + board.shape[1]] = board
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(path), page, [cv2.IMWRITE_PNG_COMPRESSION, 9])
+    print(f"wrote {path} ({dpi} dpi A4); print at 100 % and check one square is {calib.BOARD.square * 1000:.0f} mm")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("camera", choices=["overhead", "wrist"])
+    ap.add_argument("camera", choices=["overhead", "wrist", "board"], help="board: write the printable A4 PNG to --out")
     ap.add_argument("--backend", choices=["sim", "real"], default="sim")
     ap.add_argument("-n", type=int, default=20, help="samples to collect")
     ap.add_argument("--out", default=str(calib.DEFAULT_PATH))
     args = ap.parse_args(argv)
+    if args.camera == "board":
+        return write_board(Path(args.out if args.out != str(calib.DEFAULT_PATH) else "calib/board_a4.png"))
 
     eye_in_hand = args.camera == "wrist"
     rig = open_rig(args.backend, board=("table" if eye_in_hand else "gripper") if args.backend == "sim" else None)

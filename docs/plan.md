@@ -19,7 +19,7 @@
 
 厂商 SDK 离线包在 `vendor/`（不进 git，清单见 `vendor/README.md`）。官方资料：<https://horizonrobotics.feishu.cn/docx/EhdPdK4K8oBMjRx0ATkczMWbndc>
 
-关键事实：`pyAgxArm` 的 `move_p([x,y,z,roll,pitch,yaw])` 由固件算逆运动学（单位 m/rad），并提供 TCP 偏移、`fk`、拖动示教。真机上不用自己写运动学。
+关键事实：`pyAgxArm` 的 `move_p` 由固件算逆运动学，但我们**不用**它：真机和仿真共用 `ddc/kinematics.py` 的数值逆运动学，再统一走 `move_j`。这样两边的关节解一致、可预测，也不会出现固件选了另一组翻转解的情况。固件版本（如 v188）在连接时自动识别。
 
 ## 3. 提前做 vs 现场做
 
@@ -36,7 +36,7 @@
 
 ## 4. 仿真方案
 
-用 MuJoCo，模型取 `mujoco_menagerie/agilex_piper`。不用 Gazebo 和 Isaac：前者依赖 ROS、太重，后者要 NVIDIA 显卡。
+用 MuJoCo，模型由厂商 PiPER-X URDF 生成（含夹爪，`ddc/sim/build_model.py`）。不用 Gazebo 和 Isaac：前者依赖 ROS、太重，后者要 NVIDIA 显卡。
 
 业务代码只写一份，底层分仿真和真机两套实现，用配置项 `backend = sim | real` 切换：
 
@@ -45,7 +45,7 @@ Agent / 识别 / 坐标换算 / 手眼标定        ← 只写一份
   Arm：move_to(pose) / gripper(width) / joints()
   Camera：rgb() / depth() / intrinsics()
         ├─ sim ：MuJoCo（仿真里自己补数值逆运动学）
-        └─ real：pyAgxArm.move_p + pyorbbecsdk2
+        └─ real：共享 IK + pyAgxArm.move_j + pyorbbecsdk2（软件对齐深度到彩色）
 ```
 
 局限：仿真里标定完美、深度无噪声、抓取比真机容易。现场第一天仍按"验设备 → 标定 → 先指认再抓取"推进。
@@ -60,20 +60,20 @@ Agent / 识别 / 坐标换算 / 手眼标定        ← 只写一份
 5. 准备演示道具：带格位的工具盒、烙铁架、镊子、螺丝刀
 
 ### B. 软件（苏一一为主，全部可提前做）
-6. 最小仿真：桌子、PiPER、几件工具、335 俯拍、305 腕部，跑通 Arm/Camera 接口 ← **第一步**
-7. 识别闭环：说"找红色方块" → 识别 → 3D 坐标 → 臂移过去指认
-8. 手眼标定脚本（335 眼在手外、305 眼在手上，OpenCV `calibrateHandEye`），先在仿真里验证
-9. 真机后端：pyAgxArm + pyorbbecsdk2，在 dev54 的虚拟 CAN 上测驱动路径
-10. 板子环境：离线安装脚本、`can_activate.sh`、自检脚本（can0 / 两台相机 / 声卡）
-11. 语音与 Agent：录音 → 转文字 → 大模型调用工具 find / point / photo / pick / hand_over
-12. alldayrec 记忆："刚才 X 放哪了""进度到哪了"
-13. 示教点位录制回放（JSON），工具放固定格位
-14. 演示脚本，以及每一步失败后的降级方案
+6. ✅ 最小仿真：桌子、PiPER、几件工具、335 俯拍、305 腕部，跑通 Arm/Camera 接口
+7. ✅ 识别闭环：说"找红色方块" → 识别 → 3D 坐标 → 臂移过去指认
+8. ✅ 手眼标定脚本（335 眼在手外、305 眼在手上，OpenCV `calibrateHandEye`），仿真误差 < 1 mm / 0.1°（`ddc.calibrate`）
+9. ✅ 真机后端：pyAgxArm + pyorbbecsdk2；对着假控制器在虚拟 CAN 和 arm64 socketcan vcan 上测通
+10. ✅ 板子环境：`scripts/install_x5.sh` 离线安装（arm64 jammy 虚拟机验证），`ddc.selfcheck` 自检（只读）
+11. ✅ 语音与 Agent：按键说话 → 百炼 ASR → 大模型工具调用 → 技能 → 百炼 TTS（`ddc.assistant`）；仿真里用真实服务 5/5 成功
+12. ✅ alldayrec 记忆（最近 30 分钟转写 + 机械臂操作日志）："刚才 X 放哪了""进度到哪了"
+13. ✅ 示教点位与动作录制回放（`ddc.poses`），工具放固定格位（`put_in_slot`）
+14. ✅ 演示脚本与降级方案：见 [demo.md](demo.md)；视觉大模型和大模型故障时自动降级
 
 ### C. 现场（12-05）
-15. 逐个验设备：臂能读关节角、夹爪能开合；OrbbecViewer 能出图；声卡能录音
-16. 固定底座 → 两次手眼标定 → 录格位示教点
-17. 把 `backend` 切到 `real`，跑"说 → 找 → 指"，再加抓取
+15. 逐个验设备：`python3 -m ddc.selfcheck`（臂、夹爪、两台相机、声卡、标定文件、大模型）
+16. 固定底座 → 两次手眼标定（`ddc.calibrate`）→ 录交接位和格位示教点（`ddc.poses`）
+17. 先用 `--backend real --detector color` 离线跑"找 → 指"，再接视觉大模型、语音，最后加抓取。逐步命令见 [demo.md](demo.md) 第 3 节
 
 ## 6. 机器与存储
 
@@ -84,10 +84,15 @@ Agent / 识别 / 坐标换算 / 手眼标定        ← 只写一份
 | dev54 | 48 核 / 15GB / 无 GPU / 负载高 | 只做 Linux 虚拟 CAN 驱动测试 |
 | RDK X5 | 10 TOPS BPU / 8GB | 现场真机：驱动、相机、YOLO；大模型走云端 |
 
-## 7. 待确认
+## 7. 工作范围（仿真实测）
 
-- 主控板是否就定 X5（等下周和杨振昕确认）
+竖直向下够得到的范围：离底座水平 15–42 cm 的半圆环（x ≥ 5 cm），移动高度 14 cm，物体高度不超过约 6 cm。半径 45 cm 处 TCP 最高只能到 13 cm，50 cm 处只有 8 cm。道具和工具盒都要摆在这个环内。
+
+## 8. 待确认
+
+- 主控板是否就定 X5（和杨振昕确认）
 - 臂底座固定方案
 - PiPER 是否随箱带 24V 电源
-- 夹爪最大开口
-- menagerie 里的 PiPER 模型是否带夹爪，关节限位是否与 PiPER-X 一致
+- 杨振昕的 GitHub 用户名（加入私有仓库）
+- Gemini 305 实际支持的彩色分辨率（代码默认 1280×800@30，不对就设 `DDC_WRIST_MODE`）
+- 夹爪最大开口：URDF 为 10 cm，真机待量
