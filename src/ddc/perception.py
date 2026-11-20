@@ -1,0 +1,127 @@
+"""Object detection in RGB images and 3D localisation from aligned depth.
+
+``Detector`` implementations return image-space detections; ``locate`` turns one into a base-frame
+point using the depth frame and the camera's extrinsics. Detectors are swappable: ``ColorDetector``
+is a deterministic baseline for the sim and tests; a vision-LLM detector plugs in behind the same
+protocol for open-vocabulary queries on real images.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Protocol
+
+import cv2
+import numpy as np
+
+from .geometry import transform_points
+from .interfaces import RGBDFrame
+
+
+@dataclass
+class Detection:
+    label: str
+    bbox: tuple[int, int, int, int]  # x0, y0, x1, y1 (pixels, exclusive end)
+    score: float
+    mask: np.ndarray | None = None  # (H, W) bool, optional
+
+    @property
+    def center(self) -> tuple[float, float]:
+        x0, y0, x1, y1 = self.bbox
+        return ((x0 + x1 - 1) / 2, (y0 + y1 - 1) / 2)
+
+
+class Detector(Protocol):
+    def detect(self, rgb: np.ndarray, query: str) -> list[Detection]:
+        """Detections matching ``query``, best first. Empty list if nothing matches."""
+        ...
+
+
+# Hue ranges in OpenCV units (0..179). Saturation/value floors reject the table and grey arm.
+_HUES: dict[str, list[tuple[int, int]]] = {
+    "red": [(0, 8), (172, 179)],
+    "yellow": [(20, 35)],
+    "green": [(45, 85)],
+    "blue": [(100, 130)],
+}
+
+
+class ColorDetector:
+    """Finds saturated blobs whose colour word appears in the query ("red block", "找蓝色的")."""
+
+    _ALIASES = {"红": "red", "黄": "yellow", "绿": "green", "蓝": "blue"}
+
+    def __init__(self, min_area: int = 30, min_saturation: int = 120, min_value: int = 60):
+        self.min_area = min_area
+        self.min_saturation = min_saturation
+        self.min_value = min_value
+
+    def _colour(self, query: str) -> str | None:
+        q = query.lower()
+        for name in _HUES:
+            if name in q:
+                return name
+        for zh, name in self._ALIASES.items():
+            if zh in query:
+                return name
+        return None
+
+    def detect(self, rgb: np.ndarray, query: str) -> list[Detection]:
+        colour = self._colour(query)
+        if colour is None:
+            return []
+        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+        h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+        mask = np.zeros(h.shape, bool)
+        for lo, hi in _HUES[colour]:
+            mask |= (h >= lo) & (h <= hi)
+        mask &= (s >= self.min_saturation) & (v >= self.min_value)
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+        out = []
+        for i in range(1, n):
+            x, y, w, hh, area = stats[i]
+            if area < self.min_area:
+                continue
+            out.append(Detection(label=colour, bbox=(x, y, x + w, y + hh), score=float(area), mask=labels == i))
+        out.sort(key=lambda d: d.score, reverse=True)
+        return out
+
+
+@dataclass
+class Located:
+    position: np.ndarray  # base-frame point at the centre of the object's top surface (m)
+    top_z: float  # height of the top surface above the table (m)
+    n_points: int  # depth pixels used
+
+
+def locate(det: Detection, frame: RGBDFrame, T_base_cam: np.ndarray, erode_px: int = 2) -> Located | None:
+    """Base-frame position of a detected object from aligned depth.
+
+    Uses the depth pixels inside the mask (or the central half of the bbox when there is no mask),
+    eroded to drop edge pixels where depth bleeds onto the background. The top surface is the 80th
+    percentile of height so a few stray background points cannot pull it down.
+    """
+    H, W = frame.depth_m.shape
+    if det.mask is not None:
+        region = det.mask.astype(np.uint8)
+        if erode_px > 0:
+            eroded = cv2.erode(region, np.ones((2 * erode_px + 1,) * 2, np.uint8))
+            if eroded.sum() >= 5:
+                region = eroded
+        region = region.astype(bool)
+    else:
+        x0, y0, x1, y1 = det.bbox
+        cx, cy, hw, hh = (x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0) / 4, (y1 - y0) / 4
+        region = np.zeros((H, W), bool)
+        region[int(cy - hh) : int(np.ceil(cy + hh)), int(cx - hw) : int(np.ceil(cx + hw))] = True
+
+    region &= frame.depth_m > 0
+    vs, us = np.nonzero(region)
+    if len(us) < 5:
+        return None
+    pts_cam = frame.intrinsics.deproject(us, vs, frame.depth_m[vs, us])
+    pts = transform_points(T_base_cam, pts_cam)
+    top_z = float(np.percentile(pts[:, 2], 80))
+    top = pts[pts[:, 2] >= top_z - 0.01]  # points on (or near) the top face
+    xy = np.median(top[:, :2], axis=0)
+    return Located(position=np.array([xy[0], xy[1], top_z]), top_z=top_z, n_points=len(pts))
