@@ -19,6 +19,7 @@ import subprocess
 import time
 import urllib.request
 from collections.abc import Callable
+from pathlib import Path
 
 from . import calib
 
@@ -33,6 +34,35 @@ def check_imports() -> Result:
         except Exception as e:  # noqa: BLE001 - report any import failure
             missing.append(f"{mod} ({type(e).__name__})")
     return ("FAIL", "missing: " + ", ".join(missing)) if missing else ("PASS", "all modules import")
+
+
+def judge_board(model: str, kernel: str, py: tuple, gs_usb: bool) -> Result:
+    """Board identity plus the two things the offline bundle and USB-CAN need (RDK S100P or X5)."""
+    detail = f"{model or 'unknown board'}, kernel {kernel}, python {py[0]}.{py[1]}"
+    if py[:2] != (3, 10):
+        return "FAIL", detail + ": wheels in vendor/ are cp310"
+    if not gs_usb:
+        return "FAIL", detail + ": no gs_usb kernel module, the PiPER USB-CAN adapter will not show up as can0"
+    return "PASS", detail + ", gs_usb available"
+
+
+def check_board() -> Result:
+    import sys
+
+    if platform.system() != "Linux":
+        return "SKIP", "board checks are Linux-only"
+    try:
+        model = Path("/proc/device-tree/model").read_text().strip("\x00\n ")
+    except OSError:
+        model = ""
+    kernel = platform.release()
+    builtin = Path(f"/lib/modules/{kernel}/modules.builtin")
+    gs_usb = (
+        Path("/sys/module/gs_usb").exists()
+        or subprocess.run(["modinfo", "-n", "gs_usb"], capture_output=True).returncode == 0
+        or (builtin.exists() and "gs_usb" in builtin.read_text())
+    )
+    return judge_board(model, kernel, sys.version_info, gs_usb)
 
 
 def parse_can_link(ip_json: str, want_bitrate: int = 1_000_000) -> Result:
@@ -155,10 +185,11 @@ def check_llm() -> Result:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--only", help="comma-separated subset of: imports,can,arm,cameras,audio,calib,llm")
+    ap.add_argument("--only", help="comma-separated subset of: board,imports,can,arm,cameras,audio,calib,llm")
     args = ap.parse_args(argv)
     channel = os.environ.get("DDC_CAN_CHANNEL", "can0")
     checks: dict[str, Callable[[], Result]] = {
+        "board": check_board,
         "imports": check_imports,
         "can": lambda: check_can(channel),
         "arm": lambda: check_arm(channel),

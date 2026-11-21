@@ -49,6 +49,24 @@ def test_move_j_times_out(rig):
     assert not arm.move_j(robot.READY_JOINTS, timeout=0.3)
 
 
+def test_stop_from_another_thread_halts_and_resume_recovers(rig):
+    import threading
+    import time
+
+    arm, fw = rig
+    fw.joint_speed = 0.3
+    threading.Timer(0.2, arm.stop).start()
+    t0 = time.monotonic()
+    assert not arm.move_j(robot.READY_JOINTS)
+    assert time.monotonic() - t0 < 1.0
+    PiperArm._wait(lambda: fw.estop and not fw.enabled, 0.5, "e-stop frame not seen")  # frame in flight
+    assert not arm.move_j(robot.READY_JOINTS) and not arm.set_gripper(0.02)  # refused while halted
+    arm.resume()
+    assert fw.enabled and not fw.estop and not arm.halted
+    fw.joint_speed = 4.0
+    assert arm.move_j(robot.READY_JOINTS)
+
+
 def test_flange_pose_matches_controller_fk(rig):
     arm, _ = rig
     assert arm.move_j(robot.READY_JOINTS)

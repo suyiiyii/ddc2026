@@ -51,3 +51,26 @@ def test_gripper_open_close(world):
     assert abs(world.arm.gripper_width() - 0.06) < 2e-3
     assert world.arm.set_gripper(0.0)
     assert world.arm.gripper_width() < 2e-3
+
+
+def test_stop_mid_move_halts_in_place(world):
+    arm = world.arm
+    start = arm.joint_angles()
+    target = start.copy()
+    target[0] += 0.8
+    steps = [0]
+
+    def hook():  # stop() only sets a flag, so calling it from the step loop is like another thread
+        steps[0] += 1
+        if steps[0] == 100:
+            arm.stop()
+
+    world.add_step_hook(hook)
+    assert not arm.move_j(target)
+    here = arm.joint_angles()
+    assert 0.01 < here[0] - start[0] < 0.5  # stopped partway
+    assert not arm.move_j(start) and not arm.set_gripper(0.02)  # refused while halted
+    world.settle(0.3)
+    np.testing.assert_allclose(arm.joint_angles(), here, atol=0.02)  # held, not drifting on
+    arm.resume()
+    assert arm.move_j(start)

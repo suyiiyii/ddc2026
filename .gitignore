@@ -9,4 +9,4 @@ MUJOCO_LOG.TXT
 calib/
 Log/
 scripts/env.sh
-.x5-site/
+.rdk-site/

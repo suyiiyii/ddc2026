@@ -1,6 +1,6 @@
 """PiPER-X over CAN via pyAgxArm, implementing ``ddc.interfaces.Arm``.
 
-Bring-up on the RDK X5: ``can_activate.sh`` (socketcan ``can0`` at 1 Mbit/s), arm powered (24 V).
+Bring-up on the RDK board (S100P or X5): ``can_activate.sh`` (socketcan ``can0`` at 1 Mbit/s), arm powered (24 V).
 The pyAgxArm driver profile must match the controller firmware; ``firmware="auto"`` (default) reads
 the version over CAN (see vendor/pyAgxArm/docs/piper/piper_api.md, "Firmware Version").
 """
@@ -74,6 +74,7 @@ class PiperArm:
         self._wait(lambda: self._r.get_joint_angles() is not None, connect_timeout, "no joint feedback on CAN (power, can0 up, bitrate?)")
         self._wait(self._r.enable, connect_timeout, "arm did not enable")
         self._r.set_speed_percent(speed_percent)
+        self.halted = False  # set by stop() (any thread); motion is refused until resume()
 
     def _create(self, firmware: str):
         from pyAgxArm import AgxArmFactory, ArmModel, create_agx_arm_config
@@ -120,13 +121,15 @@ class PiperArm:
     def move_j(self, joints, timeout: float = 10.0) -> bool:
         target = np.asarray(joints, float)
         lim = robot.JOINT_LIMITS
+        if self.halted:
+            return False
         if target.shape != (6,) or np.any(target < lim[:, 0] - 1e-6) or np.any(target > lim[:, 1] + 1e-6):
             return False
         self._r.move_j([float(v) for v in target])
         t0 = time.monotonic()
         while time.monotonic() - t0 < timeout:
             time.sleep(0.02)
-            if self.status_error() is not None:
+            if self.halted or self.status_error() is not None:
                 return False
             st = self._r.get_arm_status()
             # Require both: motion_status alone can still read 0 right after the command is sent.
@@ -142,6 +145,8 @@ class PiperArm:
 
     def set_gripper(self, width_m: float, timeout: float = 3.0) -> bool:
         """True once the fingers stop: at the target, or blocked by a grasped object."""
+        if self.halted:
+            return False
         target = float(np.clip(width_m, 0.0, robot.GRIPPER_MAX_WIDTH))
         self._grip.move_gripper_m(value=target, force=self.gripper_force)
         t0 = time.monotonic()
@@ -161,8 +166,18 @@ class PiperArm:
         return False
 
     def stop(self) -> None:
-        """Electronic e-stop: joints brake with damping. Needs ``reset()`` + re-enable afterwards."""
+        """Electronic e-stop (safe from another thread): joints brake with damping; motion is refused
+        until ``resume()``."""
+        self.halted = True
         self._r.electronic_emergency_stop()
+
+    def resume(self, timeout: float = 3.0) -> None:
+        """Leave e-stop: reset the motion controller and re-enable.
+        shortcut: not tried on the real arm yet; the arm may sag when reset, so hold it the first time."""
+        self._r.reset()
+        time.sleep(0.2)
+        self._wait(self._r.enable, timeout, "arm did not re-enable after e-stop")
+        self.halted = False
 
     def close(self) -> None:
         self._r.disconnect()

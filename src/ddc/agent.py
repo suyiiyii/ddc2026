@@ -29,6 +29,10 @@ SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，队友�
 - 工具失败时如实告诉用户原因，不要编造成功。
 - 回复会被语音播报：一到两句中文，口语化，不要列表、不要 markdown、不要报坐标数字。"""
 
+IGNORE = "<忽略>"
+OVERHEAR = f"""
+- 你在持续收音，会听到队友之间的闲聊，转写可能有错字。只有当这句话是对你说的（叫了"小臂"，或明显是要机械臂做事、在问你问题）才处理；否则不要调用工具，只回复 {IGNORE}"""
+
 TOOLS = [
     ("find", "在工作台上找某个物体，返回是否找到、位置和大小。只看不动。", {"query": "物体描述"}),
     ("point", "找到物体并把夹爪悬停在它正上方，指给用户看。", {"query": "物体描述"}),
@@ -100,12 +104,20 @@ class Agent:
     _history: list[dict] = field(default_factory=list)
     _held: tuple[str, np.ndarray] | None = None  # (query, original position) of the held object
     on_tool: Callable[[str, dict, dict], None] | None = None  # UI hook: (name, args, result)
+    on_tool_start: Callable[[str, dict], None] | None = None  # e.g. say "好，我找一下" while it runs
+    overhear: bool = False  # continuous listening: the LLM decides whether it was addressed
+    timings: list[tuple[str, float]] = field(default_factory=list)  # last handle(): (step, seconds)
 
     def handle(self, utterance: str) -> str:
-        messages = [{"role": "system", "content": SYSTEM}, *self._history, {"role": "user", "content": utterance}]
+        """Reply to speak; "" when overhearing and the utterance was not for us."""
+        system = SYSTEM + (OVERHEAR if self.overhear else "")
+        messages = [{"role": "system", "content": system}, *self._history, {"role": "user", "content": utterance}]
         reply = "抱歉，这件事我没能在限定步数内完成。"
+        self.timings = []
         for _ in range(self.max_steps):
+            t0 = time.monotonic()
             msg = self.llm.chat(messages, tool_schemas())
+            self.timings.append(("llm", time.monotonic() - t0))
             calls = msg.get("tool_calls") or []
             messages.append({"role": "assistant", "content": msg.get("content") or "", **({"tool_calls": calls} if calls else {})})
             if not calls:
@@ -117,16 +129,24 @@ class Agent:
                     args = json.loads(call["function"].get("arguments") or "{}")
                 except json.JSONDecodeError:
                     args = {}
+                if self.on_tool_start:
+                    self.on_tool_start(name, args)
+                t0 = time.monotonic()
                 result = self.run_tool(name, args)
+                self.timings.append((name, time.monotonic() - t0))
                 if self.on_tool:
                     self.on_tool(name, args, result)
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result, ensure_ascii=False)})
+        if self.overhear and IGNORE in reply:
+            return ""  # not for us: keep it out of the history too
         # Keep only user/assistant text across turns: tool chatter would bloat every later request.
         self._history = (self._history + [{"role": "user", "content": utterance}, {"role": "assistant", "content": reply}])[-2 * self.history_turns :]
         return reply
 
     # -- tools -----------------------------------------------------------------------------------
     def run_tool(self, name: str, args: dict) -> dict:
+        if self.skills.arm.halted and name != "recall":
+            return {"ok": False, "error": "机械臂已急停，需要先恢复"}
         fn = getattr(self, f"_t_{name}", None)
         if fn is None:
             return {"ok": False, "error": f"unknown tool {name}"}
@@ -150,7 +170,7 @@ class Agent:
         self._record("find", query, loc is not None, loc)
         if loc is None:
             return {"ok": False, "error": "没有在桌面上找到"}
-        reachable = self.skills.ws.contains_xy(loc.position)
+        reachable = bool(self.skills.ws.contains_xy(loc.position))  # numpy bool is not JSON
         return {
             "ok": True,
             "position_m": [round(float(v), 3) for v in loc.position],

@@ -2,7 +2,11 @@
 
     python -m ddc.assistant --backend sim -c "红色方块在哪？指给我看" -c "把它递给我"   # scripted
     python -m ddc.assistant --backend sim --text                                       # type commands
-    python -m ddc.assistant --backend real --voice --tts                                # push-to-talk
+    python -m ddc.assistant --backend real --voice --tts                                # always listening
+    python -m ddc.assistant --backend real --voice --wake 小臂 --tts                     # only "小臂 ..." sentences
+    python -m ddc.assistant --backend real --ptt --tts                                  # push-to-talk
+
+E-stop while the arm moves: say "停" (with --voice), or Ctrl+C. Say or type "恢复" to move again.
 
 Env: DDC_LLM_* / DDC_VLM_* (LLM + vision), DASHSCOPE_API_KEY (speech), ALLDAYREC_* (memory).
 """
@@ -11,7 +15,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import queue
 import sys
+import threading
+import time
 from pathlib import Path
 
 from . import poses
@@ -19,6 +26,102 @@ from .agent import LLM, Agent
 from .backend import open_rig
 from .perception import ColorDetector
 from .skills import Skills
+
+
+STOP_WORDS = ("停", "别动", "stop", "Stop", "STOP")
+RESUME_WORDS = ("恢复", "继续")
+# shortcut: ASR hears "小臂" as these homophones (seen live: 小B); add a DashScope hotword list if it drifts
+WAKE_ALIASES = {"小臂": ("小臂", "小B", "小b", "小比", "小碧", "小必", "小贝", "小背")}
+MAX_AGE = 10.0  # s: a sentence that waited longer (the arm was busy) is stale, drop it
+
+
+class Session:
+    """One utterance at a time through the agent, with an e-stop that works from any thread."""
+
+    def __init__(self, agent: Agent, speak=None, listener=None):
+        self.agent, self.speak, self.listener = agent, speak, listener
+        self.arm = agent.skills.arm
+        self.busy = threading.Event()
+        self._ack: threading.Thread | None = None
+        if speak:
+            agent.on_tool_start = self._acknowledge
+
+    def on_partial(self, text: str) -> None:
+        """Listener hook: a stop word while the arm works halts it at once."""
+        if self.busy.is_set() and not self.arm.halted and any(w in text for w in STOP_WORDS):
+            self.estop(f"听到“{text}”")
+
+    def estop(self, why: str) -> None:
+        self.arm.stop()
+        print(f"  (急停: {why}。说或输入“恢复”后继续)", flush=True)
+
+    def say(self, text: str) -> None:
+        print(f"< {text}", flush=True)
+        if self.speak:
+            self._muted(self.speak, text)
+
+    def _muted(self, fn, *a) -> None:
+        if self.listener:
+            self.listener.muted.set()
+        try:
+            fn(*a)
+        finally:
+            if self.listener:
+                self.listener.muted.clear()
+
+    def _acknowledge(self, name: str, args: dict) -> None:
+        if self._ack is None:  # once per command, while the first tool runs
+            phrase = {"recall": "我想想。"}.get(name, "好，我看一下。" if name in ("find", "point", "photo", "pick") else "好的。")
+            self._ack = threading.Thread(target=self._muted, args=(self.speak, phrase), daemon=True)
+            self._ack.start()
+
+    def handle(self, text: str) -> None:
+        print(f"> {text}", flush=True)
+        if self.arm.halted:
+            if any(w in text for w in RESUME_WORDS):
+                self.arm.resume()
+                self.say("好的，恢复了。")
+            else:
+                print("  (已急停，忽略；说“恢复”继续)", flush=True)
+            return
+        self._ack = None
+        self.busy.set()
+        t0 = time.monotonic()
+        try:
+            reply = self.agent.handle(text)
+        except KeyboardInterrupt:
+            self.estop("Ctrl+C")
+            reply = "已急停。"
+        except Exception as e:  # noqa: BLE001 - LLM down: say so and keep the session alive
+            print(f"  (大模型调用失败: {type(e).__name__}: {e})", flush=True)
+            reply = "抱歉，我的大脑暂时连不上网络，请再说一次。"
+        finally:
+            self.busy.clear()
+        steps = ", ".join(f"{k} {v:.1f}s" for k, v in self.agent.timings)
+        print(f"  (耗时 {time.monotonic() - t0:.1f}s: {steps})", flush=True)
+        if self._ack:
+            self._ack.join()
+        if reply:
+            self.say(reply)
+        else:
+            print("  (不是对我说的，忽略)", flush=True)
+
+
+def listen_loop(listener, wake: str | None):
+    """Sentences from the continuous listener, minus stale ones and (with ``wake``) unaddressed ones."""
+    while True:
+        try:
+            t, text = listener.sentences.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        if time.monotonic() - t > MAX_AGE:
+            print(f"(太久之前的话，忽略: {text})", flush=True)
+        elif len(text) < 2:
+            continue  # "嗯", "啊"
+        elif wake and not any(w in text for w in (*WAKE_ALIASES.get(wake, (wake,)), *RESUME_WORDS)):
+            print(f"(没叫“{wake}”，忽略: {text})", flush=True)
+        else:
+            yield text
 
 
 class FallbackDetector:
@@ -65,13 +168,15 @@ def main(argv=None) -> int:
     ap.add_argument("-w", "--wav", action="append", default=[], type=Path, help="16 kHz mono WAV to transcribe as a command")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--text", action="store_true", help="read commands from stdin")
-    mode.add_argument("--voice", action="store_true", help="push-to-talk microphone input")
+    mode.add_argument("--voice", action="store_true", help="listen continuously; the LLM decides what was meant for it")
+    mode.add_argument("--ptt", action="store_true", help="push-to-talk microphone input")
+    ap.add_argument("--wake", help='with --voice: only handle sentences containing this word, e.g. 小臂')
     ap.add_argument("--tts", action="store_true", help="speak replies")
     ap.add_argument("--record", type=Path, help="sim only: write a third-person MP4 of the session")
     args = ap.parse_args(argv)
 
     rig = open_rig(args.backend)
-    recorder = None
+    recorder = listener = None
     try:
         if args.record and rig.world is not None:
             from .demo import Recorder
@@ -81,12 +186,16 @@ def main(argv=None) -> int:
         if rig.world is not None:
             rig.world.settle(0.3)
         agent = build_agent(rig, args.detector)
+        agent.overhear = args.voice and not args.wake
         speak = None
         if args.tts:
             from .voice import speak
-        listen = None
+        session = Session(agent, speak)
         if args.voice:
-            from .voice import listen_push_to_talk as listen
+            from .voice import Listener
+
+            listener = session.listener = Listener(on_partial=session.on_partial)
+            print("(持续收音中；机械臂动作时说“停”急停)", flush=True)
 
         def utterances():
             yield from args.command
@@ -104,9 +213,13 @@ def main(argv=None) -> int:
                     if line.strip():
                         yield line.strip()
             elif args.voice:
+                yield from listen_loop(listener, args.wake)
+            elif args.ptt:
+                from .voice import listen_push_to_talk
+
                 while True:
                     try:
-                        text = listen()
+                        text = listen_push_to_talk()
                     except RuntimeError as e:  # mic or network hiccup: report and keep listening
                         print(f"(语音出错: {e})")
                         continue
@@ -114,19 +227,13 @@ def main(argv=None) -> int:
                         yield text
 
         for text in utterances():
-            print(f"> {text}", flush=True)
-            try:
-                reply = agent.handle(text)
-            except Exception as e:  # noqa: BLE001 - LLM down: say so and keep the session alive
-                print(f"  (大模型调用失败: {type(e).__name__}: {e})", flush=True)
-                reply = "抱歉，我的大脑暂时连不上网络，请再说一次。"
-            print(f"< {reply}", flush=True)
-            if speak:
-                speak(reply)
+            session.handle(text)
         return 0
     except KeyboardInterrupt:
         return 0
     finally:
+        if listener:
+            listener.close()
         if recorder:
             recorder.close()
         rig.close()

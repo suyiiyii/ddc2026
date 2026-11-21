@@ -133,3 +133,36 @@ def test_put_in_slot(world, make_agent):
     assert r[0]["ok"] and not r[1]["ok"] and r[1]["slots"] == ["slot_1"] and r[2]["ok"]
     world.settle(1.0)
     np.testing.assert_allclose(world.object_pose("red_block")[:2, 3], (0.20, -0.25), atol=0.02)
+
+
+def test_overhear_ignores_chatter_and_keeps_it_out_of_history(make_agent):
+    s = Script({"content": "<忽略>"}, {"content": "好的。"})
+    agent = make_agent(s, overhear=True)
+    assert agent.handle("晚上吃什么") == ""
+    assert "持续收音" in s.requests[0]["messages"][0]["content"]
+    agent.handle("小臂你好")
+    assert [m["content"] for m in s.requests[1]["messages"][1:]] == ["小臂你好"]
+
+
+def test_estop_mid_pick_fails_the_tool_and_refuses_the_next(world, make_agent):
+    steps = [0]
+
+    def hook():
+        steps[0] += 1
+        if steps[0] == 200:
+            world.arm.stop()
+
+    world.add_step_hook(hook)
+    s = Script({"tool_calls": [call("pick", query="黄色方块"), call("hand_over", cid="c2")]}, {"content": "停下了。"})
+    agent = make_agent(s)
+    agent.handle("把黄色方块递给我")
+    res = tool_results(s)
+    assert res[0]["ok"] is False and res[1] == {"ok": False, "error": "机械臂已急停，需要先恢复"}
+    assert [k for k, _ in agent.timings] == ["llm", "pick", "hand_over", "llm"]
+
+
+def test_find_result_is_json(make_agent):
+    s = Script({"tool_calls": [call("find", query="红色方块")]}, {"content": "在桌上。"})
+    make_agent(s).handle("红色方块在哪")
+    (res,) = tool_results(s)  # the tool message was JSON-encoded, so numpy types did not leak
+    assert res["ok"] is True and res["reachable"] is True

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Offline install of the ddc runtime on the RDK X5 (Ubuntu 22.04, Python 3.10, aarch64).
-#   bash scripts/install_x5.sh        # after copying the repo including vendor/ to the board
+# Offline install of the ddc runtime on an RDK S100P or X5 (Ubuntu 22.04, Python 3.10, aarch64).
+#   bash scripts/install_rdk.sh        # after copying the repo including vendor/ to the board
 #
-# Needs only python3.10: pip runs from the vendored wheel and packages go into .x5-site/ with
+# Needs only python3.10: pip runs from the vendored wheel and packages go into .rdk-site/ with
 # --target, so neither python3-venv, system pip nor setuptools are required (none of them are on a
 # stock jammy image). Writes scripts/env.sh. Verified on an arm64 Ubuntu 22.04 VM with no network.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO=$PWD
-SITE=$REPO/.x5-site
+SITE=$REPO/.rdk-site
 W=$REPO/vendor/wheels-aarch64-cp310
 
 python3 -c 'import sys; assert sys.version_info[:2] == (3, 10), sys.version' \

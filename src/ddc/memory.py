@@ -16,7 +16,7 @@ import urllib.request
 from collections.abc import Callable
 from zoneinfo import ZoneInfo
 
-TZ = ZoneInfo("Asia/Shanghai")  # alldayrec timestamps are Beijing wall time; the X5 may run on UTC
+TZ = ZoneInfo("Asia/Shanghai")  # alldayrec timestamps are Beijing wall time; the board may run on UTC
 
 Fetch = Callable[[str, dict], list]
 

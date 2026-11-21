@@ -31,3 +31,11 @@ def test_main_reports_failures(monkeypatch, capsys):
     assert selfcheck.main(["--only", "imports,llm"]) == 1
     out = capsys.readouterr().out
     assert "[PASS] imports" in out and "[FAIL] llm" in out
+
+
+def test_judge_board():
+    from ddc.selfcheck import judge_board
+
+    assert judge_board("D-Robotics RDK S100", "6.1.158-rt58", (3, 10, 12), True)[0] == "PASS"
+    assert "gs_usb" in judge_board("RDK X5", "6.1.83", (3, 10, 12), False)[1]
+    assert judge_board("", "6.1", (3, 12, 0), True)[0] == "FAIL"

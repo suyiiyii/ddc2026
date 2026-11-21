@@ -82,6 +82,7 @@ class SimArm:
         self._limits = robot.JOINT_LIMITS
         # Scratch data for IK so planning never disturbs the running simulation.
         self._ik_data = mujoco.MjData(m)
+        self.halted = False  # set by stop() (any thread); motion is refused until resume()
 
     # -- state -----------------------------------------------------------------------------------
     def reset(self, joints, gripper_width: float = robot.GRIPPER_MAX_WIDTH) -> None:
@@ -112,6 +113,8 @@ class SimArm:
         target = np.asarray(joints, float)
         if target.shape != (6,) or np.any(target < self._limits[:, 0] - 1e-6) or np.any(target > self._limits[:, 1] + 1e-6):
             return False
+        if self.halted:
+            return False
         d = self.world.data
         start = d.ctrl[self._act].copy()
         duration = max(0.3, float(np.max(np.abs(target - start))) / self.max_joint_speed)
@@ -119,6 +122,10 @@ class SimArm:
         t0 = self.world.time
         n = max(1, math.ceil(duration / dt))
         for i in range(1, n + 1):
+            if self.halted:  # e-stop mid-move: hold where the arm is now
+                d.ctrl[self._act] = self.joint_angles()
+                self.world.settle(0.1)
+                return False
             s = _quintic(i / n)
             d.ctrl[self._act] = start + s * (target - start)
             self.world.step()
@@ -140,6 +147,8 @@ class SimArm:
 
     def set_gripper(self, width_m: float, timeout: float = 3.0) -> bool:
         """Returns True once the fingers stop: at the target, or blocked by a grasped object."""
+        if self.halted:
+            return False
         d = self.world.data
         target = float(np.clip(width_m, 0.0, robot.GRIPPER_MAX_WIDTH))
         d.ctrl[self._grip_act] = target / 2
@@ -150,6 +159,13 @@ class SimArm:
                 return True
             self.world.step()
         return False
+
+    def stop(self) -> None:
+        """E-stop (safe from another thread): the current move halts in place, later ones are refused."""
+        self.halted = True
+
+    def resume(self) -> None:
+        self.halted = False
 
     # -- kinematics ------------------------------------------------------------------------------
     def fk(self, joints) -> np.ndarray:

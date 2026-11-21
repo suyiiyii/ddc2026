@@ -2,7 +2,8 @@
 
 ASR: qwen-audio-3.1-asr-flash-streaming over WebSocket (same as alldayrec); ~1.6 s from end of
 audio to final text for a 4 s command. TTS: qwen-audio-3.1-tts-flash over HTTP, ~0.8 s for a short
-reply. Push-to-talk keeps it robust in a noisy hall: Enter to start, Enter to stop.
+reply. ``Listener`` streams the mic continuously (the server splits sentences); push-to-talk is the
+fallback for a noisy hall: Enter to start, Enter to stop.
 
 Env: DASHSCOPE_API_KEY (ASR), DDC_TTS_API_KEY (falls back to DASHSCOPE_API_KEY),
 DDC_AUDIO_IN / DDC_AUDIO_OUT (ALSA device, e.g. plughw:1,0 for the USB card; `arecord -l`).
@@ -10,13 +11,16 @@ DDC_AUDIO_IN / DDC_AUDIO_OUT (ALSA device, e.g. plughw:1,0 for the USB card; `ar
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import platform
+import queue
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.request
 import uuid
 
@@ -35,19 +39,27 @@ def _key(*names: str) -> str:
     raise RuntimeError(f"set {names[0]}")
 
 
-def transcribe(pcm: bytes, rate: int = RATE) -> str:
-    """16-bit mono PCM -> text (final sentences joined)."""
+def _asr_session(rate: int):
+    """Open a streaming ASR task; returns (ws, task_id) once the server has started it."""
     from websockets.sync.client import connect
 
     task = uuid.uuid4().hex
+    ws = connect(ASR_URL, additional_headers={"Authorization": f"Bearer {_key('DASHSCOPE_API_KEY')}"}, max_size=None, compression=None)
+    ws.send(json.dumps({"header": {"action": "run-task", "task_id": task, "streaming": "duplex"}, "payload": {
+        "task_group": "audio", "task": "asr", "function": "recognition", "model": ASR_MODEL,
+        "parameters": {"format": "pcm", "sample_rate": rate, "language_hints": ["zh", "en"]}, "input": {}}}))
+    started = json.loads(ws.recv())
+    if started["header"]["event"] != "task-started":
+        ws.close()
+        raise RuntimeError(f"asr: {started['header'].get('error_message')}")
+    return ws, task
+
+
+def transcribe(pcm: bytes, rate: int = RATE) -> str:
+    """16-bit mono PCM -> text (final sentences joined)."""
     texts = []
-    with connect(ASR_URL, additional_headers={"Authorization": f"Bearer {_key('DASHSCOPE_API_KEY')}"}, max_size=None, compression=None) as ws:
-        ws.send(json.dumps({"header": {"action": "run-task", "task_id": task, "streaming": "duplex"}, "payload": {
-            "task_group": "audio", "task": "asr", "function": "recognition", "model": ASR_MODEL,
-            "parameters": {"format": "pcm", "sample_rate": rate, "language_hints": ["zh", "en"]}, "input": {}}}))
-        started = json.loads(ws.recv())
-        if started["header"]["event"] != "task-started":
-            raise RuntimeError(f"asr: {started['header'].get('error_message')}")
+    ws, task = _asr_session(rate)
+    with ws:
         for k in range(0, len(pcm), 6400):
             ws.send(pcm[k : k + 6400])
         ws.send(json.dumps({"header": {"action": "finish-task", "task_id": task, "streaming": "duplex"}, "payload": {"input": {}}}))
@@ -64,6 +76,7 @@ def transcribe(pcm: bytes, rate: int = RATE) -> str:
     return "".join(texts).strip()
 
 
+@functools.lru_cache(maxsize=32)  # acks like "好，我找一下" repeat: synthesize once
 def synthesize(text: str) -> bytes:
     """Text -> WAV bytes (16 kHz mono)."""
     body = {"model": TTS_MODEL, "input": {"text": text, "voice": TTS_VOICE, "format": "wav", "sample_rate": RATE}}
@@ -136,3 +149,69 @@ def listen_push_to_talk() -> str:
     text = transcribe(pcm)
     print(f"(听到: {text})")
     return text
+
+
+class Listener:
+    """Continuous mic -> streaming ASR, reconnecting on errors.
+
+    Finished sentences go to ``sentences`` as (monotonic time, text); ``on_partial(text)`` sees every
+    interim result too, so a shouted "停" acts before the sentence ends. While ``muted`` is set (we
+    are speaking) silence is streamed instead, so our own voice never becomes a command.
+    """
+
+    def __init__(self, on_partial=None, rate: int = RATE):
+        self.sentences: queue.Queue = queue.Queue()
+        self.on_partial = on_partial
+        self.muted = threading.Event()
+        self.rate = rate
+        self._closed = threading.Event()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def close(self) -> None:
+        self._closed.set()
+
+    def _run(self) -> None:
+        while not self._closed.is_set():
+            try:
+                self._session()
+            except Exception as e:  # noqa: BLE001 - network or mic hiccup: say so and reconnect
+                print(f"(收音中断，2 秒后重连: {type(e).__name__}: {e})", flush=True)
+                time.sleep(2)
+
+    def _session(self) -> None:
+        cmd = record_command()
+        mic = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        ws, task = _asr_session(self.rate)
+        got_audio = threading.Event()
+
+        def pump():
+            try:
+                while not self._closed.is_set() and (chunk := mic.stdout.read(3200)):
+                    got_audio.set()
+                    ws.send(bytes(len(chunk)) if self.muted.is_set() else chunk)
+            finally:
+                ws.close()  # ends the receive loop below
+
+        th = threading.Thread(target=pump, daemon=True)
+        th.start()
+        try:
+            for raw in ws:
+                self.on_message(json.loads(raw))
+        finally:
+            mic.terminate()
+            th.join(timeout=2)
+        if not got_audio.is_set():
+            raise RuntimeError(f"no audio from {cmd[0]}: microphone present and permitted? DDC_AUDIO_IN? (`arecord -l`)")
+
+    def on_message(self, m: dict) -> None:
+        ev = m["header"]["event"]
+        if ev == "task-failed":
+            raise RuntimeError(f"asr: {m['header'].get('error_message')}")
+        s = m.get("payload", {}).get("output", {}).get("sentence") or {}
+        text = (s.get("text") or "").strip()
+        if not text or self.muted.is_set():
+            return
+        if self.on_partial:
+            self.on_partial(text)
+        if s.get("sentence_end"):
+            self.sentences.put((time.monotonic(), text))

@@ -79,6 +79,8 @@ class FakePiperX:
             if d[0] == 0x01:
                 self.estop = True
                 self.enabled = False
+            elif d[0] == 0x02:  # reset after e-stop; enabling is a separate 0x471
+                self.estop = False
         elif aid == 0x4AF and self.software_version:
             for f in self._firmware_frames():
                 self._bus.send(f)
