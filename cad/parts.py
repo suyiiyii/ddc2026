@@ -16,7 +16,7 @@ from build123d import (
 # -- measured on nothing yet: catalogue values / guesses (待实测) ---------------------------------
 LIP_T = 2.0  # handle lip thickness
 LIP_OUT = 10.0  # how far the lip sticks out of the drawer front
-LIP_W = 70.0  # lip width (only bounds the clip width)
+LIP_W = 70.0  # reference only; confirm CLIP_W fits the usable straight span
 GAP_ABOVE_DRAWER = 2.0  # clearance between a drawer's top edge and the shelf above
 DRAWER_D = 152.0
 DRAWER_WALL = 2.0
@@ -30,7 +30,10 @@ X_FRONT = 400.0  # box front from the arm base centre: the sim-recommended place
 CLR = 0.3  # print clearance
 TAB_LEN, TAB_H, TAB_T = 35.0, 30.0, 6.0  # fin: what the gripper pinches (matches DrawerBox.tab_*)
 CLIP_W = 20.0
-BARB = 0.5  # snap ridge height inside the clip slot
+BARB = 0.5  # pressure ridge; the lip has no modeled mating undercut
+PLATE_T = 12.0
+PLATE_X_MIN, PLATE_X_MAX = -120.0, X_FRONT + BOX_D + 30.0
+PLATE_HALF_W = BOX_W / 2 + 40.0
 
 
 def drawer_tab():
@@ -48,7 +51,7 @@ def drawer_tab():
         # slot open toward the drawer
         with Locations(Pos(1, 0, 0)):
             Box(LIP_OUT - 0.5, CLIP_W + 2, slot_h, align=(Align.MIN, Align.CENTER, Align.CENTER), mode=Mode.SUBTRACT)
-        # fin: from the drawer face to TAB_LEN out, TAB_H above the lip; back edge rests on the face
+        # fin: 0.5 mm off the drawer face; TAB_H is measured from the lip mid-plane
         with Locations(Pos(0.5, 0, slot_h / 2)):
             Box(TAB_LEN - 0.5, TAB_T, TAB_H - slot_h / 2, align=(Align.MIN, Align.CENTER, Align.MIN))
     part = p.part
@@ -61,11 +64,12 @@ def drawer_tab():
 
 
 def drawer_stop():
-    """One-way stop taped under the shelf above a drawer: the drawer's back wall passes the ramp when
-    pushed in, and hits the vertical face once the drawer is out MAX_PULL.
+    """Stop taped under the shelf above a drawer; the rear wall hits its vertical face on pull-out.
+    The ramp is for initial insertion if the wall/shelf can deflect enough to pass it.
 
-    x: out of the box (toward the arm), y: along the shelf, z: up; shelf underside at z=0, box front
-    face at x=0 (stick the vertical face STOP_AT mm inside, i.e. at x = -STOP_AT).
+    Local x points out of the box (toward the arm), y runs along the shelf, z is up.
+    Local x=0 is the vertical stop face; place it STOP_AT mm behind the box front.
+    Local z=0 is the mounting face; account for tape thickness under the shelf.
     """
     h = GAP_ABOVE_DRAWER + 2.0  # reaches 2 mm below the drawer's top edge
     length, depth = 40.0, 10.0
@@ -82,17 +86,18 @@ def drawer_stop():
 # sliding toward the arm when a drawer is pulled, and away from it when one is pushed back.
 BLOCKS = ((X_FRONT - 10, BOX_W / 2), (X_FRONT - 10, -BOX_W / 2), (X_FRONT + BOX_D + 10, 0))
 
-STOP_AT = DRAWER_D - MAX_PULL - DRAWER_WALL  # vertical face this far inside the front face
+# Assumes the front-facing surface of the closed drawer's rear wall lies DRAWER_D - DRAWER_WALL
+# behind the box front. Measure that distance directly when setting the installed stop position.
+STOP_AT = DRAWER_D - DRAWER_WALL - MAX_PULL
 
 
 def base_plate():
-    """Common plate for the arm base and the drawer box (12 mm plywood / 6 mm aluminium; CNC/laser).
+    """Common 12 mm plywood plate for the arm base and the drawer box; CNC counterbores from below.
 
     x: from the arm toward the box, y: left, z: up; arm base centre at the origin.
     """
-    t = 12.0
-    x0, x1 = -120.0, X_FRONT + BOX_D + 30.0
-    hw = BOX_W / 2 + 40.0
+    t = PLATE_T
+    x0, x1, hw = PLATE_X_MIN, PLATE_X_MAX, PLATE_HALF_W
     with BuildPart() as p:
         Box(x1 - x0, 2 * hw, t, align=(Align.MIN, Align.CENTER, Align.MAX), mode=Mode.ADD)
         p.part = p.part.moved(Pos(x0, 0, 0))
@@ -107,8 +112,7 @@ def base_plate():
         # box locating blocks: 2 x M4 per block, at the two front corners and the middle of the back
         for bx, by in BLOCKS:
             for d in (-10, 10):
-                off = Pos(bx, by + d, -t) if abs(by) > 1 else Pos(bx, d, -t)  # holes along y
-                with Locations(off):
+                with Locations(Pos(bx, by + d, -t)):
                     Cylinder(2.2, t, align=(Align.CENTER, Align.CENTER, Align.MIN))
         # clamp zones are the plate's free edges; cable slot behind the arm base for the aviation plug
         with Locations(Pos(-ARM_FOOT / 2 - 25, 0, -t)):
@@ -117,7 +121,7 @@ def base_plate():
 
 
 def corner_block():
-    """Printed locating block screwed to the plate (2 x M4) that the box corner butts against."""
+    """One of three printed blocks (2 x M4 each); locates the box in x, not y."""
     with BuildPart() as p:
         Box(20, 40, 12, align=(Align.CENTER, Align.CENTER, Align.MIN))
         for d in (-10, 10):

@@ -1,16 +1,16 @@
 """Plan drawer open/close keyframes and in-drawer picks for PiPER-X in sim, with collision checks.
 
 For each drawer it searches the gripper pitch/yaw for pinching the printed tab, solves IK for every
-keyframe (approach, pinch, pull in 1 cm steps, release, retreat; the same backwards to close), and
-checks every keyframe and the joint-space interpolation between them (what ``move_j`` executes)
-against the box, the drawers, the table and the wrist-camera proxy. Only fingers vs the tab are
-allowed to touch. The top-down pick inside the pulled-out drawer is checked the same way.
+keyframe, and samples the joint-space interpolation against the box, drawers, table and wrist-camera
+proxy. Each segment moves at the previous gripper width, then changes width at the destination.
+Finger contact with the target tab is allowed during drawer moves. In-drawer picks use the same checker.
+This is a geometric check at nominal drawer displacements, not a contact-dynamics or grasp check.
 
     uv run python -m ddc.sim.drawer_plan scan              # placements x rows -> table
     uv run python -m ddc.sim.drawer_plan write --x-front 0.40 --out calib/drawers.json
 
-Arm collision shapes are MuJoCo convex hulls of the vendor meshes, so they are larger than the real
-links: a reported collision may be a near miss on the real arm, never the other way round.
+Arm collision shapes are MuJoCo convex hulls of the vendor meshes; the collision filters, dimensions,
+and wrist-camera proxy are simulation assumptions. Use the physics check before relying on a plan.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,7 +27,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from .. import kinematics, robot
-from ..drawers import OVER_DRAWER_CLEARANCE, DrawerBox, save_routine
+from ..drawers import OVER_DRAWER_CLEARANCE, DrawerBox
 from ..geometry import invert, make_transform, top_down_rotation
 from ..skills import FINGERTIP_BELOW_TCP
 from .scene import SceneConfig
@@ -34,6 +35,7 @@ from .world import SimWorld
 
 OPEN_W = 0.03  # finger opening around the 6 mm tab
 BACK_OFF = 0.05  # approach/retreat distance along the tool axis
+CLOSE_SEAT = (0.008, 0.006, 0.004, 0.002)  # extra forward travel to take up slip at the closed stop
 PITCHES = (0, 15, 30, 45, 60)  # tool axis below horizontal, degrees
 YAWS = (0, 15, -15)
 # In-drawer pick search: tool tilt from vertical (deg), yaw (fingers across / along the drawer), item
@@ -111,12 +113,27 @@ class Planner:
         return hits
 
     def check_path(self, keys: list[tuple], did: str, allow=frozenset(), steps: int = 6) -> str:
-        """keys: (q, width, pull). Checks each key and joint-linear samples to the next. '' if clear."""
-        for (q0, w0, s0), (q1, w1, s1) in zip(keys, keys[1:]):
-            for t in np.linspace(0, 1, steps):
-                hits = self.collisions(q0 + t * (q1 - q0), w0 if t < 1 else w1, did, s0 + t * (s1 - s0), allow)
-                if hits:
-                    return ", ".join(sorted(set(hits))[:3])
+        """Sample (joints, width, drawer pull) in replay order. Return '' if clear."""
+        if not keys:
+            return ""
+        q0, w0, s0 = keys[0]
+        hits = self.collisions(q0, w0, did, s0, allow)
+        if hits:
+            return ", ".join(sorted(set(hits))[:3])
+        for q1, w1, s1 in keys[1:]:
+            intervals = max(steps - 1, math.ceil(np.max(np.abs(q1 - q0)) / 0.05), math.ceil(abs(s1 - s0) / 0.002))
+            if s1 != s0 or np.any(q0 != q1):
+                for i in range(1, intervals + 1):
+                    t = i / intervals
+                    hits = self.collisions(q0 + t * (q1 - q0), w0, did, s0 + t * (s1 - s0), allow)
+                    if hits:
+                        return ", ".join(sorted(set(hits))[:3])
+            if w1 != w0:
+                for w in np.linspace(w0, w1, math.ceil(abs(w1 - w0) / 0.002) + 1)[1:]:
+                    hits = self.collisions(q1, w, did, s1, allow)
+                    if hits:
+                        return ", ".join(sorted(set(hits))[:3])
+            q0, w0, s0 = q1, w1, s1
         return ""
 
     # -- drawer moves ----------------------------------------------------------------------------
@@ -133,7 +150,7 @@ class Planner:
         if b.parse(did)[0] not in b.tab_rows:
             return Result(False, "reach", "这一行没装拉片")
         tab = {self.m.geom(f"{did}_tab").id}
-        pulls = np.round(np.arange(0, b.max_pull + 1e-9, 0.01), 3)
+        pulls = np.linspace(0.0, b.max_pull, math.ceil(b.max_pull / 0.01) + 1)
         g0 = self.grasp_tcp(did, 0.0, R)
         q_grasp = self.ik(R, g0, robot.READY_JOINTS)
         if q_grasp is None:
@@ -147,17 +164,17 @@ class Planner:
             if q is None:
                 return Result(False, "pull", f"拉到 {s * 100:.0f} cm 时没有连续解")
             pull_q.append(q)
-        q_ret = self.ik(R, self.grasp_tcp(did, b.max_pull, R) - BACK_OFF * R[:, 2], pull_q[-1], 2.0)
+        ret_tcp = self.grasp_tcp(did, b.max_pull, R) - BACK_OFF * R[:, 2]
+        q_ret = self.ik(R, ret_tcp, pull_q[-1], 2.0)
         if q_ret is None:
             return Result(False, "pull", "拉开后退不出来")
         # Then rise above the open drawer's walls before anything else moves the arm (a joint move from
         # the retreat pose straight to "ready" or into a top-down pose sweeps through the drawer).
         r_row, _ = b.parse(did)
-        ret_tcp = self.grasp_tcp(did, b.max_pull, R) - BACK_OFF * R[:, 2]
-        q_lift = self.ik(R, (ret_tcp[0], ret_tcp[1], max(ret_tcp[2], b.top_z(r_row) + 0.06)), q_ret, 2.0)
+        lift_z = max(ret_tcp[2], b.top_z(r_row) + 0.06)
+        q_lift = self.ik(R, (ret_tcp[0], ret_tcp[1], lift_z), q_ret, 2.0)
         if q_lift is None:
             return Result(False, "pull", "拉开后抬不起来")
-        lift_z = max(ret_tcp[2], b.top_z(r_row) + 0.06)
         q_via = self.ik(R, (min(ret_tcp[0], 0.15), ret_tcp[1], lift_z), q_lift, 2.0)  # pull back toward the base at that height
         if q_via is None:
             return Result(False, "pull", "拉开后撤不回来")
@@ -171,13 +188,29 @@ class Planner:
             return Result(False, "collide", hit)
         closing = [(HOME, OPEN_W, smax), (q_via, OPEN_W, smax), (q_lift, OPEN_W, smax), (q_ret, OPEN_W, smax), (pull_q[-1], OPEN_W, smax)]
         closing += [(q, 0.0, float(s)) for q, s in zip(pull_q[::-1], pulls[::-1])]
-        closing += [(q_grasp, OPEN_W, 0.0), (q_pre, OPEN_W, 0.0), (HOME, OPEN_W, 0.0)]
+        # The tab can slip a few mm within the pinch. Seat against the closed stop before opening
+        # the fingers; only use overtravel that also leaves a collision-checked release and retreat.
         hit = self.check_path(closing, did, allow=tab)
         if hit:
             return Result(False, "collide", hit)
-        keys = lambda seq: np.array([[*q, w] for q, w, _ in seq[1:-1]])  # noqa: E731 - going home is go_pose()'s job
-        # The first pull/push key repeats the pinch pose with width 0: that is where the fingers close.
-        return Result(True, pitch=pitch, yaw=yaw, open_keys=keys(opening), close_keys=keys(closing))
+        for travel in (*CLOSE_SEAT, 0.0):
+            q_seat = self.ik(R, g0 + (travel, 0.0, 0.0), q_grasp, 0.35) if travel else q_grasp
+            if q_seat is None:
+                continue
+            seat = [(q_seat, 0.0, 0.0), (q_seat, OPEN_W, 0.0), (q_pre, OPEN_W, 0.0), (HOME, OPEN_W, 0.0)]
+            hit = self.check_path([closing[-1], *seat], did, allow=tab)
+            if not hit:
+                closing += seat if travel else seat[1:]
+                break
+        else:
+            return Result(False, "collide", hit)
+        # Ready is an explicit checked key at both ends. The controller must already be at ready
+        # before replay; leaving it implicit would drop the checked return from the executed path.
+        return Result(
+            True, pitch=pitch, yaw=yaw,
+            open_keys=np.array([[*q, w] for q, w, _ in opening]),
+            close_keys=np.array([[*q, w] for q, w, _ in closing]),
+        )
 
     def plan_pick(self, did: str, obj_h: float = 0.03, obj_w: float = 0.03) -> tuple[np.ndarray | None, str]:
         """Keyframes for picking one item out of the pulled-out drawer: ready -> above it (drawer wall
@@ -209,8 +242,13 @@ class Planner:
                     seq = [(HOME, w, s), (q_hi, w, s), (q_lo, w, s), (q_lo, 0.0, s), (q_hi, 0.0, s), (HOME, 0.0, s)]
                     hit = self.check_path(seq, did)
                     if not hit:
+                        # The command stays at zero after pinch, but the item can hold the jaws
+                        # apart. Also check the lift/return at the nominal blocked width.
+                        blocked_w = min(obj_w, robot.GRIPPER_MAX_WIDTH)
+                        hit = self.check_path([(q, blocked_w, s) for q in (q_lo, q_hi, HOME)], did)
+                    if not hit:
                         self.pick_spot[did] = np.array([x, floor[1], floor[2]])  # where the item must lie, drawer pulled out
-                        return np.array([[*q, ww] for q, ww, _ in seq[1:]]), ""
+                        return np.array([[*q, ww] for q, ww, _ in seq]), ""
                     why = why or hit
         return None, why
 
@@ -234,28 +272,32 @@ def scan(x_fronts, rows, box: DrawerBox) -> dict:
     for xf in x_fronts:
         b = dataclasses.replace(box, x_front=float(xf))
         pl = Planner(b)
-        for r in rows:
-            for c in range(1, b.cols + 1):
-                did = f"r{r}c{c}"
-                res = pl.best(did)
-                keys, pick = pl.plan_pick(did) if res.ok else (None, "-")
-                out[(round(float(xf), 3), did)] = (res, keys, pick)
-                tag = ("OK" if res.ok else f"{res.stage}: {res.reason}") + f" (pitch {res.pitch:.0f} yaw {res.yaw:+.0f})"
-                print(f"x_front {xf:.2f} {did}: drawer {tag}; pick {'OK' if pick == '' else pick}", flush=True)
+        try:
+            for r in rows:
+                for c in range(1, b.cols + 1):
+                    did = f"r{r}c{c}"
+                    res = pl.best(did)
+                    keys, pick = pl.plan_pick(did) if res.ok else (None, "-")
+                    out[(round(float(xf), 3), did)] = (res, keys, pick)
+                    tag = ("OK" if res.ok else f"{res.stage}: {res.reason}") + f" (pitch {res.pitch:.0f} yaw {res.yaw:+.0f})"
+                    print(f"x_front {xf:.2f} {did}: drawer {tag}; kinematic pick {'OK' if pick == '' else pick}", flush=True)
+        finally:
+            pl.world.close()
     return out
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("action", choices=["scan", "write"])
-    ap.add_argument("--x-front", type=float, nargs="*", default=[0.36, 0.38, 0.40, 0.42, 0.44, 0.46, 0.48])
-    ap.add_argument("--rows", type=int, nargs="*", default=[1, 2, 3, 4])
-    ap.add_argument("--tab-rows", type=int, nargs="*", default=list(DrawerBox().tab_rows), help="rows fitted with a tab")
+    defaults = DrawerBox()
+    ap.add_argument("--x-front", type=float, nargs="+")
+    ap.add_argument("--rows", type=int, nargs="+", choices=range(1, defaults.rows + 1))
+    ap.add_argument("--tab-rows", type=int, nargs="+", choices=range(1, defaults.rows + 1), default=defaults.tab_rows, help="rows fitted with a tab")
     ap.add_argument("--json", type=Path, help="scan: also write the results table here")
-    ap.add_argument("--out", type=Path, default=Path("calib/drawers.json"))
+    ap.add_argument("--out", type=Path, default=Path("calib/drawers.json"), help="write: replace the sim routines file")
     a = ap.parse_args(argv)
     if a.action == "scan":
-        res = scan(a.x_front, a.rows, DrawerBox(tab_rows=tuple(a.tab_rows)))
+        res = scan(a.x_front or (0.36, 0.38, 0.40, 0.42, 0.44, 0.46, 0.48), a.rows or (1, 2, 3, 4), DrawerBox(tab_rows=tuple(a.tab_rows)))
         if a.json:
             rows = [
                 {"x_front": xf, "drawer": did, "drawer_ok": r.ok, "pitch": r.pitch, "yaw": r.yaw, "stage": r.stage, "reason": r.reason, "pick_ok": p == "", "pick": p}
@@ -263,19 +305,33 @@ def main(argv=None) -> int:
             ]
             a.json.write_text(json.dumps(rows, ensure_ascii=False, indent=1))
         return 0
-    b = DrawerBox(x_front=a.x_front[0], tab_rows=tuple(a.tab_rows))
+    if a.x_front and len(a.x_front) != 1:
+        ap.error("write needs one --x-front")
+    b = DrawerBox(x_front=a.x_front[0] if a.x_front else defaults.x_front, tab_rows=tuple(a.tab_rows))
     pl = Planner(b)
-    for r in a.rows:
-        for c in range(1, b.cols + 1):
-            did = f"r{r}c{c}"
-            res = pl.best(did)
-            if res.ok:
-                save_routine(did, "open", res.open_keys, a.out)
-                save_routine(did, "close", res.close_keys, a.out)
-            pick, why = pl.plan_pick(did) if res.ok else (None, "")
-            if pick is not None:
-                save_routine(did, "pick", pick, a.out)
-            print(did, ("open/close" if res.ok else f"skipped ({res.stage}: {res.reason})") + (" + pick" if pick is not None else f"; no pick: {why}"))
+    routines = {}
+    try:
+        for r in a.rows or b.tab_rows:
+            for c in range(1, b.cols + 1):
+                did = f"r{r}c{c}"
+                res = pl.best(did)
+                if not res.ok:
+                    print(f"{did}: skipped ({res.stage}: {res.reason})", flush=True)
+                    continue
+                acts = {"open": res.open_keys, "close": res.close_keys}
+                if r == 1:
+                    pick, why = pl.plan_pick(did)
+                    if pick is not None:
+                        acts["pick"] = pick
+                    detail = "+ pick" if pick is not None else f"; no pick: {why}"
+                else:
+                    detail = "; open/close only (show)"
+                routines[did] = {action: keys.round(5).tolist() for action, keys in acts.items()}
+                print(f"{did}: open/close {detail}", flush=True)
+    finally:
+        pl.world.close()
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    a.out.write_text(json.dumps(routines, indent=2) + "\n")
     return 0
 
 

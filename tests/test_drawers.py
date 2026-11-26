@@ -71,6 +71,8 @@ def test_open_pick_hand_over_close_in_sim(tmp_path):
         [
             {"tool_calls": [{"id": "1", "type": "function", "function": {"name": "drawer_lookup", "arguments": json.dumps({"query": "红色方块"})}}]},
             {"tool_calls": [{"id": "2", "type": "function", "function": {"name": "open_drawer", "arguments": json.dumps({"drawer": DID})}}]},
+            {"tool_calls": [{"id": "bad-close", "type": "function", "function": {"name": "close_drawer", "arguments": '{"drawer":"r1c2"}'}}]},
+            {"tool_calls": [{"id": "bad-pick", "type": "function", "function": {"name": "pick", "arguments": '{"query":"螺丝刀"}'}}]},
             {"tool_calls": [{"id": "3", "type": "function", "function": {"name": "pick", "arguments": json.dumps({"query": "红色方块"})}}]},
             {"tool_calls": [{"id": "4", "type": "function", "function": {"name": "hand_over", "arguments": "{}"}}]},
             {"tool_calls": [{"id": "5", "type": "function", "function": {"name": "close_drawer", "arguments": json.dumps({"drawer": DID})}}]},
@@ -78,16 +80,58 @@ def test_open_pick_hand_over_close_in_sim(tmp_path):
         ]
     )
     results = []
+    wrong_drawer_results = []
+
+    def observe(name, args, result):
+        entry = (name, result, float(world.data.qpos[jq]))
+        if (name, args) in (("close_drawer", {"drawer": "r1c2"}), ("pick", {"query": "螺丝刀"})):
+            wrong_drawer_results.append(entry)
+        else:
+            results.append(entry)
     agent = Agent(skills, LLM("http://llm.invalid/v1", "k", "m", transport=lambda *a: {"choices": [{"message": next(script)}]}), drawers=ds, max_steps=8)
-    agent.on_tool = lambda name, args, result: results.append((name, result, float(world.data.qpos[jq])))
+    agent.on_tool = observe
     assert agent.handle("把红色方块拿给我") == "给你。"
 
     by = {name: (r, q) for name, r, q in results}
     assert by["drawer_lookup"][0]["found"][0]["drawer"] == DID
+    assert [name for name, _, _ in wrong_drawer_results] == ["close_drawer", "pick"]
+    assert all(not r["ok"] and travel > box.max_pull - 0.015 for _, r, travel in wrong_drawer_results)
+    assert not agent.run_tool("find", {"query": "红色方块"})["ok"]  # never parks through the drawer box
     assert by["open_drawer"][0]["ok"] and by["open_drawer"][1] > box.max_pull - 0.015, results
     assert by["pick"][0]["ok"], results
     assert by["hand_over"][0]["ok"]
-    assert by["close_drawer"][0]["ok"] and by["close_drawer"][1] < 0.01, results
+    assert by["close_drawer"][0]["ok"] and by["close_drawer"][1] <= 0.003, results
+    assert np.max(np.abs(world.arm.joint_angles() - robot.READY_JOINTS)) <= drawers.READY_TOLERANCE
     assert not inv.where("红色")  # taken out of the inventory
     bz = world.data.body("red_block").xpos
     assert np.hypot(bz[0] - p[0], bz[1] - p[1]) > 0.1  # it left the drawer
+
+
+def test_failed_gripper_latches_drawer_replay_instead_of_continuing(tmp_path):
+    ready = robot.READY_JOINTS
+
+    class Arm:
+        halted = False
+        joints_sent = []
+        gripper_sent = []
+
+        def joint_angles(self):
+            return ready
+
+        def move_j(self, joints):
+            self.joints_sent.append(joints)
+            return True
+
+        def set_gripper(self, width):
+            self.gripper_sent.append(width)
+            return width != 0
+
+    arm = Arm()
+    skill = Skills(arm, None, np.eye(4), ColorDetector(), poses=poses.load(tmp_path / "none.json"))
+    keys = np.array([[*ready, .03], [*ready, 0.], [*ready, .03]])
+    ds = DrawerSkills(skill, DrawerBox(), {DID: {"open": keys, "close": keys}}, Inventory(tmp_path / "inv.json"))
+    assert not ds.open(DID)[0]
+    assert ds.faulted and ds.open_id is None
+    assert arm.gripper_sent == [.03, 0.] and len(arm.joints_sent) == 2
+    assert not ds.open(DID)[0] and not ds.close(DID)[0]
+    assert arm.gripper_sent == [.03, 0.] and len(arm.joints_sent) == 2

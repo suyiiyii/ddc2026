@@ -79,6 +79,9 @@ class Session:
         print(f"> {text}", flush=True)
         if self.arm.halted:
             if any(w in text for w in RESUME_WORDS):
+                if self.agent.drawers and self.agent.drawers.faulted:
+                    self.say("抽屉动作中断，不能语音恢复。请人工复位后重启。")
+                    return
                 self.arm.resume()
                 self.say("好的，恢复了。")
             else:
@@ -157,12 +160,18 @@ def build_agent(rig, detector: str, drawers: bool = False) -> Agent:
         pass
     agent = Agent(skills, LLM.from_env(), memory=memory)
     if drawers:
-        from .drawers import DrawerBox, DrawerSkills, Inventory, load_routines
+        from .drawers import ROUTINES_PATH, TAUGHT_ROUTINES_PATH, DrawerBox, DrawerSkills, Inventory, load_routines
 
-        routines = load_routines()
-        if not routines:
-            raise SystemExit("no drawer keyframes in calib/drawers.json: teach them (python -m ddc.drawers add-key) or, in sim, run python -m ddc.sim.drawer_plan write")
+        real = rig.backend == "real"
+        path = TAUGHT_ROUTINES_PATH if real else ROUTINES_PATH
+        routines = load_routines(path)
         agent.drawers = DrawerSkills(skills, DrawerBox(), routines, Inventory())
+        if not agent.drawers.available():
+            raise SystemExit(f"no paired drawer routines in {path}; teach on the real arm or run drawer_plan write for sim")
+        if real:
+            taught = json.loads(poses.DEFAULT_PATH.read_text()) if poses.DEFAULT_PATH.exists() else {}
+            if "hand_over" not in taught:
+                skills.poses.pop("hand_over", None)  # never replay the simulated handover on the real arm
     agent.on_tool = lambda name, args, res: print(f"  [{name}] {json.dumps(args, ensure_ascii=False)} -> {json.dumps(res, ensure_ascii=False)}", flush=True)
     return agent
 
@@ -180,8 +189,11 @@ def main(argv=None) -> int:
     ap.add_argument("--wake", help='with --voice: only handle sentences containing this word, e.g. 小臂')
     ap.add_argument("--tts", action="store_true", help="speak replies")
     ap.add_argument("--record", type=Path, help="sim only: write a third-person MP4 of the session")
-    ap.add_argument("--drawers", action="store_true", help="drawer parts box on the bench: calib/drawers.json keyframes + calib/inventory.json")
+    ap.add_argument("--drawers", action="store_true", help="drawer-only mode; use sim or separately taught drawer keyframes")
+    ap.add_argument("--confirm-drawer-start", action="store_true", help="real drawer mode: operator verified ready pose, empty gripper and all drawers closed")
     args = ap.parse_args(argv)
+    if args.drawers and args.backend == "real" and not args.confirm_drawer_start:
+        ap.error("real drawer mode requires --confirm-drawer-start")
 
     rig = open_rig(args.backend, drawers=args.drawers)
     recorder = listener = None

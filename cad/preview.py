@@ -53,7 +53,7 @@ def plate_drawing(out: Path) -> Path:
     import parts as P
 
     fig, ax = plt.subplots(figsize=(11, 7.5))
-    x0, x1, hw = -120.0, P.X_FRONT + P.BOX_D + 30.0, P.BOX_W / 2 + 40.0
+    x0, x1, hw = P.PLATE_X_MIN, P.PLATE_X_MAX, P.PLATE_HALF_W
     ax.add_patch(plt.Rectangle((x0, -hw), x1 - x0, 2 * hw, fill=False, lw=1.5))
     ax.add_patch(plt.Rectangle((-P.ARM_FOOT / 2, -P.ARM_FOOT / 2), P.ARM_FOOT, P.ARM_FOOT, fill=False, ls="--", color="gray"))
     ax.text(0, -P.ARM_FOOT / 2 - 14, "arm base (outline: TO MEASURE)", ha="center", fontsize=8, color="gray")
@@ -61,18 +61,20 @@ def plate_drawing(out: Path) -> Path:
         for sy in (-1, 1):
             ax.add_patch(plt.Circle((sx * P.ARM_HOLE_PITCH / 2, sy * P.ARM_HOLE_PITCH / 2), 5.0, fill=False, color="tab:red"))
             ax.add_patch(plt.Circle((sx * P.ARM_HOLE_PITCH / 2, sy * P.ARM_HOLE_PITCH / 2), 2.75, color="tab:red"))
-    ax.annotate(f"4x M5 clearance Ø5.5, c'bore Ø10x6 from below\npitch {P.ARM_HOLE_PITCH:.0f}, square assumed (manual: 70 mm; layout TO MEASURE)", (35, 35), (60, 120), fontsize=8, arrowprops=dict(arrowstyle="->"))
+    pitch = P.ARM_HOLE_PITCH
+    ax.annotate(f"4x M5 clearance Ø5.5, c'bore Ø10x6 from below\npitch {pitch:.0f}, square assumed (manual: 70 mm; layout TO MEASURE)", (pitch / 2, pitch / 2), (60, 120), fontsize=8, arrowprops=dict(arrowstyle="->"))
     ax.add_patch(plt.Rectangle((P.X_FRONT, -P.BOX_W / 2), P.BOX_D, P.BOX_W, fill=False, ls="--", color="tab:green"))
     ax.text(P.X_FRONT + P.BOX_D / 2, 0, "drawer box\n(fronts face the arm)", ha="center", va="center", fontsize=9, color="tab:green")
     for bx, by in P.BLOCKS:
+        ax.add_patch(plt.Rectangle((bx - 10, by - 20), 20, 40, fill=False, color="tab:blue"))
         for d in (-10, 10):
-            ax.add_patch(plt.Circle((bx, by + d) if abs(by) > 1 else (bx, d), 2.2, color="tab:blue"))
+            ax.add_patch(plt.Circle((bx, by + d), 2.2, color="tab:blue"))
     ax.text(P.X_FRONT - 10, P.BOX_W / 2 + 30, "2x M4 per corner block", ha="center", fontsize=8, color="tab:blue")
     ax.add_patch(plt.Rectangle((-P.ARM_FOOT / 2 - 35, -20), 20, 40, color="0.8"))
     ax.text(-P.ARM_FOOT / 2 - 25, 28, "cable slot", ha="center", fontsize=8)
     ax.annotate("", (P.X_FRONT, -hw + 25), (0, -hw + 25), arrowprops=dict(arrowstyle="<->"))
     ax.text(P.X_FRONT / 2, -hw + 32, f"X_FRONT = {P.X_FRONT:.0f} (arm centre to drawer fronts)", ha="center", fontsize=9)
-    ax.text(x0 + 5, hw - 20, f"plate {x1 - x0:.0f} x {2 * hw:.0f} x 12 mm; arm base centre at (0,0); clamp on the free edges", fontsize=9)
+    ax.text(x0 + 5, hw - 20, f"plate {x1 - x0:.0f} x {2 * hw:.0f} x {P.PLATE_T:g} mm; arm base centre at (0,0); clamp on the free edges", fontsize=9)
     ax.set_aspect("equal")
     ax.set_xlim(x0 - 20, x1 + 20), ax.set_ylim(-hw - 20, hw + 20)
     ax.set_xlabel("x (mm, toward the box)"), ax.set_ylabel("y (mm)")
