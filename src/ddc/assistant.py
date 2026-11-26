@@ -140,7 +140,7 @@ class FallbackDetector:
         return dets or self.backup.detect(rgb, query)
 
 
-def build_agent(rig, detector: str) -> Agent:
+def build_agent(rig, detector: str, drawers: bool = False) -> Agent:
     if detector == "vlm":
         from .vlm import VLMDetector
 
@@ -156,6 +156,13 @@ def build_agent(rig, detector: str) -> Agent:
     except (ImportError, RuntimeError):
         pass
     agent = Agent(skills, LLM.from_env(), memory=memory)
+    if drawers:
+        from .drawers import DrawerBox, DrawerSkills, Inventory, load_routines
+
+        routines = load_routines()
+        if not routines:
+            raise SystemExit("no drawer keyframes in calib/drawers.json: teach them (python -m ddc.drawers add-key) or, in sim, run python -m ddc.sim.drawer_plan write")
+        agent.drawers = DrawerSkills(skills, DrawerBox(), routines, Inventory())
     agent.on_tool = lambda name, args, res: print(f"  [{name}] {json.dumps(args, ensure_ascii=False)} -> {json.dumps(res, ensure_ascii=False)}", flush=True)
     return agent
 
@@ -173,9 +180,10 @@ def main(argv=None) -> int:
     ap.add_argument("--wake", help='with --voice: only handle sentences containing this word, e.g. 小臂')
     ap.add_argument("--tts", action="store_true", help="speak replies")
     ap.add_argument("--record", type=Path, help="sim only: write a third-person MP4 of the session")
+    ap.add_argument("--drawers", action="store_true", help="drawer parts box on the bench: calib/drawers.json keyframes + calib/inventory.json")
     args = ap.parse_args(argv)
 
-    rig = open_rig(args.backend)
+    rig = open_rig(args.backend, drawers=args.drawers)
     recorder = listener = None
     try:
         if args.record and rig.world is not None:
@@ -185,7 +193,7 @@ def main(argv=None) -> int:
             recorder = Recorder(rig.world, args.record)
         if rig.world is not None:
             rig.world.settle(0.3)
-        agent = build_agent(rig, args.detector)
+        agent = build_agent(rig, args.detector, args.drawers)
         agent.overhear = args.voice and not args.wake
         speak = None
         if args.tts:

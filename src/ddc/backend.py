@@ -48,13 +48,19 @@ def _mode(s: str) -> tuple[int, int, int]:
     return int(w), int(h), int(fps)
 
 
-def open_rig(backend: str, board: str | None = None) -> Rig:
-    """``board`` (sim only): place the calibration board on the "gripper" or the "table"."""
+def open_rig(backend: str, board: str | None = None, drawers: bool = False) -> Rig:
+    """``board`` (sim only): place the calibration board on the "gripper" or the "table".
+    ``drawers`` (sim only): put the drawer parts box (``ddc.drawers.DrawerBox``) on an empty table."""
     if backend == "sim":
         from .sim.scene import SceneConfig
         from .sim.world import SimWorld
 
-        world = SimWorld(SceneConfig(board=board, objects=[]) if board else None)
+        if drawers:
+            from .drawers import DrawerBox
+
+            world = SimWorld(SceneConfig(objects=[], drawer_box=DrawerBox(), wrist_camera_geom=True))
+        else:
+            world = SimWorld(SceneConfig(board=board, objects=[]) if board else None)
         return Rig("sim", world.arm, world.cameras, world, [world.close])
 
     if backend == "real":
