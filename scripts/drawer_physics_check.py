@@ -4,6 +4,7 @@ Default: require open, physical pickup, handover and close for all three row-1 d
 Rows 2+ are optional and do not affect the exit status; --bonus-r2c3 runs the full right-hand cycle.
 
     uv run python scripts/drawer_physics_check.py --json /tmp/drawer-report.json
+    uv run python scripts/drawer_physics_check.py r1c1 --trace-grasp --json /tmp/drawer-r1c1.json
     uv run python scripts/drawer_physics_check.py r2c3
     uv run python scripts/drawer_physics_check.py --bonus-r2c3
     uv run python scripts/drawer_physics_check.py r3c1 r4c1
@@ -67,7 +68,62 @@ def _bonus_pick(pl: Planner, did: str) -> tuple[np.ndarray | None, str]:
     return np.array([[*q, w] for q, w in keys]), ""
 
 
-def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False) -> dict:
+def _trace_opening(world: SimWorld, did: str, keys: np.ndarray) -> dict:
+    """Collect contacts from the first close command through the first pull keyframe."""
+    arm, model, data = world.arm, world.model, world.data
+    drawer = model.body(f"drawer_{did}").id
+    drawer_q = model.joint(f"drawer_{did}").qposadr[0]
+    fingers = {model.body(f"gripper_link{i}").id for i in (1, 2)}
+    pinch = int(np.flatnonzero(keys[:, 6] == 0.0)[0])
+    start, end = keys[pinch:pinch + 2, :6]
+    report = {}
+    reached_end = done = False
+
+    def observe():
+        nonlocal reached_end, done
+        if done or data.ctrl[arm._grip_act] != 0.0:
+            return
+        target = data.ctrl[arm._act]
+        at_end = np.max(np.abs(target - end)) < 1e-9
+        if reached_end and not at_end:
+            done = True
+            return
+        reached_end |= at_end
+        phase = "close_jaws" if np.max(np.abs(target - start)) < 1e-9 else "first_pull"
+        sample = report.setdefault(phase, {"steps": 0, "deepest_by_pair": {}})
+        width = float(data.qpos[arm._finger_q] - data.qpos[arm._finger_mirror_q]) * 1000
+        sample["steps"] += 1
+        sample["last_width_mm"] = round(width, 4)
+        sample["last_drawer_mm"] = round(float(data.qpos[drawer_q]) * 1000, 4)
+        for contact in data.contact[:data.ncon]:
+            ids = int(contact.geom1), int(contact.geom2)
+            bodies = tuple(model.geom_bodyid[g] for g in ids)
+            if not any(b in fingers for b in bodies):
+                continue
+            # Also show other surfaces the fingers may have hit instead of the handle.
+            names = [model.geom(g).name or model.body(b).name for g, b in zip(ids, bodies)]
+            if bodies[0] not in fingers:
+                names.reverse()
+                sign = -1
+            else:
+                sign = 1
+            pair = " -> ".join(names)
+            depth = -float(contact.dist) * 1000
+            deepest = sample["deepest_by_pair"]
+            if pair not in deepest or depth > deepest[pair]["penetration_mm"]:
+                deepest[pair] = {
+                    "target_drawer": drawer in bodies,
+                    "penetration_mm": depth,
+                    "normal_finger_to_surface_xyz": (sign * contact.frame[:3]).round(5).tolist(),
+                    "position_mm": (1000 * contact.pos).round(3).tolist(),
+                    "width_mm": round(width, 4),
+                }
+
+    world.add_step_hook(observe)
+    return report
+
+
+def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, trace_grasp: bool = False) -> dict:
     box = pl.box
     row, _ = box.parse(did)
     required = row == 1
@@ -138,6 +194,8 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False) -
             world.add_step_hook(observe)
         sk = Skills(world.arm, world.cameras["overhead"], np.eye(4), ColorDetector(), poses=poses.load(scratch / "poses.json"))
         ds = DrawerSkills(sk, box, routines, inv)
+        if trace_grasp:
+            result["grasp_contacts"] = _trace_opening(world, did, routines[did]["open"])
         open_ok, open_msg = ds.open(did)
         pulled = float(world.data.qpos[jq])
         result.update(open_replayed=open_ok, pulled_mm=pulled * 1000)
@@ -218,6 +276,7 @@ def main(argv=None) -> int:
     parser.add_argument("drawers", nargs="*", metavar="DRAWER", help="drawer IDs; default: all row-1 drawers")
     parser.add_argument("--x-front", type=float, default=defaults.x_front, help="box front distance in metres")
     parser.add_argument("--bonus-r2c3", action="store_true", help="also try the optional second-row right pickup and handover")
+    parser.add_argument("--trace-grasp", action="store_true", help="report finger contacts during closure and first pull")
     parser.add_argument("--json", type=Path, help="also write the report to this path")
     args = parser.parse_args(argv)
     box = DrawerBox(x_front=args.x_front)
@@ -244,7 +303,8 @@ def main(argv=None) -> int:
     try:
         with TemporaryDirectory(prefix="ddc-drawer-physics-") as tmp:
             for did in dict.fromkeys(drawers):
-                result = check_drawer(pl, did, Path(tmp), bonus=args.bonus_r2c3 and did == BONUS_DRAWER)
+                result = check_drawer(pl, did, Path(tmp), bonus=args.bonus_r2c3 and did == BONUS_DRAWER,
+                                      trace_grasp=args.trace_grasp)
                 report["results"].append(result)
                 print(json.dumps(result, ensure_ascii=False), flush=True)
     finally:
