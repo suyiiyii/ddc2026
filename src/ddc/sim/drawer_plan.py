@@ -1,0 +1,339 @@
+"""Plan drawer open/close keyframes and in-drawer picks for PiPER-X in sim, with collision checks.
+
+For each drawer it searches the gripper pitch/yaw for pinching the printed tab, solves IK for every
+keyframe, and samples the joint-space interpolation against the box, drawers, table and wrist-camera
+proxy. Each segment moves at the previous gripper width, then changes width at the destination.
+Finger contact with the target tab is allowed during drawer moves. In-drawer picks use the same checker.
+This is a geometric check at nominal drawer displacements, not a contact-dynamics or grasp check.
+
+    uv run python -m ddc.sim.drawer_plan scan              # placements x rows -> table
+    uv run python -m ddc.sim.drawer_plan write --x-front 0.40 --out calib/drawers.json
+
+Arm collision shapes are MuJoCo convex hulls of the vendor meshes; the collision filters, dimensions,
+and wrist-camera proxy are simulation assumptions. Use the physics check before relying on a plan.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from .. import kinematics, robot
+from ..drawers import OVER_DRAWER_CLEARANCE, DrawerBox
+from ..geometry import invert, make_transform, top_down_rotation
+from ..skills import FINGERTIP_BELOW_TCP
+from .scene import SceneConfig
+from .world import SimWorld
+
+OPEN_W = 0.03  # finger opening around the 6 mm tab
+BACK_OFF = 0.05  # approach/retreat distance along the tool axis
+CLOSE_SEAT = (0.008, 0.006, 0.004, 0.002)  # extra forward travel to take up slip at the closed stop
+PITCHES = (0, 15, 30, 45, 60)  # tool axis below horizontal, degrees
+YAWS = (0, 15, -15)
+# In-drawer pick search: tool tilt from vertical (deg), yaw (fingers across / along the drawer), item
+# distance in front of the box face (m) — the item is placed there, see docs/drawers.md.
+PICK_TILTS = (0, 15, 30, 45)
+PICK_YAWS = (np.pi / 2, -np.pi / 2, 0.0)
+PICK_BACK = (0.07, 0.08, 0.06, 0.09)
+# Drawer moves and in-drawer picks start and end at "ready". Not at "park" (all zeros): the joint move
+# park -> ready swings the forearm forward through the box's upper rows at every placement scanned.
+HOME = robot.READY_JOINTS
+
+
+def pinch_rotation(pitch_deg: float, yaw_deg: float = 0.0) -> np.ndarray:
+    """Tool z forward (+x) tilted down by pitch, turned by yaw; fingers open sideways (flange x ~ world y)."""
+    p, y = np.radians(pitch_deg), np.radians(yaw_deg)
+    z = np.array([np.cos(p) * np.cos(y), np.cos(p) * np.sin(y), -np.sin(p)])
+    # Fingers along -y, not +y: the +y roll needs joint 6 at -pi, just past its limit (the gripper is symmetric).
+    x = np.array([np.sin(y), -np.cos(y), 0.0])
+    return np.column_stack([x, np.cross(z, x), z])
+
+
+@dataclass
+class Result:
+    ok: bool
+    stage: str = ""  # first failing stage
+    reason: str = ""
+    pitch: float | None = None
+    yaw: float | None = None
+    open_keys: np.ndarray | None = None
+    close_keys: np.ndarray | None = None
+
+
+class Planner:
+    def __init__(self, box: DrawerBox):
+        self.box = box
+        self.world = SimWorld(SceneConfig(objects=[], drawer_box=box, wrist_camera_geom=True))
+        m = self.world.model
+        self.m, self.d = m, mujoco.MjData(m)
+        self.arm = self.world.arm
+        arm_bodies = {m.body(n).id for n in ("link1", "link2", "link3", "link4", "link5", "link6", "gripper_link1", "gripper_link2")}
+        self.arm_geom = {g for g in range(m.ngeom) if m.geom_bodyid[g] in arm_bodies}
+        self.finger_geom = {g for g in self.arm_geom if m.body(m.geom_bodyid[g]).name in ("gripper_link1", "gripper_link2")}
+        self.qadr = self.arm._qadr
+        self.fq, self.fmq = self.arm._finger_q, self.arm._finger_mirror_q
+        self.drawer_q = {did: m.joint(f"drawer_{did}").qposadr[0] for did in box.ids()}
+        rng = np.random.default_rng(0)
+        self.pick_spot: dict[str, np.ndarray] = {}
+        self.seeds = [rng.uniform(robot.JOINT_LIMITS[:, 0], robot.JOINT_LIMITS[:, 1]) for _ in range(16)]
+
+    # -- primitives ------------------------------------------------------------------------------
+    def ik(self, R: np.ndarray, tcp, near: np.ndarray, max_jump: float | None = None) -> np.ndarray | None:
+        T = make_transform(R, tcp) @ invert(robot.T_FLANGE_TCP)
+        seeds = [near] if max_jump is not None else [near, robot.READY_JOINTS, *self.seeds]
+        q = kinematics.solve_ik(self.arm.fk, T, near, seeds=seeds)
+        if q is None or (max_jump is not None and np.max(np.abs(q - near)) > max_jump):
+            return None
+        return q
+
+    def collisions(self, q, width: float, did: str, pull: float, allow: set[int] = frozenset()) -> list[str]:
+        d, m = self.d, self.m
+        d.qpos[:] = m.qpos0
+        d.qpos[self.qadr] = q
+        d.qpos[self.fq], d.qpos[self.fmq] = width / 2, -width / 2
+        d.qpos[self.drawer_q[did]] = pull
+        mujoco.mj_fwdPosition(m, d)
+        hits = []
+        for c in d.contact[: d.ncon]:
+            g1, g2 = int(c.geom1), int(c.geom2)
+            if c.dist > -1e-3 or (g1 in self.arm_geom) == (g2 in self.arm_geom):
+                continue  # not penetrating, or arm-arm / scene-scene
+            a, o = (g1, g2) if g1 in self.arm_geom else (g2, g1)
+            if o in allow and a in self.finger_geom:
+                continue
+            hits.append(f"{m.body(m.geom_bodyid[a]).name}~{m.geom(o).name or m.body(m.geom_bodyid[o]).name}")
+        return hits
+
+    def check_path(self, keys: list[tuple], did: str, allow=frozenset(), steps: int = 6) -> str:
+        """Sample (joints, width, drawer pull) in replay order. Return '' if clear."""
+        if not keys:
+            return ""
+        q0, w0, s0 = keys[0]
+        hits = self.collisions(q0, w0, did, s0, allow)
+        if hits:
+            return ", ".join(sorted(set(hits))[:3])
+        for q1, w1, s1 in keys[1:]:
+            intervals = max(steps - 1, math.ceil(np.max(np.abs(q1 - q0)) / 0.05), math.ceil(abs(s1 - s0) / 0.002))
+            if s1 != s0 or np.any(q0 != q1):
+                for i in range(1, intervals + 1):
+                    t = i / intervals
+                    hits = self.collisions(q0 + t * (q1 - q0), w0, did, s0 + t * (s1 - s0), allow)
+                    if hits:
+                        return ", ".join(sorted(set(hits))[:3])
+            if w1 != w0:
+                for w in np.linspace(w0, w1, math.ceil(abs(w1 - w0) / 0.002) + 1)[1:]:
+                    hits = self.collisions(q1, w, did, s1, allow)
+                    if hits:
+                        return ", ".join(sorted(set(hits))[:3])
+            q0, w0, s0 = q1, w1, s1
+        return ""
+
+    # -- drawer moves ----------------------------------------------------------------------------
+    def grasp_tcp(self, did: str, pull: float, R: np.ndarray) -> np.ndarray:
+        c = self.box.tab_center(did, pull)
+        # Fingertips short of the drawer front (more when pitched: the finger's upper edge leans forward)
+        # and 8 mm below the top of the fin, clear of the lip.
+        gap = 0.006 + 0.015 * abs(float(R[0, 1]))  # R[0,1]: forward lean of the finger blade (flange y)
+        tip = np.array([self.box.x_front - pull - gap, c[1], c[2] + self.box.tab_h / 2 - 0.008])
+        return tip - FINGERTIP_BELOW_TCP * R[:, 2]
+
+    def plan_drawer(self, did: str, pitch: float, yaw: float) -> Result:
+        b, R = self.box, pinch_rotation(pitch, yaw)
+        if b.parse(did)[0] not in b.tab_rows:
+            return Result(False, "reach", "这一行没装拉片")
+        tab = {self.m.geom(f"{did}_tab").id}
+        pulls = np.linspace(0.0, b.max_pull, math.ceil(b.max_pull / 0.01) + 1)
+        g0 = self.grasp_tcp(did, 0.0, R)
+        q_grasp = self.ik(R, g0, robot.READY_JOINTS)
+        if q_grasp is None:
+            return Result(False, "reach", "够不到把手")
+        q_pre = self.ik(R, g0 - BACK_OFF * R[:, 2], q_grasp, 2.0)
+        if q_pre is None:
+            return Result(False, "reach", "接近位没有解")
+        pull_q = [q_grasp]
+        for s in pulls[1:]:
+            q = self.ik(R, self.grasp_tcp(did, s, R), pull_q[-1], 0.35)
+            if q is None:
+                return Result(False, "pull", f"拉到 {s * 100:.0f} cm 时没有连续解")
+            pull_q.append(q)
+        ret_tcp = self.grasp_tcp(did, b.max_pull, R) - BACK_OFF * R[:, 2]
+        q_ret = self.ik(R, ret_tcp, pull_q[-1], 2.0)
+        if q_ret is None:
+            return Result(False, "pull", "拉开后退不出来")
+        # Then rise above the open drawer's walls before anything else moves the arm (a joint move from
+        # the retreat pose straight to "ready" or into a top-down pose sweeps through the drawer).
+        r_row, _ = b.parse(did)
+        lift_z = max(ret_tcp[2], b.top_z(r_row) + 0.06)
+        q_lift = self.ik(R, (ret_tcp[0], ret_tcp[1], lift_z), q_ret, 2.0)
+        if q_lift is None:
+            return Result(False, "pull", "拉开后抬不起来")
+        q_via = self.ik(R, (min(ret_tcp[0], 0.15), ret_tcp[1], lift_z), q_lift, 2.0)  # pull back toward the base at that height
+        if q_via is None:
+            return Result(False, "pull", "拉开后撤不回来")
+        smax = float(pulls[-1])
+        opening = [(HOME, OPEN_W, 0.0), (q_pre, OPEN_W, 0.0), (q_grasp, OPEN_W, 0.0)]
+        opening += [(q, 0.0, float(s)) for q, s in zip(pull_q, pulls)]
+        opening += [(pull_q[-1], OPEN_W, smax), (q_ret, OPEN_W, smax), (q_lift, OPEN_W, smax), (q_via, OPEN_W, smax), (HOME, OPEN_W, smax)]
+        # Fingers may touch the tab (that is the pinch); nothing else may touch anything.
+        hit = self.check_path(opening, did, allow=tab)
+        if hit:
+            return Result(False, "collide", hit)
+        closing = [(HOME, OPEN_W, smax), (q_via, OPEN_W, smax), (q_lift, OPEN_W, smax), (q_ret, OPEN_W, smax), (pull_q[-1], OPEN_W, smax)]
+        closing += [(q, 0.0, float(s)) for q, s in zip(pull_q[::-1], pulls[::-1])]
+        # The tab can slip a few mm within the pinch. Seat against the closed stop before opening
+        # the fingers; only use overtravel that also leaves a collision-checked release and retreat.
+        hit = self.check_path(closing, did, allow=tab)
+        if hit:
+            return Result(False, "collide", hit)
+        for travel in (*CLOSE_SEAT, 0.0):
+            q_seat = self.ik(R, g0 + (travel, 0.0, 0.0), q_grasp, 0.35) if travel else q_grasp
+            if q_seat is None:
+                continue
+            seat = [(q_seat, 0.0, 0.0), (q_seat, OPEN_W, 0.0), (q_pre, OPEN_W, 0.0), (HOME, OPEN_W, 0.0)]
+            hit = self.check_path([closing[-1], *seat], did, allow=tab)
+            if not hit:
+                closing += seat if travel else seat[1:]
+                break
+        else:
+            return Result(False, "collide", hit)
+        # Ready is an explicit checked key at both ends. The controller must already be at ready
+        # before replay; leaving it implicit would drop the checked return from the executed path.
+        return Result(
+            True, pitch=pitch, yaw=yaw,
+            open_keys=np.array([[*q, w] for q, w, _ in opening]),
+            close_keys=np.array([[*q, w] for q, w, _ in closing]),
+        )
+
+    def plan_pick(self, did: str, obj_h: float = 0.03, obj_w: float = 0.03) -> tuple[np.ndarray | None, str]:
+        """Keyframes for picking one item out of the pulled-out drawer: ready -> above it (drawer wall
+        height + clearance) -> down -> close -> up -> ready. Returns (keys, '') or (None, why).
+
+        Searched: fingers across the drawer (yaw +-90) or along it (0), tool tilted forward 0-45 deg,
+        item 6-9 cm in front of the box face. A vertical tool puts the forearm into the box face (the
+        exposed part of the drawer is only 12 cm deep), and fingers along x put the gripper housing
+        into the drawer above, hence the tilt and the yaw (sim-checked).
+        """
+        b = self.box
+        r, _ = b.parse(did)
+        s = b.max_pull
+        floor = b.inside_point(did, s)
+        transit = b.top_z(r) + OVER_DRAWER_CLEARANCE + FINGERTIP_BELOW_TCP
+        tip_z = floor[2] + obj_h - min(0.015, obj_h / 2)
+        w = min(obj_w + 0.03, robot.GRIPPER_MAX_WIDTH)
+        why = ""
+        for back in PICK_BACK:
+            x = b.x_front - back
+            for yaw in PICK_YAWS:
+                for tilt in PICK_TILTS:
+                    R = Rotation.from_euler("y", -tilt, degrees=True).as_matrix() @ top_down_rotation(yaw)  # tip leans toward the box
+                    q_hi = self.ik(R, (x, floor[1], transit), HOME)
+                    q_lo = None if q_hi is None else self.ik(R, (x, floor[1], tip_z + FINGERTIP_BELOW_TCP), q_hi, 0.8)
+                    if q_lo is None:
+                        why = why or "够不到抽屉里"
+                        continue
+                    seq = [(HOME, w, s), (q_hi, w, s), (q_lo, w, s), (q_lo, 0.0, s), (q_hi, 0.0, s), (HOME, 0.0, s)]
+                    hit = self.check_path(seq, did)
+                    if not hit:
+                        # The command stays at zero after pinch, but the item can hold the jaws
+                        # apart. Also check the lift/return at the nominal blocked width.
+                        blocked_w = min(obj_w, robot.GRIPPER_MAX_WIDTH)
+                        hit = self.check_path([(q, blocked_w, s) for q in (q_lo, q_hi, HOME)], did)
+                    if not hit:
+                        self.pick_spot[did] = np.array([x, floor[1], floor[2]])  # where the item must lie, drawer pulled out
+                        return np.array([[*q, ww] for q, ww, _ in seq]), ""
+                    why = why or hit
+        return None, why
+
+    def best(self, did: str) -> Result:
+        """First feasible pitch/yaw; otherwise the attempt that got furthest (reach < pull < collide)."""
+        depth = {"reach": 0, "pull": 1, "collide": 2}
+        furthest = None
+        for pitch in PITCHES:
+            for yaw in YAWS:
+                res = self.plan_drawer(did, pitch, yaw)
+                res.pitch, res.yaw = pitch, yaw
+                if res.ok:
+                    return res
+                if furthest is None or depth[res.stage] > depth[furthest.stage]:
+                    furthest = res
+        return furthest
+
+
+def scan(x_fronts, rows, box: DrawerBox) -> dict:
+    out = {}
+    for xf in x_fronts:
+        b = dataclasses.replace(box, x_front=float(xf))
+        pl = Planner(b)
+        try:
+            for r in rows:
+                for c in range(1, b.cols + 1):
+                    did = f"r{r}c{c}"
+                    res = pl.best(did)
+                    keys, pick = pl.plan_pick(did) if res.ok else (None, "-")
+                    out[(round(float(xf), 3), did)] = (res, keys, pick)
+                    tag = ("OK" if res.ok else f"{res.stage}: {res.reason}") + f" (pitch {res.pitch:.0f} yaw {res.yaw:+.0f})"
+                    print(f"x_front {xf:.2f} {did}: drawer {tag}; kinematic pick {'OK' if pick == '' else pick}", flush=True)
+        finally:
+            pl.world.close()
+    return out
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("action", choices=["scan", "write"])
+    defaults = DrawerBox()
+    ap.add_argument("--x-front", type=float, nargs="+")
+    ap.add_argument("--rows", type=int, nargs="+", choices=range(1, defaults.rows + 1))
+    ap.add_argument("--tab-rows", type=int, nargs="+", choices=range(1, defaults.rows + 1), default=defaults.tab_rows, help="rows fitted with a tab")
+    ap.add_argument("--json", type=Path, help="scan: also write the results table here")
+    ap.add_argument("--out", type=Path, default=Path("calib/drawers.json"), help="write: replace the sim routines file")
+    a = ap.parse_args(argv)
+    if a.action == "scan":
+        res = scan(a.x_front or (0.36, 0.38, 0.40, 0.42, 0.44, 0.46, 0.48), a.rows or (1, 2, 3, 4), DrawerBox(tab_rows=tuple(a.tab_rows)))
+        if a.json:
+            rows = [
+                {"x_front": xf, "drawer": did, "drawer_ok": r.ok, "pitch": r.pitch, "yaw": r.yaw, "stage": r.stage, "reason": r.reason, "pick_ok": p == "", "pick": p}
+                for (xf, did), (r, _, p) in res.items()
+            ]
+            a.json.write_text(json.dumps(rows, ensure_ascii=False, indent=1))
+        return 0
+    if a.x_front and len(a.x_front) != 1:
+        ap.error("write needs one --x-front")
+    b = DrawerBox(x_front=a.x_front[0] if a.x_front else defaults.x_front, tab_rows=tuple(a.tab_rows))
+    pl = Planner(b)
+    routines = {}
+    try:
+        for r in a.rows or b.tab_rows:
+            for c in range(1, b.cols + 1):
+                did = f"r{r}c{c}"
+                res = pl.best(did)
+                if not res.ok:
+                    print(f"{did}: skipped ({res.stage}: {res.reason})", flush=True)
+                    continue
+                acts = {"open": res.open_keys, "close": res.close_keys}
+                if r == 1:
+                    pick, why = pl.plan_pick(did)
+                    if pick is not None:
+                        acts["pick"] = pick
+                    detail = "+ pick" if pick is not None else f"; no pick: {why}"
+                else:
+                    detail = "; open/close only (show)"
+                routines[did] = {action: keys.round(5).tolist() for action, keys in acts.items()}
+                print(f"{did}: open/close {detail}", flush=True)
+    finally:
+        pl.world.close()
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    a.out.write_text(json.dumps(routines, indent=2) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

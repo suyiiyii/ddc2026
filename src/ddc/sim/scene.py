@@ -15,6 +15,8 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
+from ..drawers import DrawerBox
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PIPER_XML = REPO_ROOT / "assets" / "sim" / "piper_x" / "piper_x.xml"
 
@@ -28,6 +30,7 @@ class SimObject:
     xy: tuple[float, float]
     yaw: float = 0.0
     mass: float = 0.05
+    z: float = 0.0  # height of the surface it rests on (a drawer floor); 0 = table
 
     @property
     def half_height(self) -> float:
@@ -75,6 +78,9 @@ class SceneConfig:
     board_xy: tuple[float, float] = (0.30, 0.0)
     table_size: tuple[float, float] = (0.9, 1.0)  # x, y extent
     table_x_min: float = -0.2
+    drawer_box: DrawerBox | None = None  # the 18-drawer parts box (ddc.drawers), None = not on the table
+    # Collision proxy for the wrist camera and its bracket (Gemini 305 body ~ 6 x 2.5 x 3 cm, 待实测).
+    wrist_camera_geom: bool = False
 
 
 def _look_at_xyaxes(pos, target, up=(0.0, 0.0, 1.0)) -> list[float]:
@@ -127,7 +133,7 @@ def build_spec(cfg: SceneConfig) -> mujoco.MjSpec:
     )
 
     for obj in cfg.objects:
-        body = world.add_body(name=obj.name, pos=[obj.xy[0], obj.xy[1], obj.half_height + 1e-4])
+        body = world.add_body(name=obj.name, pos=[obj.xy[0], obj.xy[1], obj.z + obj.half_height + 1e-4])
         body.quat = [math.cos(obj.yaw / 2), 0, 0, math.sin(obj.yaw / 2)]
         body.add_freejoint(name=f"{obj.name}_free")
         gtype = mujoco.mjtGeom.mjGEOM_BOX if obj.shape == "box" else mujoco.mjtGeom.mjGEOM_CYLINDER
@@ -136,6 +142,18 @@ def build_spec(cfg: SceneConfig) -> mujoco.MjSpec:
 
     if cfg.board is not None:
         _add_board(spec, cfg)
+    if cfg.drawer_box is not None:
+        _add_drawer_box(spec, cfg.drawer_box)
+        # The position servo squeezes with kp x error: 200 N/m on a 6 mm tab is ~1 N and the tab slips
+        # out when pulled. The real gripper closes with a set effort; this gives ~10 N (the force limit).
+        grip = spec.actuator("gripper")
+        grip.gainprm[0], grip.biasprm[1] = 2000, -2000
+        # At 10 N the default soft contacts (solref 0.02 s) let the fingers sink ~1 cm into a 50 g item;
+        # stiffer ones (0.004 s = 2 timesteps) keep it to millimetres.
+        names = {"gripper_link1", "gripper_link2"} | {o.name for o in cfg.objects}
+        for g in spec.geoms:
+            if g.name in names or (g.name == "" and g.parent.name in names):
+                g.solref = [0.004, 1.0]
 
     # Wrist camera rides on link6 (flange frame). MuJoCo cameras look along their -z.
     link6 = spec.body("link6")
@@ -147,7 +165,48 @@ def build_spec(cfg: SceneConfig) -> mujoco.MjSpec:
         xyaxes=_look_at_xyaxes(off, target, up=(0.0, 1.0, 0.0)),
         fovy=GEMINI_305.fovy_deg,
     )
+    if cfg.wrist_camera_geom:
+        link6.add_geom(name="wrist_camera_body", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.03, 0.0125, 0.015], pos=list(off), rgba=[0.2, 0.2, 0.2, 1], mass=0.0)
     return spec
+
+
+# Box and drawers collide with the arm and loose objects but not with each other (drawers slide on a
+# joint, not on contacts): contype 2 / conaffinity 1 against the default 1 / 1.
+_BOX = dict(type=mujoco.mjtGeom.mjGEOM_BOX, contype=2, conaffinity=1, friction=[0.6, 0.005, 0.0001])
+
+
+def _add_drawer_box(spec: mujoco.MjSpec, b: DrawerBox) -> None:
+    frame_rgba, clear_rgba = [0.45, 0.80, 0.20, 1], [0.85, 0.90, 0.95, 0.35]
+    x0, y0 = b.x_front, b.y_center
+    box = spec.worldbody.add_body(name="drawer_box", pos=[x0, y0, 0])
+    hw, hd = b.width / 2, b.depth / 2
+    t_back = b.depth - b.drawer_d
+    box.add_geom(name="box_back", size=[t_back / 2, hw, b.height / 2], pos=[b.depth - t_back / 2, 0, b.height / 2], rgba=[0.1, 0.1, 0.1, 1], **_BOX)
+    for i in range(b.rows + 1):  # shelves
+        z = i * (b.drawer_h + b.shelf) + b.shelf / 2
+        box.add_geom(name=f"box_shelf{i}", size=[hd, hw, b.shelf / 2], pos=[hd, 0, z], rgba=frame_rgba, **_BOX)
+    for j in range(b.cols + 1):  # side walls and dividers
+        y = hw - b.divider / 2 - j * (b.drawer_w + b.divider)
+        box.add_geom(name=f"box_div{j}", size=[hd, b.divider / 2, b.height / 2], pos=[hd, y, b.height / 2], rgba=frame_rgba, **_BOX)
+    w, d, h, t = b.drawer_w, b.drawer_d, b.drawer_h, b.wall
+    for did in b.ids():
+        r, c = b.parse(did)
+        body = spec.worldbody.add_body(name=f"drawer_{did}", pos=[x0, b.center_y(c), b.bottom_z(r)])
+        j = body.add_joint(name=f"drawer_{did}", type=mujoco.mjtJoint.mjJNT_SLIDE, axis=[-1, 0, 0], range=[0, b.max_pull + 0.01])
+        j.damping = [5.0, 0, 0]
+        j.frictionloss = 1.0  # ~1 N to start it sliding (待实测)
+        j.limited = 1
+        g = dict(rgba=clear_rgba, mass=0.03, **_BOX)
+        body.add_geom(name=f"{did}_floor", size=[d / 2, w / 2, t / 2], pos=[d / 2, 0, t / 2], **g)
+        body.add_geom(name=f"{did}_front", size=[t / 2, w / 2, h / 2], pos=[t / 2, 0, h / 2], **g)
+        body.add_geom(name=f"{did}_back", size=[t / 2, w / 2, h / 2], pos=[d - t / 2, 0, h / 2], **g)
+        for s in (-1, 1):
+            body.add_geom(name=f"{did}_side{'LR'[s > 0]}", size=[d / 2, t / 2, h / 2], pos=[d / 2, s * (w / 2 - t / 2), h / 2], **g)
+        body.add_geom(name=f"{did}_lip", size=[b.lip_out / 2, 0.035, 0.001], pos=[-b.lip_out / 2, 0, b.lip_z], **g)
+        if r not in b.tab_rows:
+            continue
+        tab = dict(type=mujoco.mjtGeom.mjGEOM_BOX, contype=2, conaffinity=1, friction=[1.2, 0.01, 0.001], condim=4, rgba=[0.95, 0.5, 0.1, 1], mass=0.005)
+        body.add_geom(name=f"{did}_tab", size=[b.tab_len / 2, b.tab_t / 2, b.tab_h / 2], pos=[-b.tab_len / 2, 0, b.lip_z + b.tab_h / 2], **tab)
 
 
 def _add_board(spec: mujoco.MjSpec, cfg: SceneConfig) -> None:

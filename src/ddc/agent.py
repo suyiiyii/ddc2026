@@ -17,6 +17,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .drawers import DrawerSkills
 from .perception import Located
 from .skills import Skills
 from .vlm import Transport, _http_post
@@ -44,9 +45,16 @@ TOOLS = [
     ("go_home", "机械臂回到待命姿态。", {}),
     ("recall", "查询记忆：机械臂自己的操作记录，以及队友最近的对话记录（alldayrec）。用于回答'刚才X放哪了''进度到哪了'这类问题。", {"question": "要回忆的问题"}),
 ]
+# Only offered when a drawer box is set up (Agent.drawers).
+DRAWER_TOOLS = [
+    ("drawer_lookup", "查零件箱清单：某样东西在哪个抽屉（抽屉编号如 r1c2：第1行=最下面一行，第2列）。query 为空时列出全部抽屉的内容。", {"query": "物品描述，可为空"}),
+    ("open_drawer", "重放某个抽屉的开合示教。只能开一个；只有 can_pick_from 里的抽屉可用 pick。完成轨迹不等于传感器确认位置。", {"drawer": "抽屉编号，如 r1c2"}),
+    ("close_drawer", "重放当前抽屉的关合示教。手里拿着东西时先递出去。完成轨迹不等于传感器确认位置。", {"drawer": "当前抽屉编号，如 r1c2"}),
+]
+DRAWER_TOOL_NAMES = frozenset({"pick", "hand_over", "recall"})
 
 
-def tool_schemas() -> list[dict]:
+def tool_schemas(tools=TOOLS) -> list[dict]:
     return [
         {
             "type": "function",
@@ -56,7 +64,7 @@ def tool_schemas() -> list[dict]:
                 "parameters": {"type": "object", "properties": {k: {"type": "string", "description": v} for k, v in params.items()}, "required": list(params)},
             },
         }
-        for name, desc, params in TOOLS
+        for name, desc, params in tools
     ]
 
 
@@ -107,16 +115,21 @@ class Agent:
     on_tool_start: Callable[[str, dict], None] | None = None  # e.g. say "好，我找一下" while it runs
     overhear: bool = False  # continuous listening: the LLM decides whether it was addressed
     timings: list[tuple[str, float]] = field(default_factory=list)  # last handle(): (step, seconds)
+    drawers: DrawerSkills | None = None  # the drawer parts box, when it is on the bench
 
     def handle(self, utterance: str) -> str:
         """Reply to speak; "" when overhearing and the utterance was not for us."""
         system = SYSTEM + (OVERHEAR if self.overhear else "")
+        tools = TOOLS
+        if self.drawers:
+            tools = [tool for tool in TOOLS if tool[0] in DRAWER_TOOL_NAMES] + DRAWER_TOOLS
+            system += "\n- 当前是抽屉模式：先查清单，按请求开抽屉；取物时按开、取、递、关的顺序。不要把轨迹执行完说成实物已确认。"
         messages = [{"role": "system", "content": system}, *self._history, {"role": "user", "content": utterance}]
         reply = "抱歉，这件事我没能在限定步数内完成。"
         self.timings = []
         for _ in range(self.max_steps):
             t0 = time.monotonic()
-            msg = self.llm.chat(messages, tool_schemas())
+            msg = self.llm.chat(messages, tool_schemas(tools))
             self.timings.append(("llm", time.monotonic() - t0))
             calls = msg.get("tool_calls") or []
             messages.append({"role": "assistant", "content": msg.get("content") or "", **({"tool_calls": calls} if calls else {})})
@@ -147,6 +160,11 @@ class Agent:
     def run_tool(self, name: str, args: dict) -> dict:
         if self.skills.arm.halted and name != "recall":
             return {"ok": False, "error": "机械臂已急停，需要先恢复"}
+        if self.drawers:
+            if name not in DRAWER_TOOL_NAMES and all(name != tool[0] for tool in DRAWER_TOOLS):
+                return {"ok": False, "error": "抽屉模式只允许示教过的抽屉动作"}
+            if self.drawers.faulted and name not in ("recall", "drawer_lookup"):
+                return {"ok": False, "error": "上一次抽屉动作中断，需人工复位后重启"}
         fn = getattr(self, f"_t_{name}", None)
         if fn is None:
             return {"ok": False, "error": f"unknown tool {name}"}
@@ -203,6 +221,16 @@ class Agent:
     def _t_pick(self, query: str) -> dict:
         if self.skills.holding:
             return {"ok": False, "error": "手里已经拿着东西了，先放下或递出去"}
+        d = self.drawers
+        if d:
+            if d.open_id is None:
+                return {"ok": False, "error": "先查清单并打开对应抽屉"}
+            ok = d.pick(query)
+            self._record(f"pick:{d.open_id}", query, ok)
+            if ok:
+                self._held = (query, d.box.inside_point(d.open_id, d.box.max_pull))
+                return {"ok": True}
+            return {"ok": False, "error": "没能从抽屉里夹起来"}
         loc = self._find(query)
         if loc is None:
             self._record("pick", query, False)
@@ -228,7 +256,7 @@ class Agent:
         if not self.skills.holding:
             return {"ok": False, "error": "手里没有东西"}
         query = self._held[0] if self._held else "物体"
-        ok = self.skills.hand_over()
+        ok = self.drawers.hand_over() if self.drawers else self.skills.hand_over()
         self._record("hand_over", query, ok)
         if ok:
             self._held = None
@@ -251,6 +279,30 @@ class Agent:
 
     def _t_go_home(self) -> dict:
         return {"ok": self.skills.go_ready()}
+
+    def _t_drawer_lookup(self, query: str = "") -> dict:
+        inv = self.drawers.inventory
+        if not query.strip():
+            return {"ok": True, "drawers": inv.items, "can_open": self.drawers.available(), "can_pick_from": self.drawers.pickable()}
+        hits = inv.where(query)
+        if not hits:
+            return {"ok": False, "error": "清单里没有这样东西", "drawers": inv.items}
+        return {"ok": True, "found": [{"drawer": d, "item": it} for d, it in hits], "can_open": self.drawers.available(), "can_pick_from": self.drawers.pickable()}
+
+    def _t_open_drawer(self, drawer: str) -> dict:
+        if self.drawers is None:
+            return {"ok": False, "error": "未启用抽屉模式"}
+        ok, why = self.drawers.open(drawer)
+        self._record(f"open_drawer:{drawer}", drawer, ok)
+        return {"ok": True, "note": why or "开合轨迹完成；未读取抽屉位置"} if ok else {"ok": False, "error": why}
+
+    def _t_close_drawer(self, drawer: str = "") -> dict:
+        if self.drawers is None:
+            return {"ok": False, "error": "未启用抽屉模式"}
+        target = drawer or self.drawers.open_id
+        ok, why = self.drawers.close(drawer or None)
+        self._record(f"close_drawer:{target}", drawer, ok)
+        return {"ok": True, "note": why or "关合轨迹完成；未读取抽屉位置"} if ok else {"ok": False, "error": why}
 
     def _t_recall(self, question: str) -> dict:
         out: dict = {"ok": True, "robot_log": [e.describe() for e in self.log[-20:]], "slots": self._slots()}

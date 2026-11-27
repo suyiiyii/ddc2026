@@ -50,6 +50,8 @@ class FakeArm:
 
 
 class FakeAgent:
+    drawers = None
+
     def __init__(self, reply="好的。", during=None):
         self.skills = SimpleNamespace(arm=FakeArm())
         self.reply, self.during, self.heard, self.timings = reply, during, [], []
