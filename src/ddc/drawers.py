@@ -1,15 +1,15 @@
-"""Drawer parts box (GREENER 18-drawer, 3 columns x 6 rows): geometry, taught open/close moves,
-the drawer -> items inventory, and the drawer skills the agent calls.
+"""Competition drawer cabinet geometry, taught moves, inventory, and drawer skills.
 
 Drawer ids are ``r<row>c<col>``: row 1 is the bottom row, column 1 is the left one as seen from the
 arm (+y side). The box stands on the table with its drawer fronts facing the arm (-x).
 
-A drawer is pulled by pinching a printed tab (``cad/drawer_tab``) clipped onto its handle lip. The
-moves are keyframes ``[j1..j6, gripper_width]``: joints first, then the gripper. On the real arm they
-are taught (``add-key``); in sim they come from ``ddc.sim.drawer_plan``.
+The 2026-11-27 competition cabinet has a white modular frame and clear drawers.  The gripper pinches
+the lower rim of each recessed pull; no printed orange pull tab is fitted. Moves are keyframes
+``[j1..j6, gripper_width]``: joints first, then the gripper. On the real arm they are taught
+(``add-key``); in sim they come from ``ddc.sim.drawer_plan``.
 
     python -m ddc.drawers list
-    python -m ddc.drawers add-key r1c2 open --grip 0.03 --backend real   # current joints + width
+    python -m ddc.drawers add-key r1c2 open --grip 0.03 --backend real
     python -m ddc.drawers run r1c2 open --backend sim
     python -m ddc.drawers put r1c2 红色方块 | where 红色 | take r1c2 红色方块
 """
@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 
 from . import poses, robot
+from .sim.dimensions import CABINET, cabinet_m
 
 ROUTINES_PATH = Path("calib/drawers.json")
 TAUGHT_ROUTINES_PATH = Path("calib/drawers-taught.json")
@@ -38,35 +39,41 @@ SIM_CLOSED_MAX = 0.002
 
 @dataclass(frozen=True)
 class DrawerBox:
-    """Box placement and dimensions in metres. Catalogue values; every one marked 待实测 in docs."""
+    """Competition cabinet placement and dimensions in metres.
 
-    x_front: float = 0.40  # drawer fronts plane, distance from the arm base along +x
+    Dimension values and their video sources/confidence live only in ``ddc.sim.dimensions``.
+    """
+
+    x_front: float = 0.38  # chosen within reach; drawer-front plane along +x
     y_center: float = 0.0
-    height: float = 0.47
-    width: float = 0.38
-    depth: float = 0.16
-    drawer_w: float = 0.112  # along y
-    drawer_d: float = 0.152  # along x
-    drawer_h: float = 0.060
-    wall: float = 0.003  # drawer wall/floor thickness (real ~2 mm, thicker in sim for stable contacts)
-    rows: int = 6
-    cols: int = 3
-    max_pull: float = 0.12  # what the printed stop allows; pulled drawers keep >= 3 cm engaged
-    lip_z: float = 0.006  # handle lip height above the drawer bottom
-    lip_out: float = 0.010  # how far the lip sticks out of the drawer front
-    tab_len: float = 0.035  # printed tab: fin length out of the drawer front (x)
-    tab_h: float = 0.030  # fin height above the lip (z); fingers pinch its top part, clear of the lip
-    tab_t: float = 0.006  # fin thickness (y): what the fingers close on
-    # Rows that get a tab (they stick out 3.5 cm and get in the way of other moves, so only where used).
-    tab_rows: tuple[int, ...] = (1, 2)
+    height: float = cabinet_m("outer_height")
+    width: float = cabinet_m("outer_width")
+    depth: float = cabinet_m("outer_depth")
+    drawer_w: float = cabinet_m("drawer_outer_width")  # along y
+    drawer_d: float = cabinet_m("drawer_outer_depth")  # along x
+    drawer_h: float = cabinet_m("drawer_outer_height")
+    wall: float = cabinet_m("panel_thickness")
+    rows: int = int(CABINET["rows"].value)
+    cols: int = int(CABINET["columns"].value)
+    max_pull: float = cabinet_m("drawer_max_pull")
+    handle_w: float = cabinet_m("handle_opening_width")
+    handle_h: float = cabinet_m("handle_opening_height")
+    handle_bottom_z: float = cabinet_m("handle_lower_edge_height")
+    handle_depth: float = cabinet_m("handle_grip_depth")
+    label_w: float = cabinet_m("label_width")
+    label_h: float = cabinet_m("label_height")
 
     @property
-    def shelf(self) -> float:  # horizontal frame thickness, 7 of them
+    def shelf(self) -> float:
         return (self.height - self.rows * self.drawer_h) / (self.rows + 1)
 
     @property
-    def divider(self) -> float:  # vertical frame thickness, 4 of them
+    def divider(self) -> float:
         return (self.width - self.cols * self.drawer_w) / (self.cols + 1)
+
+    @property
+    def handle_grip_h(self) -> float:
+        return 2 * self.wall
 
     def ids(self) -> list[str]:
         return [f"r{r}c{c}" for r in range(1, self.rows + 1) for c in range(1, self.cols + 1)]
@@ -83,9 +90,16 @@ class DrawerBox:
     def center_y(self, col: int) -> float:
         return self.y_center + self.width / 2 - self.divider * col - self.drawer_w * (col - 0.5)
 
-    def tab_center(self, drawer_id: str, pull: float = 0.0) -> np.ndarray:
+    def handle_center(self, drawer_id: str, pull: float = 0.0) -> np.ndarray:
+        """Centre of the graspable lower rim inside the recessed pull."""
         r, c = self.parse(drawer_id)
-        return np.array([self.x_front - pull - self.tab_len / 2, self.center_y(c), self.bottom_z(r) + self.lip_z + self.tab_h / 2])
+        return np.array(
+            [
+                self.x_front - pull - self.handle_depth / 2,
+                self.center_y(c),
+                self.bottom_z(r) + self.handle_bottom_z + self.handle_grip_h / 2,
+            ]
+        )
 
     def floor_z(self, row: int) -> float:
         return self.bottom_z(row) + self.wall

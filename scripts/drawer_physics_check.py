@@ -6,7 +6,7 @@ Rows 2+ are optional and do not affect the exit status; --bonus-r2c3 runs the fu
     uv run python scripts/drawer_physics_check.py --json /tmp/drawer-report.json
     uv run python scripts/drawer_physics_check.py r2c3
     uv run python scripts/drawer_physics_check.py --bonus-r2c3
-    uv run python scripts/drawer_physics_check.py r3c1 r4c1 --tab-rows 1 2 3 4
+    uv run python scripts/drawer_physics_check.py r3c1 r4c1
 """
 from __future__ import annotations
 
@@ -111,7 +111,7 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False) -
         if bonus and objects:
             item = world.data.body(BODY)
             cube_geom = world.model.geom(BODY).id
-            walls = {g.id: g.name for name in ("front", "back", "sideL", "sideR", "tab")
+            walls = {g.id: g.name for name in ("front", "back", "sideL", "sideR", "handle")
                      if (g := world.model.geom(f"{did}_{name}")).id >= 0}
 
             def observe():
@@ -217,11 +217,10 @@ def main(argv=None) -> int:
     defaults = DrawerBox()
     parser.add_argument("drawers", nargs="*", metavar="DRAWER", help="drawer IDs; default: all row-1 drawers")
     parser.add_argument("--x-front", type=float, default=defaults.x_front, help="box front distance in metres")
-    parser.add_argument("--tab-rows", type=int, nargs="+", choices=range(1, defaults.rows + 1), default=defaults.tab_rows)
     parser.add_argument("--bonus-r2c3", action="store_true", help="also try the optional second-row right pickup and handover")
     parser.add_argument("--json", type=Path, help="also write the report to this path")
     args = parser.parse_args(argv)
-    box = DrawerBox(x_front=args.x_front, tab_rows=tuple(args.tab_rows))
+    box = DrawerBox(x_front=args.x_front)
     drawers = args.drawers or [did for did in box.ids() if box.parse(did)[0] == 1]
     try:
         drawers = [f"r{r}c{c}" for r, c in map(box.parse, drawers)]

@@ -38,11 +38,12 @@ def test_save_routine_validates(tmp_path):
         drawers.save_routine(DID, "wiggle", good, tmp_path / "d.json")
 
 
-def test_box_geometry_matches_catalogue():
+def test_box_geometry_matches_video_estimate():
     b = DrawerBox()
     assert b.ids()[0] == "r1c1" and len(b.ids()) == 18
-    assert abs(b.top_z(6) + b.shelf - b.height) < 1e-9  # 6 rows + 7 shelves fill the height
-    assert b.center_y(1) > 0 > b.center_y(3)  # column 1 is on the arm's left (+y)
+    assert abs(b.top_z(6) + b.shelf - b.height) < 1e-9
+    assert b.center_y(1) > 0 > b.center_y(3)
+    np.testing.assert_allclose(b.handle_center("r1c2"), [b.x_front - b.handle_depth / 2, b.center_y(2), b.bottom_z(1) + b.handle_bottom_z + b.handle_grip_h / 2])
     with pytest.raises(ValueError):
         b.parse("r7c1")
 

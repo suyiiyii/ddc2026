@@ -22,19 +22,31 @@ PIPER_XML = REPO_ROOT / "assets" / "sim" / "piper_x" / "piper_x.xml"
 
 
 @dataclass(frozen=True)
+class SimPart:
+    shape: str  # "box" | "cylinder"
+    size: tuple[float, ...]
+    pos: tuple[float, float, float]
+    rgba: tuple[float, float, float, float]
+    yaw: float = 0.0
+    mass: float = 0.001
+    collision: bool = True
+
+
+@dataclass(frozen=True)
 class SimObject:
     name: str
-    shape: str  # "box" | "cylinder"
-    size: tuple[float, ...]  # MuJoCo half-sizes: box (hx, hy, hz); cylinder (radius, half_height)
+    shape: str  # "box" | "cylinder" | "compound"
+    size: tuple[float, ...]  # overall MuJoCo half-sizes
     rgba: tuple[float, float, float, float]
     xy: tuple[float, float]
     yaw: float = 0.0
     mass: float = 0.05
-    z: float = 0.0  # height of the surface it rests on (a drawer floor); 0 = table
+    z: float = 0.0
+    parts: tuple[SimPart, ...] = ()
 
     @property
     def half_height(self) -> float:
-        return self.size[2] if self.shape == "box" else self.size[1]
+        return self.size[2] if self.shape in ("box", "compound") else self.size[1]
 
 
 @dataclass(frozen=True)
@@ -59,6 +71,112 @@ def default_objects() -> list[SimObject]:
         SimObject("blue_cylinder", "cylinder", (0.018, 0.035), (0.15, 0.30, 0.85, 1), (0.25, -0.12)),
         SimObject("green_block", "box", (0.03, 0.015, 0.015), (0.15, 0.70, 0.25, 1), (0.40, -0.02), yaw=0.6),
         SimObject("yellow_block", "box", (0.015, 0.015, 0.025), (0.95, 0.80, 0.10, 1), (0.20, 0.20)),
+    ]
+
+
+def _pliers(name: str, handle_rgba, xy, yaw: float, *, cutters: bool = False) -> SimObject:
+    from .dimensions import tool_m
+
+    key = "diagonal_cutters" if cutters else "needle_nose_pliers"
+    length, width, thick = (tool_m(key, k) for k in ("length", "max_width", "thickness"))
+    steel = (0.42, 0.45, 0.47, 1.0)
+    parts = [
+        SimPart("box", (length * 0.22, width * 0.10, thick / 2), (-length * 0.24, width * 0.20, 0), handle_rgba, yaw=-0.10, mass=0.035),
+        SimPart("box", (length * 0.22, width * 0.10, thick / 2), (-length * 0.24, -width * 0.20, 0), handle_rgba, yaw=0.10, mass=0.035),
+        SimPart("box", (length * 0.18, 0.0035, thick * 0.35), (length * 0.11, width * 0.08, 0), steel, yaw=-0.05, mass=0.025),
+        SimPart("box", (length * 0.18, 0.0035, thick * 0.35), (length * 0.11, -width * 0.08, 0), steel, yaw=0.05, mass=0.025),
+        SimPart("cylinder", (0.008, thick / 2), (0, 0, 0), steel, mass=0.012),
+    ]
+    jaw_half = length * (0.09 if cutters else 0.16)
+    jaw_x = length * (0.27 if cutters else 0.34)
+    jaw_y = width * (0.08 if cutters else 0.045)
+    parts.extend(
+        [
+            SimPart("box", (jaw_half, 0.0025, thick * 0.28), (jaw_x, jaw_y, 0), steel, yaw=-0.04, mass=0.012),
+            SimPart("box", (jaw_half, 0.0025, thick * 0.28), (jaw_x, -jaw_y, 0), steel, yaw=0.04, mass=0.012),
+        ]
+    )
+    return SimObject(name, "compound", (length / 2, width / 2, thick / 2), handle_rgba, xy, yaw=yaw, mass=0.16, parts=tuple(parts))
+
+
+def _tape(name: str, rgba, xy) -> SimObject:
+    from .dimensions import tool_m
+
+    outer, inner, thick = (tool_m(name, k) for k in ("outer_diameter", "inner_diameter", "thickness"))
+    radius = (outer + inner) / 4
+    radial = (outer - inner) / 2
+    count = 16
+    tangent = 2 * math.pi * radius / count * 0.62
+    parts = tuple(
+        SimPart(
+            "box",
+            (radial / 2, tangent / 2, thick / 2),
+            (radius * math.cos(a), radius * math.sin(a), 0),
+            rgba,
+            yaw=a,
+            mass=0.055 / count,
+        )
+        for a in (2 * math.pi * i / count for i in range(count))
+    )
+    return SimObject(name, "compound", (outer / 2, outer / 2, thick / 2), rgba, xy, mass=0.055, parts=parts)
+
+
+def _solder_spool(xy) -> SimObject:
+    from .dimensions import tool_m
+
+    flange, coil, height, core = (tool_m("solder_spool", k) for k in ("flange_diameter", "coil_diameter", "height", "core_diameter"))
+    white, silver = (0.92, 0.92, 0.88, 1.0), (0.62, 0.64, 0.66, 1.0)
+    flange_h = 0.004
+    parts = (
+        SimPart("cylinder", (flange / 2, flange_h / 2), (0, 0, -height / 2 + flange_h / 2), white, mass=0.012),
+        SimPart("cylinder", (flange / 2, flange_h / 2), (0, 0, height / 2 - flange_h / 2), white, mass=0.012),
+        SimPart("cylinder", (coil / 2, (height - 2 * flange_h) / 2), (0, 0, 0), silver, mass=0.075),
+        SimPart("cylinder", (core / 2, (height - 2 * flange_h) / 2 + 0.0005), (0, 0, 0), white, mass=0.008),
+    )
+    return SimObject("solder_spool", "compound", (flange / 2, flange / 2, height / 2), white, xy, mass=0.107, parts=parts)
+
+
+def _tweezers(xy, yaw: float) -> SimObject:
+    from .dimensions import tool_m
+
+    length, width, thick = (tool_m("tweezers", k) for k in ("length", "max_width", "thickness"))
+    steel = (0.58, 0.61, 0.63, 1.0)
+    parts = (
+        SimPart("box", (length / 2, 0.0015, thick / 2), (0, width * 0.23, 0), steel, yaw=-0.025, mass=0.009),
+        SimPart("box", (length / 2, 0.0015, thick / 2), (0, -width * 0.23, 0), steel, yaw=0.025, mass=0.009),
+        SimPart("box", (0.006, width / 2, thick / 2), (-length / 2 + 0.006, 0, 0), steel, mass=0.002),
+    )
+    return SimObject("tweezers", "compound", (length / 2, width / 2, thick / 2), steel, xy, yaw=yaw, mass=0.02, parts=parts)
+
+
+def _perfboard(xy, yaw: float) -> SimObject:
+    from .dimensions import tool_m
+
+    length, width, thick, edge = (tool_m("perfboard", k) for k in ("length", "width", "thickness", "green_edge_width"))
+    board, green, hole = (0.73, 0.69, 0.53, 1.0), (0.06, 0.55, 0.18, 1.0), (0.16, 0.16, 0.14, 1.0)
+    parts = [
+        SimPart("box", ((length - 2 * edge) / 2, (width - 2 * edge) / 2, thick / 2), (0, 0, 0), board, mass=0.032),
+        SimPart("box", (length / 2, edge / 2, thick / 2), (0, width / 2 - edge / 2, 0), green, mass=0.003),
+        SimPart("box", (length / 2, edge / 2, thick / 2), (0, -width / 2 + edge / 2, 0), green, mass=0.003),
+        SimPart("box", (edge / 2, width / 2 - edge, thick / 2), (length / 2 - edge / 2, 0, 0), green, mass=0.002),
+        SimPart("box", (edge / 2, width / 2 - edge, thick / 2), (-length / 2 + edge / 2, 0, 0), green, mass=0.002),
+    ]
+    for x in np.linspace(-length * 0.36, length * 0.36, 7):
+        for y in np.linspace(-width * 0.33, width * 0.33, 5):
+            parts.append(SimPart("cylinder", (0.0012, 0.0002), (float(x), float(y), thick / 2 + 0.0002), hole, mass=1e-6, collision=False))
+    return SimObject("perfboard", "compound", (length / 2, width / 2, thick / 2), board, xy, yaw=yaw, mass=0.042, parts=tuple(parts))
+
+
+def tool_objects() -> list[SimObject]:
+    """Detailed opt-in scene matching the 2026-11-27 tool-bench video."""
+    return [
+        _pliers("needle_nose_pliers", (0.95, 0.72, 0.08, 1.0), (0.27, 0.14), -0.35),
+        _pliers("diagonal_cutters", (0.08, 0.24, 0.80, 1.0), (0.28, -0.14), 0.25, cutters=True),
+        _tape("red_tape", (0.80, 0.06, 0.05, 1.0), (0.19, 0.01)),
+        _tape("black_tape", (0.06, 0.06, 0.06, 1.0), (0.36, 0.02)),
+        _solder_spool((0.39, 0.15)),
+        _tweezers((0.19, -0.20), 0.10),
+        _perfboard((0.39, -0.18), -0.12),
     ]
 
 
@@ -136,16 +254,35 @@ def build_spec(cfg: SceneConfig) -> mujoco.MjSpec:
         body = world.add_body(name=obj.name, pos=[obj.xy[0], obj.xy[1], obj.z + obj.half_height + 1e-4])
         body.quat = [math.cos(obj.yaw / 2), 0, 0, math.sin(obj.yaw / 2)]
         body.add_freejoint(name=f"{obj.name}_free")
-        gtype = mujoco.mjtGeom.mjGEOM_BOX if obj.shape == "box" else mujoco.mjtGeom.mjGEOM_CYLINDER
-        size = list(obj.size) + [0.0] * (3 - len(obj.size))
-        body.add_geom(name=obj.name, type=gtype, size=size, rgba=list(obj.rgba), mass=obj.mass, friction=[1.2, 0.01, 0.001], condim=4)
+        if obj.parts:
+            for i, part in enumerate(obj.parts):
+                gtype = mujoco.mjtGeom.mjGEOM_BOX if part.shape == "box" else mujoco.mjtGeom.mjGEOM_CYLINDER
+                size = list(part.size) + [0.0] * (3 - len(part.size))
+                quat = [math.cos(part.yaw / 2), 0, 0, math.sin(part.yaw / 2)]
+                body.add_geom(
+                    name=obj.name if i == 0 else f"{obj.name}_part{i}",
+                    type=gtype,
+                    size=size,
+                    pos=list(part.pos),
+                    quat=quat,
+                    rgba=list(part.rgba),
+                    mass=part.mass,
+                    friction=[1.2, 0.01, 0.001],
+                    condim=4,
+                    contype=1 if part.collision else 0,
+                    conaffinity=1 if part.collision else 0,
+                )
+        else:
+            gtype = mujoco.mjtGeom.mjGEOM_BOX if obj.shape == "box" else mujoco.mjtGeom.mjGEOM_CYLINDER
+            size = list(obj.size) + [0.0] * (3 - len(obj.size))
+            body.add_geom(name=obj.name, type=gtype, size=size, rgba=list(obj.rgba), mass=obj.mass, friction=[1.2, 0.01, 0.001], condim=4)
 
     if cfg.board is not None:
         _add_board(spec, cfg)
     if cfg.drawer_box is not None:
         _add_drawer_box(spec, cfg.drawer_box)
-        # The position servo squeezes with kp x error: 200 N/m on a 6 mm tab is ~1 N and the tab slips
-        # out when pulled. The real gripper closes with a set effort; this gives ~10 N (the force limit).
+        # The position servo must keep enough force on the estimated 18 mm pull rim while sliding.
+        # The real gripper closes with a set effort; this gives about 10 N (the actuator force limit).
         grip = spec.actuator("gripper")
         grip.gainprm[0], grip.biasprm[1] = 2000, -2000
         # At 10 N the default soft contacts (solref 0.02 s) let the fingers sink ~1 cm into a 50 g item;
@@ -176,16 +313,16 @@ _BOX = dict(type=mujoco.mjtGeom.mjGEOM_BOX, contype=2, conaffinity=1, friction=[
 
 
 def _add_drawer_box(spec: mujoco.MjSpec, b: DrawerBox) -> None:
-    frame_rgba, clear_rgba = [0.45, 0.80, 0.20, 1], [0.85, 0.90, 0.95, 0.35]
+    frame_rgba, clear_rgba = [0.92, 0.91, 0.86, 1], [0.78, 0.84, 0.88, 0.30]
     x0, y0 = b.x_front, b.y_center
     box = spec.worldbody.add_body(name="drawer_box", pos=[x0, y0, 0])
     hw, hd = b.width / 2, b.depth / 2
     t_back = b.depth - b.drawer_d
-    box.add_geom(name="box_back", size=[t_back / 2, hw, b.height / 2], pos=[b.depth - t_back / 2, 0, b.height / 2], rgba=[0.1, 0.1, 0.1, 1], **_BOX)
-    for i in range(b.rows + 1):  # shelves
+    box.add_geom(name="box_back", size=[t_back / 2, hw, b.height / 2], pos=[b.depth - t_back / 2, 0, b.height / 2], rgba=frame_rgba, **_BOX)
+    for i in range(b.rows + 1):
         z = i * (b.drawer_h + b.shelf) + b.shelf / 2
         box.add_geom(name=f"box_shelf{i}", size=[hd, hw, b.shelf / 2], pos=[hd, 0, z], rgba=frame_rgba, **_BOX)
-    for j in range(b.cols + 1):  # side walls and dividers
+    for j in range(b.cols + 1):
         y = hw - b.divider / 2 - j * (b.drawer_w + b.divider)
         box.add_geom(name=f"box_div{j}", size=[hd, b.divider / 2, b.height / 2], pos=[hd, y, b.height / 2], rgba=frame_rgba, **_BOX)
     w, d, h, t = b.drawer_w, b.drawer_d, b.drawer_h, b.wall
@@ -194,19 +331,54 @@ def _add_drawer_box(spec: mujoco.MjSpec, b: DrawerBox) -> None:
         body = spec.worldbody.add_body(name=f"drawer_{did}", pos=[x0, b.center_y(c), b.bottom_z(r)])
         j = body.add_joint(name=f"drawer_{did}", type=mujoco.mjtJoint.mjJNT_SLIDE, axis=[-1, 0, 0], range=[0, b.max_pull + 0.01])
         j.damping = [5.0, 0, 0]
-        j.frictionloss = 1.0  # ~1 N to start it sliding (待实测)
+        j.frictionloss = 1.0
         j.limited = 1
         g = dict(rgba=clear_rgba, mass=0.03, **_BOX)
         body.add_geom(name=f"{did}_floor", size=[d / 2, w / 2, t / 2], pos=[d / 2, 0, t / 2], **g)
-        body.add_geom(name=f"{did}_front", size=[t / 2, w / 2, h / 2], pos=[t / 2, 0, h / 2], **g)
         body.add_geom(name=f"{did}_back", size=[t / 2, w / 2, h / 2], pos=[d - t / 2, 0, h / 2], **g)
         for s in (-1, 1):
             body.add_geom(name=f"{did}_side{'LR'[s > 0]}", size=[d / 2, t / 2, h / 2], pos=[d / 2, s * (w / 2 - t / 2), h / 2], **g)
-        body.add_geom(name=f"{did}_lip", size=[b.lip_out / 2, 0.035, 0.001], pos=[-b.lip_out / 2, 0, b.lip_z], **g)
-        if r not in b.tab_rows:
-            continue
-        tab = dict(type=mujoco.mjtGeom.mjGEOM_BOX, contype=2, conaffinity=1, friction=[1.2, 0.01, 0.001], condim=4, rgba=[0.95, 0.5, 0.1, 1], mass=0.005)
-        body.add_geom(name=f"{did}_tab", size=[b.tab_len / 2, b.tab_t / 2, b.tab_h / 2], pos=[-b.tab_len / 2, 0, b.lip_z + b.tab_h / 2], **tab)
+
+        # Split the clear front around the recessed opening. MuJoCo has no CSG subtraction, so the
+        # surround is visual-only while the lower rim is the physical grasp target. This avoids
+        # box-corner contacts that a real rounded cutout does not have.
+        lower_h = b.handle_bottom_z
+        upper_h = h - b.handle_bottom_z
+        side_w = (w - b.handle_w) / 2
+        body.add_geom(name=f"{did}_front", size=[t / 2, w / 2, lower_h / 2], pos=[t / 2, 0, lower_h / 2], **g)
+        front_visual = {**g, "contype": 0, "conaffinity": 0, "mass": 0.001}
+        for s in (-1, 1):
+            body.add_geom(
+                name=f"{did}_front_notch{'LR'[s > 0]}",
+                size=[t / 2, side_w / 2, upper_h / 2],
+                pos=[t / 2, s * (b.handle_w / 2 + side_w / 2), lower_h + upper_h / 2],
+                **front_visual,
+            )
+        handle = dict(
+            type=mujoco.mjtGeom.mjGEOM_BOX,
+            contype=2,
+            conaffinity=1,
+            friction=[1.2, 0.01, 0.001],
+            condim=4,
+            rgba=[0.55, 0.62, 0.65, 0.45],
+            mass=0.003,
+        )
+        body.add_geom(
+            name=f"{did}_handle",
+            size=[b.handle_depth / 2, b.handle_w / 2, b.handle_grip_h / 2],
+            pos=[-b.handle_depth / 2, 0, b.handle_bottom_z + b.handle_grip_h / 2],
+            **handle,
+        )
+        body.add_geom(
+            name=f"{did}_label",
+            type=mujoco.mjtGeom.mjGEOM_BOX,
+            size=[0.0003, b.label_w / 2, b.label_h / 2],
+            pos=[-0.0003, 0, b.label_h / 2 + 0.003],
+            rgba=[0.96, 0.96, 0.93, 0.92],
+            contype=0,
+            conaffinity=0,
+            mass=1e-5,
+        )
 
 
 def _add_board(spec: mujoco.MjSpec, cfg: SceneConfig) -> None:

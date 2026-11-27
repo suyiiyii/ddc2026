@@ -18,7 +18,7 @@ kk = res.open_keys
 pinch = int(np.flatnonzero(kk[:, 6] == 0)[0])
 release = pinch + int(np.flatnonzero(kk[pinch:, 6] > 0)[0])
 assert play_keys(w.arm, kk[:pinch + 1])
-snap("1 pinch tab")
+snap("1 pinch recessed pull")
 assert play_keys(w.arm, kk[pinch + 1:release])
 snap("2 pulling")
 assert play_keys(w.arm, kk[release:])

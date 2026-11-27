@@ -19,6 +19,33 @@ def test_sim_rig_and_overhead_fallback(tmp_path):
         rig.close()
 
 
+def test_detailed_tool_scene_is_opt_in():
+    default = open_rig("sim")
+    tools = open_rig("sim", scene="tools")
+    try:
+        assert {obj.name for obj in default.world.cfg.objects} == {
+            "red_block", "blue_cylinder", "green_block", "yellow_block"
+        }
+        expected = {
+            "needle_nose_pliers", "diagonal_cutters", "red_tape", "black_tape",
+            "solder_spool", "tweezers", "perfboard",
+        }
+        assert {obj.name for obj in tools.world.cfg.objects} == expected
+        assert tools.world.model.body("needle_nose_pliers").id >= 0
+        assert tools.world.model.geom("red_tape_part8").id >= 0  # segmented hollow ring
+        assert len(tools.world.cfg.objects[-1].parts) > 30  # board edge plus visible hole pattern
+    finally:
+        tools.close()
+        default.close()
+
+
+def test_tool_scene_rejects_incompatible_modes():
+    with pytest.raises(ValueError):
+        open_rig("sim", drawers=True, scene="tools")
+    with pytest.raises(ValueError):
+        open_rig("real", scene="tools")
+
+
 def test_drawer_sim_populates_inventory_with_pickable_blocks(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     inventory = Inventory()
