@@ -151,8 +151,10 @@ def build_agent(rig, detector: str, *, arm_poses=None, drawer_routines=None) -> 
         det = FallbackDetector(VLMDetector.from_env(), ColorDetector())
     else:
         det = ColorDetector()
+    if arm_poses is None:
+        arm_poses = poses.load(include_sim_handover=rig.backend == "sim")
     skills = Skills(rig.arm, rig.cameras["overhead"], rig.T_base_overhead(), det, wrist=rig.cameras.get("wrist"),
-                    poses=poses.load() if arm_poses is None else arm_poses)
+                    poses=arm_poses)
     memory = None
     try:
         from .memory import AlldayrecMemory
