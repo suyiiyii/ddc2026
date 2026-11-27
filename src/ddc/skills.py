@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import robot
+from . import poses, robot
 from .geometry import invert, make_transform, top_down_rotation
 from .interfaces import Arm, Camera, RGBDFrame
 from .perception import Detection, Detector, Located, locate
@@ -95,13 +95,14 @@ class Skills:
 
     def go_pose(self, name: str) -> bool:
         """Joint move to a taught pose, rising to transit height first so it never sweeps the table."""
-        if name not in self.poses:
+        q = poses.require_handover(self.poses) if name == "hand_over" else self.poses.get(name)
+        if q is None:
             return False
         here = self.tcp_pose()[:3, 3]
         if here[2] < self.ws.transit_z - 0.01 and self.ws.contains_xy(here):
             if not self.move_tcp((here[0], here[1], self.ws.transit_z), self._yaw()):
                 return False
-        return self.arm.move_j(self.poses[name])
+        return self.arm.move_j(q)
 
     def _yaw(self) -> float:
         """Current tool yaw for top-down moves (keeps joint 6 from spinning between steps)."""

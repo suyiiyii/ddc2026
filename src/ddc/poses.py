@@ -44,6 +44,17 @@ def load(path: Path = DEFAULT_PATH, *, include_sim_handover: bool = True) -> dic
     return {k: np.array(v, float) for k, v in data.items()}
 
 
+class MissingHandover(ValueError):
+    """An attempted handover has no configured pose."""
+
+
+def require_handover(points: dict[str, np.ndarray], path: Path = DEFAULT_PATH) -> np.ndarray:
+    q = points.get("hand_over")
+    if q is None:
+        raise MissingHandover(f"{path} 缺少示教点 hand_over，已拒绝交接动作。")
+    return q
+
+
 def save(name: str, joints, path: Path = DEFAULT_PATH) -> None:
     q = np.asarray(joints, float)
     if q.shape != (6,):
@@ -109,16 +120,32 @@ def main(argv=None) -> int:
     ap.add_argument("--backend", choices=["sim", "real"], default="sim")
     ap.add_argument("--file", type=Path, default=DEFAULT_PATH)
     args = ap.parse_args(argv)
+    include_sim_handover = args.backend == "sim"
     if args.action == "list":
-        for k, v in load(args.file).items():
+        for k, v in load(args.file, include_sim_handover=include_sim_handover).items():
             print(f"{k:12s} {np.round(v, 3).tolist()}")
         for k, v in load_paths().items():
             print(f"{k:12s} routine, {len(v)} waypoints")
         return 0
     if not args.name:
         ap.error("name required")
+    target = None
+    if args.action == "goto":
+        points = load(args.file, include_sim_handover=include_sim_handover)
+        if args.name == "hand_over":
+            try:
+                target = require_handover(points, args.file)
+            except MissingHandover as e:
+                ap.error(str(e))
+        else:
+            target = points.get(args.name)
+            if target is None:
+                print(f"unknown pose {args.name}; known: {sorted(points)}")
+                return 1
     rig = open_rig(args.backend)
     try:
+        if target is not None:
+            return 0 if rig.arm.move_j(target) else 1
         if args.action == "record":
             save(args.name, rig.arm.joint_angles(), args.file)
             print(f"saved {args.name}")
@@ -129,17 +156,11 @@ def main(argv=None) -> int:
             save_path(args.name, pts)
             print(f"saved routine {args.name}: {len(pts)} waypoints")
             return 0
-        if args.action == "play":
-            paths = load_paths()
-            if args.name not in paths:
-                print(f"unknown routine {args.name}; known: {sorted(paths)}")
-                return 1
-            return 0 if play_path(rig.arm, paths[args.name]) else 1
-        poses = load(args.file)
-        if args.name not in poses:
-            print(f"unknown pose {args.name}; known: {sorted(poses)}")
+        paths = load_paths()
+        if args.name not in paths:
+            print(f"unknown routine {args.name}; known: {sorted(paths)}")
             return 1
-        return 0 if rig.arm.move_j(poses[args.name]) else 1
+        return 0 if play_path(rig.arm, paths[args.name]) else 1
     finally:
         rig.close()
 

@@ -17,6 +17,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from . import poses
 from .drawers import DrawerSkills
 from .perception import Located
 from .skills import Skills
@@ -149,7 +150,14 @@ class Agent:
                 self.timings.append((name, time.monotonic() - t0))
                 if self.on_tool:
                     self.on_tool(name, args, result)
+                if result.get("stop"):
+                    # End this utterance without trying another movement or release.
+                    reply = result["error"]
+                    break
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result, ensure_ascii=False)})
+            else:
+                continue
+            break
         if self.overhear and IGNORE in reply:
             return ""  # not for us: keep it out of the history too
         # Keep only user/assistant text across turns: tool chatter would bloat every later request.
@@ -253,10 +261,15 @@ class Agent:
         return {"ok": ok}
 
     def _t_hand_over(self) -> dict:
-        if not self.skills.holding:
-            return {"ok": False, "error": "手里没有东西"}
         query = self._held[0] if self._held else "物体"
-        ok = self.drawers.hand_over() if self.drawers else self.skills.hand_over()
+        try:
+            if not self.skills.holding:
+                poses.require_handover(self.skills.poses)
+                return {"ok": False, "error": "手里没有东西"}
+            ok = self.drawers.hand_over() if self.drawers else self.skills.hand_over()
+        except poses.MissingHandover as e:
+            self._record("hand_over", query, False)
+            return {"ok": False, "error": str(e), "stop": True}
         self._record("hand_over", query, ok)
         if ok:
             self._held = None
