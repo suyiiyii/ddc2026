@@ -24,6 +24,7 @@ from pathlib import Path
 from . import poses
 from .agent import LLM, Agent
 from .backend import open_rig
+from .drawers import ROUTINES_PATH, TAUGHT_ROUTINES_PATH, DrawerBox, DrawerSkills, Inventory, load_routines
 from .perception import ColorDetector
 from .skills import Skills
 
@@ -143,14 +144,15 @@ class FallbackDetector:
         return dets or self.backup.detect(rgb, query)
 
 
-def build_agent(rig, detector: str, drawers: bool = False) -> Agent:
+def build_agent(rig, detector: str, *, arm_poses=None, drawer_routines=None) -> Agent:
     if detector == "vlm":
         from .vlm import VLMDetector
 
         det = FallbackDetector(VLMDetector.from_env(), ColorDetector())
     else:
         det = ColorDetector()
-    skills = Skills(rig.arm, rig.cameras["overhead"], rig.T_base_overhead(), det, wrist=rig.cameras.get("wrist"), poses=poses.load())
+    skills = Skills(rig.arm, rig.cameras["overhead"], rig.T_base_overhead(), det, wrist=rig.cameras.get("wrist"),
+                    poses=poses.load() if arm_poses is None else arm_poses)
     memory = None
     try:
         from .memory import AlldayrecMemory
@@ -159,19 +161,11 @@ def build_agent(rig, detector: str, drawers: bool = False) -> Agent:
     except (ImportError, RuntimeError):
         pass
     agent = Agent(skills, LLM.from_env(), memory=memory)
-    if drawers:
-        from .drawers import ROUTINES_PATH, TAUGHT_ROUTINES_PATH, DrawerBox, DrawerSkills, Inventory, load_routines
-
-        real = rig.backend == "real"
-        path = TAUGHT_ROUTINES_PATH if real else ROUTINES_PATH
-        routines = load_routines(path)
-        agent.drawers = DrawerSkills(skills, DrawerBox(), routines, Inventory())
+    if drawer_routines is not None:
+        agent.drawers = DrawerSkills(skills, DrawerBox(), drawer_routines, Inventory())
         if not agent.drawers.available():
+            path = TAUGHT_ROUTINES_PATH if rig.backend == "real" else ROUTINES_PATH
             raise SystemExit(f"no paired drawer routines in {path}; teach on the real arm or run drawer_plan write for sim")
-        if real:
-            taught = json.loads(poses.DEFAULT_PATH.read_text()) if poses.DEFAULT_PATH.exists() else {}
-            if "hand_over" not in taught:
-                skills.poses.pop("hand_over", None)  # never replay the simulated handover on the real arm
     agent.on_tool = lambda name, args, res: print(f"  [{name}] {json.dumps(args, ensure_ascii=False)} -> {json.dumps(res, ensure_ascii=False)}", flush=True)
     return agent
 
@@ -192,8 +186,15 @@ def main(argv=None) -> int:
     ap.add_argument("--drawers", action="store_true", help="drawer-only mode; use sim or separately taught drawer keyframes")
     ap.add_argument("--confirm-drawer-start", action="store_true", help="real drawer mode: operator verified ready pose, empty gripper and all drawers closed")
     args = ap.parse_args(argv)
-    if args.drawers and args.backend == "real" and not args.confirm_drawer_start:
-        ap.error("real drawer mode requires --confirm-drawer-start")
+    arm_poses = drawer_routines = None
+    if args.drawers and args.backend == "real":
+        if not args.confirm_drawer_start:
+            ap.error("real drawer mode requires --confirm-drawer-start")
+        # open_rig enables the real arm; check the taught configuration before connecting.
+        drawer_routines = load_routines(TAUGHT_ROUTINES_PATH)
+        arm_poses = poses.load(include_sim_handover=False)
+        if "hand_over" not in arm_poses and any("pick" in actions for actions in drawer_routines.values()):
+            raise SystemExit(f"real drawer pick requires a taught hand_over pose in {poses.DEFAULT_PATH}")
 
     rig = open_rig(args.backend, drawers=args.drawers)
     recorder = listener = None
@@ -205,7 +206,9 @@ def main(argv=None) -> int:
             recorder = Recorder(rig.world, args.record, azimuth=315 if args.drawers else 215)
         if rig.world is not None:
             rig.world.settle(0.3)
-        agent = build_agent(rig, args.detector, args.drawers)
+        if args.drawers and args.backend == "sim":
+            drawer_routines = load_routines(ROUTINES_PATH)
+        agent = build_agent(rig, args.detector, arm_poses=arm_poses, drawer_routines=drawer_routines)
         agent.overhear = args.voice and not args.wake
         speak = None
         if args.tts:

@@ -1,11 +1,13 @@
+import json
 import queue
 import threading
 import time
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
-from ddc import assistant
+from ddc import assistant, drawers, poses, robot
 from ddc.assistant import FallbackDetector
 from ddc.perception import Detection
 from ddc.vlm import VLMError
@@ -32,6 +34,52 @@ def test_fallback_on_error_and_empty():
     assert FallbackDetector(Fixed([]), Fixed([d])).detect(rgb, "红色") == [d]
     v = Detection("vlm", (0, 0, 3, 3), 0.9)
     assert FallbackDetector(Fixed([v]), Fixed([d])).detect(rgb, "红色") == [v]
+
+
+@pytest.mark.parametrize(
+    ("backend", "pick", "hand_over"),
+    [
+        pytest.param("real", True, False, id="real-pick-without-handover"),
+        pytest.param("real", True, True, id="real-pick-with-handover"),
+        pytest.param("real", False, False, id="real-open-close-only"),
+        pytest.param("sim", True, False, id="sim-default-handover"),
+    ],
+)
+def test_drawer_startup_handover(tmp_path, monkeypatch, backend, pick, hand_over):
+    monkeypatch.chdir(tmp_path)
+    path = drawers.TAUGHT_ROUTINES_PATH if backend == "real" else drawers.ROUTINES_PATH
+    keys = [[*robot.READY_JOINTS, 0.03], [*robot.READY_JOINTS, 0.0]]
+    actions = {"open": keys, "close": keys}
+    if pick:
+        actions["pick"] = keys
+    path.parent.mkdir()
+    path.write_text(json.dumps({"r1c1": actions}))
+    if hand_over:
+        poses.save("hand_over", robot.READY_JOINTS)
+    monkeypatch.setenv("DDC_LLM_BASE_URL", "http://llm.invalid/v1")
+    monkeypatch.setenv("DDC_LLM_API_KEY", "test")
+    monkeypatch.delenv("ALLDAYREC_URL", raising=False)
+    monkeypatch.delenv("LIVE_RECORD_URL", raising=False)
+    args = ["--backend", backend, "--drawers", "--detector", "color"]
+
+    if backend == "real":
+        args.append("--confirm-drawer-start")
+
+        def open_without_hardware(*args, **kwargs):
+            if pick and not hand_over:
+                pytest.fail("real rig opened before rejecting missing hand_over")
+            return SimpleNamespace(
+                backend="real", world=None, arm=FakeArm(), cameras={"overhead": None},
+                T_base_overhead=lambda: np.eye(4), close=lambda: None,
+            )
+
+        monkeypatch.setattr(assistant, "open_rig", open_without_hardware)
+
+    if backend == "real" and pick and not hand_over:
+        with pytest.raises(SystemExit, match=r"hand_over.*calib/poses\.json"):
+            assistant.main(args)
+    else:
+        assert assistant.main(args) == 0
 
 
 # -- Session: e-stop, resume, overhearing --------------------------------------------------------

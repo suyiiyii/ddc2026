@@ -35,8 +35,10 @@ SIM_DEFAULTS = {
 }
 
 
-def load(path: Path = DEFAULT_PATH) -> dict[str, np.ndarray]:
+def load(path: Path = DEFAULT_PATH, *, include_sim_handover: bool = True) -> dict[str, np.ndarray]:
     data = dict(SIM_DEFAULTS)
+    if not include_sim_handover:
+        data.pop("hand_over")
     if Path(path).exists():
         data.update(json.loads(Path(path).read_text()))
     return {k: np.array(v, float) for k, v in data.items()}
