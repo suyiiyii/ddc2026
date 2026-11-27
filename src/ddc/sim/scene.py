@@ -16,6 +16,7 @@ import mujoco
 import numpy as np
 
 from ..drawers import DrawerBox
+from .dimensions import cabinet_m
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PIPER_XML = REPO_ROOT / "assets" / "sim" / "piper_x" / "piper_x.xml"
@@ -281,7 +282,7 @@ def build_spec(cfg: SceneConfig) -> mujoco.MjSpec:
         _add_board(spec, cfg)
     if cfg.drawer_box is not None:
         _add_drawer_box(spec, cfg.drawer_box)
-        # The position servo must keep enough force on the estimated 18 mm pull rim while sliding.
+        # Keep the drawer-mode grip servo unchanged; the pull target is the molded lower lip.
         # The real gripper closes with a set effort; this gives about 10 N (the actuator force limit).
         grip = spec.actuator("gripper")
         grip.gainprm[0], grip.biasprm[1] = 2000, -2000
@@ -326,6 +327,8 @@ def _add_drawer_box(spec: mujoco.MjSpec, b: DrawerBox) -> None:
         y = hw - b.divider / 2 - j * (b.drawer_w + b.divider)
         box.add_geom(name=f"box_div{j}", size=[hd, b.divider / 2, b.height / 2], pos=[hd, y, b.height / 2], rgba=frame_rgba, **_BOX)
     w, d, h, t = b.drawer_w, b.drawer_d, b.drawer_h, b.wall
+    face_mark_size = [0.0002, cabinet_m("face_mark_width") / 2, cabinet_m("face_mark_height") / 2]
+    face_mark_pos = [-0.0002, 0, cabinet_m("face_mark_center_z")]
     for did in b.ids():
         r, c = b.parse(did)
         body = spec.worldbody.add_body(name=f"drawer_{did}", pos=[x0, b.center_y(c), b.bottom_z(r)])
@@ -339,21 +342,19 @@ def _add_drawer_box(spec: mujoco.MjSpec, b: DrawerBox) -> None:
         for s in (-1, 1):
             body.add_geom(name=f"{did}_side{'LR'[s > 0]}", size=[d / 2, t / 2, h / 2], pos=[d / 2, s * (w / 2 - t / 2), h / 2], **g)
 
-        # Split the clear front around the recessed opening. MuJoCo has no CSG subtraction, so the
-        # surround is visual-only while the lower rim is the physical grasp target. This avoids
-        # box-corner contacts that a real rounded cutout does not have.
-        lower_h = b.handle_bottom_z
-        upper_h = h - b.handle_bottom_z
-        side_w = (w - b.handle_w) / 2
-        body.add_geom(name=f"{did}_front", size=[t / 2, w / 2, lower_h / 2], pos=[t / 2, 0, lower_h / 2], **g)
-        front_visual = {**g, "contype": 0, "conaffinity": 0, "mass": 0.001}
-        for s in (-1, 1):
-            body.add_geom(
-                name=f"{did}_front_notch{'LR'[s > 0]}",
-                size=[t / 2, side_w / 2, upper_h / 2],
-                pos=[t / 2, s * (b.handle_w / 2 + side_w / 2), lower_h + upper_h / 2],
-                **front_visual,
-            )
+        body.add_geom(name=f"{did}_front", size=[t / 2, w / 2, h / 2], pos=[t / 2, 0, h / 2], **g)
+        # The dark centre feature is not where the hand pulls in the footage. Its depth is
+        # unknown; don't cut an assumed opening into the collision face.
+        body.add_geom(
+            name=f"{did}_face_mark",
+            type=mujoco.mjtGeom.mjGEOM_ELLIPSOID,
+            size=face_mark_size,
+            pos=face_mark_pos,
+            rgba=[0.16, 0.19, 0.21, 0.65],
+            contype=0,
+            conaffinity=0,
+            mass=1e-5,
+        )
         handle = dict(
             type=mujoco.mjtGeom.mjGEOM_BOX,
             contype=2,

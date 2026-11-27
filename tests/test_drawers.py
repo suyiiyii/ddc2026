@@ -43,7 +43,9 @@ def test_box_geometry_matches_video_estimate():
     assert b.ids()[0] == "r1c1" and len(b.ids()) == 18
     assert abs(b.top_z(6) + b.shelf - b.height) < 1e-9
     assert b.center_y(1) > 0 > b.center_y(3)
-    np.testing.assert_allclose(b.handle_center("r1c2"), [b.x_front - b.handle_depth / 2, b.center_y(2), b.bottom_z(1) + b.handle_bottom_z + b.handle_grip_h / 2])
+    closed = b.handle_center("r1c2")
+    assert closed[0] < b.x_front and closed[2] < b.bottom_z(1) + b.drawer_h / 4
+    np.testing.assert_allclose(b.handle_center("r1c2", b.max_pull), closed - [b.max_pull, 0, 0])
     with pytest.raises(ValueError):
         b.parse("r7c1")
 

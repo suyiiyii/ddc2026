@@ -30,9 +30,7 @@ class Measurement:
 VIDEO_CABINET = "video 04-drawer-cabinet-1820.mp4, 50–56 s"
 VIDEO_TOOLS = "video 01-tool-bench-0000.mp4, 20–44 s"
 
-# Public searches did not find a product page matching the white modular frame, clear drawers,
-# label strip and recessed round pull.  In particular, the GREENER 18-drawer catalogue model is a
-# different green/orange cabinet, so none of its catalogue dimensions are reused here.
+# The green/orange GREENER 18-drawer cabinet is a different product; no catalogue dimensions are reused.
 CABINET: dict[str, Measurement] = {
     "columns": Measurement(3, "count", 0, VIDEO_CABINET, "high", False, "three joined single-column modules"),
     "rows": Measurement(6, "count", 0, VIDEO_CABINET, "high", False),
@@ -47,10 +45,13 @@ CABINET: dict[str, Measurement] = {
     "drawer_internal_height": Measurement(38, "mm", 6, VIDEO_CABINET, "low", note="derived from 2 mm floor"),
     "drawer_max_pull": Measurement(100, "mm", 15, VIDEO_CABINET, "low", note="conservative value within video uncertainty; leaves about 50 mm engaged"),
     "panel_thickness": Measurement(2, "mm", 1, VIDEO_CABINET, "low"),
-    "handle_opening_width": Measurement(18, "mm", 4, VIDEO_CABINET, "medium"),
-    "handle_opening_height": Measurement(14, "mm", 4, VIDEO_CABINET, "medium"),
-    "handle_lower_edge_height": Measurement(23, "mm", 5, VIDEO_CABINET, "low", note="above drawer floor"),
-    "handle_grip_depth": Measurement(6, "mm", 3, VIDEO_CABINET, "low", note="simulated lower rim of recessed pull"),
+    "handle_lip_width": Measurement(104, "mm", 10, "cabinet video 52.2–54.2 s", "medium", note="roughly 95% of the clear front"),
+    "handle_lip_thickness": Measurement(4, "mm", 2, "cabinet video 52.2–54.2 s", "low", note="apparent lower-band thickness"),
+    "handle_lip_bottom": Measurement(0, "mm", 3, "cabinet video 52.2–54.2 s", "low", note="aligned with the bottom of the front"),
+    "handle_lip_projection": Measurement(12, "mm", 7, "cabinet video 5 and 52.2–54.2 s", "low", note="outward from the panel; oblique views only"),
+    "face_mark_width": Measurement(14, "mm", 4, "cabinet video 5 and 52.2 s", "medium", note="central dark feature; non-grasp visual reference"),
+    "face_mark_height": Measurement(12, "mm", 4, "cabinet video 5 and 52.2 s", "low", note="depth and whether it is a through-hole are unknown"),
+    "face_mark_center_z": Measurement(18, "mm", 5, "cabinet video 5 and 52.2 s", "low", note="above the panel lower edge"),
     "label_width": Measurement(86, "mm", 8, VIDEO_CABINET, "medium"),
     "label_height": Measurement(11, "mm", 3, VIDEO_CABINET, "medium"),
 }

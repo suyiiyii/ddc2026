@@ -3,8 +3,8 @@
 Drawer ids are ``r<row>c<col>``: row 1 is the bottom row, column 1 is the left one as seen from the
 arm (+y side). The box stands on the table with its drawer fronts facing the arm (-x).
 
-The 2026-11-27 competition cabinet has a white modular frame and clear drawers.  The gripper pinches
-the lower rim of each recessed pull; no printed orange pull tab is fitted. Moves are keyframes
+The 2026-11-27 competition cabinet has clear drawers with a molded lip across the lower front edge.
+The simulation targets this lip, not the small dark feature in the face. Moves are keyframes
 ``[j1..j6, gripper_width]``: joints first, then the gripper. On the real arm they are taught
 (``add-key``); in sim they come from ``ddc.sim.drawer_plan``.
 
@@ -56,10 +56,10 @@ class DrawerBox:
     rows: int = int(CABINET["rows"].value)
     cols: int = int(CABINET["columns"].value)
     max_pull: float = cabinet_m("drawer_max_pull")
-    handle_w: float = cabinet_m("handle_opening_width")
-    handle_h: float = cabinet_m("handle_opening_height")
-    handle_bottom_z: float = cabinet_m("handle_lower_edge_height")
-    handle_depth: float = cabinet_m("handle_grip_depth")
+    handle_w: float = cabinet_m("handle_lip_width")
+    handle_grip_h: float = cabinet_m("handle_lip_thickness")
+    handle_bottom_z: float = cabinet_m("handle_lip_bottom")
+    handle_depth: float = cabinet_m("handle_lip_projection")
     label_w: float = cabinet_m("label_width")
     label_h: float = cabinet_m("label_height")
 
@@ -70,10 +70,6 @@ class DrawerBox:
     @property
     def divider(self) -> float:
         return (self.width - self.cols * self.drawer_w) / (self.cols + 1)
-
-    @property
-    def handle_grip_h(self) -> float:
-        return 2 * self.wall
 
     def ids(self) -> list[str]:
         return [f"r{r}c{c}" for r in range(1, self.rows + 1) for c in range(1, self.cols + 1)]
@@ -91,7 +87,7 @@ class DrawerBox:
         return self.y_center + self.width / 2 - self.divider * col - self.drawer_w * (col - 0.5)
 
     def handle_center(self, drawer_id: str, pull: float = 0.0) -> np.ndarray:
-        """Centre of the graspable lower rim inside the recessed pull."""
+        """Centre of the projecting lower lip, translated outward by the drawer travel."""
         r, c = self.parse(drawer_id)
         return np.array(
             [
