@@ -24,13 +24,13 @@ from .skills import Skills
 class Recorder:
     """Renders a third-person view every ``every`` physics steps into an MP4."""
 
-    def __init__(self, world: SimWorld, path: Path, fps: int = 30, size=(640, 480)):
+    def __init__(self, world: SimWorld, path: Path, fps: int = 30, size=(640, 480), azimuth: float = 215):
         self.world = world
         self.renderer = mujoco.Renderer(world.model, size[1], size[0])
         self.cam = mujoco.MjvCamera()
         self.cam.lookat[:] = [0.25, 0.0, 0.1]
         self.cam.distance = 1.1
-        self.cam.azimuth = 215
+        self.cam.azimuth = azimuth
         self.cam.elevation = -30
         self.every = max(1, round(1 / (fps * world.model.opt.timestep)))
         self.writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, size)

@@ -45,6 +45,25 @@ def test_detect_sends_image_and_query():
     assert out[0].bbox == (1, 2, 30, 40)
 
 
+def test_detect_downscales_wide_frames_and_maps_boxes_back():
+    import base64
+
+    import cv2
+
+    seen = {}
+
+    def fake_post(url, headers, body, timeout):
+        seen["body"] = body
+        return {"choices": [{"message": {"content": '[{"label": "meter", "bbox_2d": [488, 296, 577, 360]}]'}}]}
+
+    out = VLMDetector("http://x", "k", transport=fake_post).detect(np.zeros((720, 1280, 3), np.uint8), "万用表")
+    content = seen["body"]["messages"][0]["content"]
+    png = base64.b64decode(content[0]["image_url"]["url"].split(",", 1)[1])
+    assert cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR).shape[:2] == (360, 640)
+    assert "640x360" in content[1]["text"]
+    assert out[0].bbox == (976, 592, 1154, 720)
+
+
 def test_detect_wraps_transport_errors():
     def boom(*a):
         raise OSError("connection refused")

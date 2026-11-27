@@ -42,6 +42,43 @@ class Rig:
             fn()
 
 
+def _drawer_sim_objects(box, inventory):
+    from .sim.scene import SimObject
+
+    colours = (
+        (("红", "red"), (0.85, 0.15, 0.15, 1.0)),
+        (("蓝", "blue"), (0.15, 0.30, 0.85, 1.0)),
+        (("黄", "yellow"), (0.95, 0.80, 0.10, 1.0)),
+        (("绿", "green"), (0.15, 0.70, 0.25, 1.0)),
+    )
+    objects = []
+    for drawer_id, items in sorted(inventory.items.items()):
+        if not items:
+            continue
+        if len(items) != 1:
+            raise ValueError(f"sim drawer {drawer_id} must contain exactly one item, got {len(items)}")
+        row, col = box.parse(drawer_id)
+        label = items[0].lower()
+        rgba = next(
+            (colour for words, colour in colours if any(word in label for word in words)),
+            (0.55, 0.55, 0.55, 1.0),
+        )
+        # The planned grasp is 70 mm in front of the box after a 120 mm pull, so the closed-drawer
+        # position is 50 mm behind the front. One 30 mm block per drawer is the documented demo setup.
+        xy = (box.x_front + box.max_pull - 0.07, box.center_y(col))
+        objects.append(
+            SimObject(
+                f"drawer_item_{drawer_id}",
+                "box",
+                (0.015, 0.015, 0.015),
+                rgba,
+                xy,
+                z=box.floor_z(row),
+            )
+        )
+    return objects
+
+
 def _mode(s: str) -> tuple[int, int, int]:
     wh, fps = s.split("@")
     w, h = wh.split("x")
@@ -50,15 +87,22 @@ def _mode(s: str) -> tuple[int, int, int]:
 
 def open_rig(backend: str, board: str | None = None, drawers: bool = False) -> Rig:
     """``board`` (sim only): place the calibration board on the "gripper" or the "table".
-    ``drawers`` (sim only): put the drawer parts box (``ddc.drawers.DrawerBox``) on an empty table."""
+    ``drawers``: enable drawer skills; sim also populates the box from ``calib/inventory.json``."""
     if backend == "sim":
         from .sim.scene import SceneConfig
         from .sim.world import SimWorld
 
         if drawers:
-            from .drawers import DrawerBox
+            from .drawers import DrawerBox, Inventory
 
-            world = SimWorld(SceneConfig(objects=[], drawer_box=DrawerBox(), wrist_camera_geom=True))
+            box = DrawerBox()
+            world = SimWorld(
+                SceneConfig(
+                    objects=_drawer_sim_objects(box, Inventory()),
+                    drawer_box=box,
+                    wrist_camera_geom=True,
+                )
+            )
         else:
             world = SimWorld(SceneConfig(board=board, objects=[]) if board else None)
         return Rig("sim", world.arm, world.cameras, world, [world.close])

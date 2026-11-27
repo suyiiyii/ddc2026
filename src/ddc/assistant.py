@@ -202,7 +202,7 @@ def main(argv=None) -> int:
             from .demo import Recorder
 
             args.record.parent.mkdir(parents=True, exist_ok=True)
-            recorder = Recorder(rig.world, args.record)
+            recorder = Recorder(rig.world, args.record, azimuth=315 if args.drawers else 215)
         if rig.world is not None:
             rig.world.settle(0.3)
         agent = build_agent(rig, args.detector, args.drawers)
