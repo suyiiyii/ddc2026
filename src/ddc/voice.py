@@ -12,6 +12,7 @@ DDC_AUDIO_IN / DDC_AUDIO_OUT (ALSA device, e.g. plughw:1,0 for the USB card; `ar
 from __future__ import annotations
 
 import functools
+import io
 import json
 import os
 import platform
@@ -23,6 +24,7 @@ import threading
 import time
 import urllib.request
 import uuid
+import wave
 
 ASR_MODEL = "qwen-audio-3.1-asr-flash-streaming"
 ASR_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
@@ -88,9 +90,27 @@ def synthesize(text: str) -> bytes:
         return r.read()
 
 
+def pad_silence(wav: bytes, secs: float = 0.2) -> bytes:
+    """Append ``secs`` of silence to a PCM wav; returns the input unchanged if it is not one.
+
+    The Jieli USB speakerphone (4c4a:4155) mutes its mic while it plays sound and stays muted if the
+    playback stream closes mid-sound, which would deafen the always-on listener after we speak.
+    """
+    try:
+        with wave.open(io.BytesIO(wav)) as r:
+            p, frames = r.getparams(), r.readframes(r.getnframes())
+        out = io.BytesIO()
+        with wave.open(out, "wb") as w:
+            w.setparams(p)
+            w.writeframes(frames + bytes(int(p.framerate * secs) * p.sampwidth * p.nchannels))
+        return out.getvalue()
+    except (wave.Error, EOFError):
+        return wav
+
+
 def play(wav: bytes) -> None:
     with tempfile.NamedTemporaryFile(suffix=".wav") as f:
-        f.write(wav)
+        f.write(pad_silence(wav))
         f.flush()
         if platform.system() == "Darwin":
             cmd = ["afplay", f.name]

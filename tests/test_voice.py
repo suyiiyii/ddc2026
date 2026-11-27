@@ -35,6 +35,21 @@ def test_tts_asr_round_trip():
     assert "螺丝刀" in text
 
 
+def test_pad_silence_appends_zeros():
+    import io
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000)
+        w.writeframes(b"\x01\x02" * 1600)
+    with wave.open(io.BytesIO(voice.pad_silence(buf.getvalue(), 0.2))) as r:
+        assert (r.getframerate(), r.getnchannels(), r.getsampwidth()) == (16000, 1, 2)
+        frames = r.readframes(r.getnframes())
+    assert frames[:3200] == b"\x01\x02" * 1600 and frames[3200:] == bytes(6400)
+    assert voice.pad_silence(b"not a wav") == b"not a wav"
+
+
 def test_recording_failure_is_loud(monkeypatch):
     monkeypatch.setattr(voice, "record_command", lambda: ["false"])
     rec = voice.Recording()
