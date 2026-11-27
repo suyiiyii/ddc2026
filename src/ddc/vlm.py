@@ -42,12 +42,23 @@ class VLMError(RuntimeError):
 
 
 class VLMDetector:
-    def __init__(self, base_url: str, api_key: str, model: str = "gpt-6-luna", timeout: float = 60.0, transport: Transport = _http_post):
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str = "gpt-6-luna",
+        timeout: float = 60.0,
+        transport: Transport = _http_post,
+        max_width: int = 640,
+    ):
         self.url = base_url.rstrip("/") + "/chat/completions"
         self._headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         self.model = model
         self.timeout = timeout
         self._post = transport
+        # Wider frames are downscaled before upload: on RDK X3 Wi-Fi a 1280x720 PNG took ~9 s per call
+        # with gpt-6.2-sol, 640x360 ~3 s, and the boxes (scaled back) agreed to a few pixels.
+        self.max_width = max_width
 
     @classmethod
     def from_env(cls, **kw) -> VLMDetector:
@@ -57,6 +68,10 @@ class VLMDetector:
             raise VLMError(f"missing environment variable {e.args[0]}") from None
 
     def detect(self, rgb: np.ndarray, query: str) -> list[Detection]:
+        H, W = rgb.shape[:2]
+        s = min(1.0, self.max_width / W)
+        if s < 1.0:
+            rgb = cv2.resize(rgb, (round(W * s), round(H * s)), interpolation=cv2.INTER_AREA)
         h, w = rgb.shape[:2]
         ok, png = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
         if not ok:
@@ -78,7 +93,12 @@ class VLMDetector:
             text = resp["choices"][0]["message"]["content"]
         except (OSError, KeyError, IndexError, TypeError, ValueError) as e:
             raise VLMError(f"VLM request failed: {e!r}") from e
-        return parse_detections(text, w, h)
+        dets = parse_detections(text, w, h)
+        if s < 1.0:  # back to the caller's pixel grid
+            for d in dets:
+                x0, y0, x1, y1 = d.bbox
+                d.bbox = (int(x0 * W / w), int(y0 * H / h), min(W, int(np.ceil(x1 * W / w))), min(H, int(np.ceil(y1 * H / h))))
+        return dets
 
 
 def parse_detections(text: str, width: int, height: int) -> list[Detection]:
