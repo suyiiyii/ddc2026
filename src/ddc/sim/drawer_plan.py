@@ -86,19 +86,31 @@ class Result:
     push_overtravel: float | None = None
     engage_index: int | None = None  # first stationary/loaded key, before the straight pull
     pull_end_index: int | None = None
+    push_entry_index: int | None = None
+    push_entry_xyz: tuple[float, float, float] | None = None
 
 
 class Planner:
     def __init__(self, box: DrawerBox, *, r1c1_handle_box: DrawerBox | None = None,
-                 r1c1_tab_offset: tuple[float, float] | None = None):
+                 r1c1_tab_offset: tuple[float, float] | None = None, world: SimWorld | None = None):
         self.box = box
         self.r1c1_handle_box = r1c1_handle_box
         self.r1c1_tab_offset = r1c1_tab_offset
-        self.world = SimWorld(SceneConfig(objects=[], drawer_box=box, wrist_camera_geom=True,
-                                          r1c1_handle_box=r1c1_handle_box, r1c1_tab_offset=r1c1_tab_offset))
+        camera = {}
+        if r1c1_tab_offset is not None:
+            # Fixed, oblique side view of the fin; the usual overhead view sits behind the cabinet.
+            y, z = box.center_y(1), box.bottom_z(1)
+            camera = dict(overhead_pos=(box.x_front - .24, y + .23, z + .10),
+                          overhead_target=(box.x_front - .043, y, z + .021))
+        self.world = world if world is not None else SimWorld(SceneConfig(
+            objects=[], drawer_box=box, wrist_camera_geom=True, r1c1_handle_box=r1c1_handle_box,
+            r1c1_tab_offset=r1c1_tab_offset, **camera))
         m = self.world.model
         self.m, self.d = m, mujoco.MjData(m)
+        # Live push planning freezes the delivered payload in its settled pose, in scratch data only.
+        self.reference_qpos = m.qpos0 if world is None else world.data.qpos.copy()
         self.arm = self.world.arm
+        self.after_handover = world is not None
         arm_bodies = {m.body(n).id for n in ("link1", "link2", "link3", "link4", "link5", "link6", "gripper_link1", "gripper_link2")}
         self.arm_geom = {g for g in range(m.ngeom) if m.geom_bodyid[g] in arm_bodies}
         self.finger_geom = {g for g in self.arm_geom if m.body(m.geom_bodyid[g]).name in ("gripper_link1", "gripper_link2")}
@@ -120,7 +132,7 @@ class Planner:
 
     def collisions(self, q, width: float, did: str, pull: float, allow: set[int] = frozenset()) -> list[str]:
         d, m = self.d, self.m
-        d.qpos[:] = m.qpos0
+        d.qpos[:] = self.reference_qpos
         d.qpos[self.qadr] = q
         d.qpos[self.fq], d.qpos[self.fmq] = width / 2, -width / 2
         d.qpos[self.drawer_q[did]] = pull
@@ -171,7 +183,8 @@ class Planner:
         return target - FINGERTIP_BELOW_TCP * R[:, 2]
 
     def plan_drawer(self, did: str, pitch: float, yaw: float, *, depth: float = 0.65,
-                    z_bias: float = -0.002, hook_lift: float = 0.0, push: bool = False) -> Result:
+                    z_bias: float = -0.002, hook_lift: float = 0.0, push: bool = False,
+                    tab_target: np.ndarray | None = None) -> Result:
         if (hook_lift or push) and did != "r1c1":
             raise ValueError("the shallow hook and front-panel push are only validated for r1c1")
         b = self.box
@@ -184,9 +197,12 @@ class Planner:
         clear_z = max(b.top_z(row) + 0.06, 0.12)
         pulls = np.linspace(0.0, b.max_pull, math.ceil(b.max_pull / 0.01) + 1)
         if tab:
-            target = self.world.data.geom_xpos[grip.id].copy()
-            # Placement sweeps change the hardware, not the taught lateral/vertical target.
-            target[1:] -= self.r1c1_tab_offset
+            if tab_target is None:
+                target = self.world.data.geom_xpos[grip.id].copy()
+                # The uncorrected control uses the taught nominal placement.
+                target[1:] -= self.r1c1_tab_offset
+            else:
+                target = tab_target.copy()
             target[0] += (2 * depth - 1) * grip.size[0]
             target[2] += z_bias
             g0 = target - FINGERTIP_BELOW_TCP * R[:, 2]
@@ -309,7 +325,9 @@ class Planner:
             if q is None:
                 return Result(False, "push", "推前板没有连续逆解")
             press.append((q, PUSH_WIDTH, float(slide)))
-        lateral = np.array([-0.020, 0.035, 0.0])
+        # With a delivered cube, keep the same press line but raise the entry/exit
+        # and shift it away from the handover area before lowering onto the panel.
+        lateral = np.array([-0.020, 0.035, 0.035 if self.after_handover else 0.0])
         lead = closed - (start_pull, 0.0, 0.0) + lateral
         entry = self.ik(R, lead, press[-1][0], 1.0)
         above = None if entry is None else self.ik(R, (lead[0], lead[1], 0.10), entry, 1.8)
@@ -323,11 +341,11 @@ class Planner:
         back = None if seat is None else self.ik(R, closed + lateral, seat, 1.0)
         if outside is None or back is None:
             return Result(False, "push", "前板外侧无安全接近或撤离逆解")
-        access = (HOME, above, entry) if outside is above else (HOME, outside, above, entry)
-        approach = [(q, PUSH_WIDTH, start_pull) for q in access]
+        access = [HOME, above, entry] if outside is above else [HOME, outside, above, entry]
         seat_key, back_key = (seat, PUSH_WIDTH, 0.0), (back, PUSH_WIDTH, 0.0)
-        retreat = [back_key, *((q, PUSH_WIDTH, 0.0) for q in reversed(access))]
         push = [*press[::-1], seat_key]
+        approach = [(q, PUSH_WIDTH, start_pull) for q in access]
+        retreat = [back_key, *((q, PUSH_WIDTH, 0.0) for q in reversed(access))]
         hit = (self.check_path(approach, did)
                or self.check_path([approach[-1], *push, back_key], did, allow=panel)
                or self.check_path(retreat, did))
@@ -335,7 +353,8 @@ class Planner:
             return Result(False, "push", hit)
         keys = approach + push + retreat
         return Result(True, close_keys=np.array([[*q, w] for q, w, _ in keys]),
-                      push_point=tuple(point), push_pitch=pitch, push_yaw=yaw, push_roll=roll, push_overtravel=travel)
+                      push_point=tuple(point), push_pitch=pitch, push_yaw=yaw, push_roll=roll,
+                      push_overtravel=travel, push_entry_index=len(approach) - 1, push_entry_xyz=tuple(lead))
 
     def plan_pick(self, did: str, obj_h: float = 0.03, obj_w: float = 0.03) -> tuple[np.ndarray | None, str]:
         """Keyframes for picking one item out of the pulled-out drawer: ready -> above it (drawer wall

@@ -58,12 +58,12 @@
     </div>
     <div id="view"><div id="status" role="status">正在加载内嵌模型…</div></div>
     <div class="footer">
-      <div class="controls"><button id="pinch" disabled>接触</button><button id="peak" disabled>最远拉出</button><button id="end" disabled>关程终点</button><output id="readout" for="frame"></output></div>
+      <div class="controls"><button id="play" disabled>播放</button><button id="pinch" disabled>接触</button><button id="peak" disabled>最远拉出</button><button id="retreat" hidden>撤离净空</button><button id="end" disabled>关程终点</button><output id="readout" for="frame"></output></div>
       <label class="timeline" for="frame">仿真时间轴<input id="frame" type="range" min="0" value="0" disabled></label>
       <p id="result"></p>
       <p class="muted">左键拖动旋转 · 滚轮缩放 · 右键拖动平移；触屏单指旋转、双指缩放和平移。</p>
       <p class="muted">橙色 11 × 11 mm 方块是自贴 ArUco 位置示意，不是真实码；中央圆角标记不是穿孔。</p>
-      <p class="muted">时间轴记录实际夹爪位姿与滑轨读数，不展示方块；SU-110 只录了开程。紫色是自贴拉片，青色是原把手高亮。</p>
+      <p class="muted">时间轴来自实际仿真。红色是交接方块，夹爪旁深灰长方体是腕部相机碰撞代理。紫色是拉片，青色是原把手。</p>
     </div>
   </section>
   <figure class="comparison">

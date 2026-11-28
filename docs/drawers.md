@@ -50,21 +50,37 @@ uv run python scripts/drawer_physics_check.py r1c1 --opening tab --open-close-on
 
 带方块的额外回放：拉到 97.81 mm、取起且交接落点误差 8.94 mm；回去关抽屉时腕部相机代理撞到已放下的方块，中断（余量 97.59 mm），因此整链不通过。离线网页播放的是空载开关，不是这次带物整链。
 
+### SU-119：用 RGB-D 对齐拉片，绕开交接区再推关
+
+`--locate-tab` 只用于 r1c1 的 `--opening tab`。固定相机从前侧斜看竖鳍，OpenCV 根据紫色和对齐深度找竖直侧面与上缘，将 Y/Z 回投到机械臂基坐标后再规划夹取。工装只假定竖鳍厚 3 mm、高 20 mm、前伸位置不变；仿真真实坐标仅用于报告误差，不用于瞄准。竖鳍贴低时夹其上半部，避免腕部相机随目标下探碰桌面；所需抬高超过 6 mm，或未识别出尺寸吻合的侧面，就不执行夹取。
+
+不用只靠对位贴纸：SU-117 未补偿夹法的横向成功区只有名义 0 至 +2 mm，无法假定现场手贴能稳定落在该区间。固定相机方案不遮挡原 ArUco 预留区，但依赖相机外参、可见性和紫色对比；还未验证现场光照或拉片偏转、形变、胶接。
+
+保留原交接点与前板推关姿态。带物放下后先按已校验路径回待命，随后经过抬高 35 mm 的外侧入口再下探推点；规划用交接后静止方块的实际仿真位姿做碰撞检查。30 mm 方块整链拉出 97.81 mm、交接误差 8.94 mm、关合余量 0.97 mm；撤离到推点前，腕部相机到方块、原斜片和上一排的各自最小净空为 20.51、99.29、105.22 mm。按原门槛通过，但原始记录仍含最大约 0.044 mm 的浅接触，不是零接触，也不是实机验收。
+
+```bash
+uv run python scripts/drawer_physics_check.py r1c1 --opening tab --locate-tab --trace-grasp --json /tmp/r1c1-with-payload.json
+uv run python scripts/drawer_physics_check.py r1c1 --opening tab --locate-tab --open-close-only \
+  --tab-y-mm 3 --tab-z-mm 3 --trace-grasp --json /tmp/r1c1-shifted.json
+```
+
 ### 离线 3D 对照
 
-SU-117 网页默认显示拉片的实际夹爪位姿和滑轨位移；可切到 SU-112 最佳上下夹（无拉片、含推关），或 SU-110 原上下夹（原始 GLB、仅开程）。紫色是拉片，青色是原把手高亮；侧边橙色 11 × 11 mm 方块只是 ArUco 位置示意，不是真实码。
+SU-119 网页默认载入带 30 mm 方块的实际整链，可播放或拖时间轴，查看交接后撤离净空、或切到贴偏修正和 SU-117 空载对照。红色是方块，深灰长方体是腕部相机碰撞代理。橙色 11 × 11 mm 方块只是侧边 ArUco 位置示意。
 
-使用 Python 与项目已有的仿真依赖（MuJoCo 3.17.0），导出环境另装 `trimesh==4.11.2`。在项目外准备 `three@0.170.0` 和 `esbuild@0.24.2`；浏览器无需安装库。`BASELINE` 指向 SU-110 的产物目录，其中 `new.glb` 和 `new.json` 是原有上下夹对照，`comparison.png` 是参考形状图。
+使用项目已有的仿真依赖（MuJoCo 3.17.0）与 OpenCV，导出环境另需 `trimesh==4.11.2`。在项目外准备 `three@0.170.0` 和 `esbuild@0.24.2`；浏览器无需安装库。`SU117` 指向旧产物（`new.glb`、`new.json`）；`BASELINE` 指向 SU-110 的参考形状图 `comparison.png`。
 
 ```bash
 export MUJOCO_GL=egl EGL_PLATFORM=surfaceless OPENBLAS_NUM_THREADS=1 LP_NUM_THREADS=2
 export PYTHONPATH=src
-"$VENV/bin/python" -B scripts/export_drawer_web.py capture 'SU-117 · 空抽屉拉片／推前板' "$OUT/new" --opening tab --open-close-only
-"$VENV/bin/python" -B scripts/export_drawer_web.py bundle "$OUT/new" "$BASELINE/new" "$JS/node_modules" \
-  "$OUT/r1c1.html" assets/sim/piper_x/LICENSE --comparison "$BASELINE/comparison.png" --tuned "$SU112/tuned"
+"$VENV/bin/python" -B scripts/export_drawer_web.py capture 'SU-119 · 带方块整链' "$OUT/new" --opening tab --locate-tab
+"$VENV/bin/python" -B scripts/export_drawer_web.py capture 'SU-119 · 贴偏修正' "$OUT/shifted" --opening tab --locate-tab \
+  --open-close-only --tab-y-mm 3 --tab-z-mm 3
+"$VENV/bin/python" -B scripts/export_drawer_web.py bundle "$OUT/new" "$SU117/new" "$JS/node_modules" \
+  "$OUT/r1c1.html" assets/sim/piper_x/LICENSE --comparison "$BASELINE/comparison.png" --tuned "$OUT/shifted"
 ```
 
-`OUT` 是已建好的产物目录，`JS` 是前端工具的安装目录，`SU112` 是旧对照产物所在目录（`tuned.glb`、`tuned.json`）。生成的 `r1c1.html` 可单独用支持 WebGL 2 的浏览器打开。
+`OUT` 是已建好的产物目录，`JS` 是前端工具的安装目录。生成的 `r1c1.html` 可单独用支持 WebGL 2 的浏览器打开。
 
 ## 旧箱基线（仅保留作历史参考）
 

@@ -28,6 +28,7 @@ from ddc.drawers import (
 from ddc.perception import ColorDetector
 from ddc.sim.drawer_plan import OPEN_W, Planner, pinch_rotation
 from ddc.sim.scene import SceneConfig, SimObject
+from ddc.sim.tab_vision import locate_fin
 from ddc.sim.world import SimWorld
 from ddc.skills import FINGERTIP_BELOW_TCP, Skills
 
@@ -109,11 +110,26 @@ def _trace_motion(world: SimWorld, did: str) -> tuple[dict, Callable[[str], None
             "label": 1000 * min(mujoco.mj_geomDistance(model, data, g, label, 0.10, None) for g in tab_geoms),
         }
 
+    cube = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, BODY)
+    watch_retreat = tab and cube >= 0
+    if watch_retreat:
+        wrist = model.geom("wrist_camera_body").id
+        upper_geoms = [g for g in range(model.ngeom)
+                       if model.body(model.geom_bodyid[g]).name.startswith("drawer_r2c")]
+        targets = {"cube": [cube], "handle": [original], "upper_row": upper_geoms}
+        clearances = report["wrist_retreat_clearance"] = {}
+    allowed_surfaces = {"pick": BODY, "handover": BODY, "close": panel, "retreat": None}
+
     def observe(phase):
         nonlocal steps, previous, label_clearance
-        if phase in ("pick", "handover"):
+        if phase in ("pick", "handover") and not watch_retreat:
             return
-        if phase != "close":
+        if watch_retreat and phase == "retreat":
+            for name, geoms in targets.items():
+                gap = 1000 * min(mujoco.mj_geomDistance(model, data, wrist, g, .60, None) for g in geoms)
+                if name not in clearances or gap < clearances[name]["mm"]:
+                    clearances[name] = {"mm": gap, "time_s": world.time}
+        if phase not in ("pick", "handover", "retreat", "close"):
             report["peak_pull_mm"] = max(report["peak_pull_mm"], float(data.qpos[drawer_q]) * 1000)
         width = float(data.qpos[arm._finger_q] - data.qpos[arm._finger_mirror_q]) * 1000
         grasping = set()
@@ -133,8 +149,7 @@ def _trace_motion(world: SimWorld, did: str) -> tuple[dict, Callable[[str], None
                 if tab and phase == "pull":
                     mujoco.mj_contactForce(model, data, contact_id, force)
                     outward -= sign * float(force[:3] @ c.frame[::3])
-            allowed = body in fingers and (names[other] == panel if phase == "close"
-                                            else names[other] == handle)
+            allowed = body in fingers and names[other] == allowed_surfaces.get(phase, handle)
             if not allowed:
                 unexpected = report["unexpected_contacts"]
                 key = f"{phase}: {pair}"
@@ -213,6 +228,7 @@ def add_r1c1_opening_options(parser):
     parser.add_argument("--force-n", type=float, help="limit closing force for the opening motion")
     parser.add_argument("--tab-y-mm", type=float, default=0, help="lateral tab placement error; with --opening tab")
     parser.add_argument("--tab-z-mm", type=float, default=0, help="vertical tab placement error; with --opening tab")
+    parser.add_argument("--locate-tab", action="store_true", help="locate the tab in a rendered RGB-D frame before grasping")
     parser.add_argument("--open-close-only", action="store_true", help="r1c1 empty-drawer replay; skip pick and handover")
 
 
@@ -228,6 +244,8 @@ def r1c1_opening(args):
 
 
 def r1c1_tab_offset(args):
+    if args.locate_tab and args.opening != "tab":
+        raise ValueError("--locate-tab requires --opening tab")
     if args.opening == "tab":
         return args.tab_y_mm / 1000, args.tab_z_mm / 1000
     if args.tab_y_mm or args.tab_z_mm:
@@ -236,17 +254,43 @@ def r1c1_tab_offset(args):
 
 
 def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, trace_grasp: bool = False,
-                 opening=None, force_n=None, capture=None, open_close_only: bool = False) -> dict:
+                 opening=None, force_n=None, capture=None, open_close_only: bool = False,
+                 locate_tab: bool = False) -> dict:
     box = pl.box
     row, _ = box.parse(did)
     required = row == 1
+    detection = None
+    grasp = None
+    if locate_tab:
+        camera = pl.world.cameras["overhead"]
+        measured = locate_fin(camera.read(), camera.true_pose(), box)
+        if measured is None:
+            return {"drawer": did, "mode": "acceptance", "status": "fail",
+                    "reason": "RGB-D: no isolated purple fin in the calibrated r1c1 region",
+                    "tab_detection": {"found": False}}
+        # Ground truth is used only for the evaluation report, never to aim the gripper.
+        truth = pl.world.data.geom("r1c1_tab_fin").xpos
+        detection = {"found": True, "target_xyz_mm": (1000 * measured).tolist(),
+                     "error_yz_mm": (1000 * (measured - truth)[1:]).tolist()}
+        grasp = measured.copy()
+        # The original 35° pose has no downward clearance to the table at the fin centre.
+        # For a low fin, grip its upper part rather than lowering the wrist into the table.
+        grasp[2] = max(grasp[2], box.bottom_z(1) + .021)
+        if grasp[2] - measured[2] > .006:
+            return {"drawer": did, "mode": "acceptance", "status": "fail",
+                    "reason": "RGB-D: fin is too low to grip above the table",
+                    "tab_detection": detection}
+        detection["grasp_xyz_mm"] = (1000 * grasp).tolist()
     plan = (pl.plan_drawer(did, BONUS_OPEN_PITCH, 0.0) if bonus
-            else pl.plan_drawer(did, **opening, push=True) if opening is not None else pl.best(did))
+            else pl.plan_drawer(did, **opening, push=True, tab_target=grasp)
+            if opening is not None else pl.best(did))
     result = {
         "drawer": did, "mode": "acceptance" if required else "bonus" if bonus else "show-only",
         "pitch_deg": BONUS_OPEN_PITCH if bonus else plan.pitch, "yaw_deg": 0.0 if bonus else plan.yaw,
         "status": "fail", "reason": f"{plan.stage}: {plan.reason}" if not plan.ok else "",
     }
+    if detection is not None:
+        result["tab_detection"] = detection
     check_payload = (required or bonus) and not open_close_only
     if open_close_only:
         result["payload"] = "not tested (empty drawer)"
@@ -328,13 +372,24 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
         sk = Skills(world.arm, world.cameras["overhead"], np.eye(4), ColorDetector(), poses=poses.load(scratch / "poses.json"))
         ds = DrawerSkills(sk, box, routines, inv)
         phase = "open"
+        needs_handover = pl.r1c1_tab_offset is not None and check_payload
+        watch_retreat = needs_handover and bool(objects)
+        payload_delivered = False
+        push_entry = None
         if trace_grasp or capture is not None:
             open_phase = _opening_phases(world, plan)
             if trace_grasp:
                 result["motion_trace"], trace = _trace_motion(world, did)
 
             def movement():
+                nonlocal push_entry
                 active = open_phase() if phase == "open" else phase
+                if watch_retreat and phase == "handover" and not sk.holding:
+                    active = "retreat"
+                if push_entry is not None:
+                    active = "retreat"
+                    if np.max(np.abs(world.data.ctrl[world.arm._act] - push_entry)) < 1e-9:
+                        push_entry = None
                 if trace_grasp:
                     trace(active)
                 if capture is not None:
@@ -365,7 +420,7 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
         if opening is not None:
             trace_report = result["motion_trace"]
             open_clear = not any(depth >= 1.0 for name, depth in trace_report["unexpected_contacts"].items()
-                                 if not name.startswith("close:"))
+                                 if name.split(":", 1)[0] not in {"pick", "handover", "retreat", "close"})
             if not open_clear:
                 failures.append("unexpected arm contact during opening (>=1 mm)")
             if trace_report["label_clearance_mm"] <= 0:
@@ -410,7 +465,8 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
                                and furthest_item_x < box.x_front - world.data.qpos[jq])
                     result.update(front_wall_samples=crossing_samples, item_wall_contacts=sorted(wall_contacts),
                                   wall_clearance_mm=crossing_clearance * 1000 if crossing_samples else None)
-                if not (pick_ok and cleared and tip_distance <= PICK_TIP_MAX):
+                picked = pick_ok and cleared and tip_distance <= PICK_TIP_MAX
+                if not picked:
                     failures.append("pickup did not lift the item clear of the walls at the gripper")
                 if pick_ok:
                     ready, handover = sk.poses["ready"], sk.poses["hand_over"]
@@ -425,15 +481,19 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
                     else:
                         phase = "handover"
                         handover_ok = ds.hand_over()
+                        if watch_retreat and not sk.holding:
+                            phase = "retreat"
                         world.settle(0.3)
                         target = (world.arm.fk(handover) @ robot.T_FLANGE_TCP)[:2, 3]
                         handover_error = float(np.linalg.norm(world.object_pose(BODY)[:2, 3] - target))
                         result.update(handover_replayed=handover_ok, handover_xy_error_mm=handover_error * 1000)
-                        if not (handover_ok and not sk.holding and handover_error <= HANDOVER_XY_MAX):
+                        delivered = handover_ok and not sk.holding and handover_error <= HANDOVER_XY_MAX
+                        payload_delivered = picked and delivered
+                        if not delivered:
                             failures.append("item did not reach the handover area")
 
-        close_plan_ok = plan.ok
-        if opening is not None and open_ok and open_clear and plan.ok:
+        close_plan_ok = plan.ok and (not needs_handover or payload_delivered)
+        if opening is not None and open_ok and open_clear and close_plan_ok:
             start_pull = float(world.data.qpos[jq])
             result["close_start_mm"] = start_pull * 1000
             if start_pull > box.max_pull + SIM_OPEN_OVERRUN_MAX:
@@ -442,11 +502,15 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
             else:
                 # A path built for 100 mm can approach a partly open drawer from the wrong
                 # side of its free edge. Use the actual simulated slider position for insertion.
-                push = pl.plan_push(did, max(0.0, start_pull))
+                close_planner = Planner(box, world=world) if needs_handover else pl
+                push = close_planner.plan_push(did, max(0.0, start_pull))
                 close_plan_ok = push.ok
                 if push.ok:
                     routines[did]["close"] = push.close_keys.round(5)
                     result["push"]["nominal_first_contact_xyz_mm"] = [1000 * p for p in push.push_point]
+                    if close_planner.after_handover:
+                        result["push"]["departure_waypoint_xyz_mm"] = [1000 * p for p in push.push_entry_xyz]
+                        push_entry = routines[did]["close"][push.push_entry_index, :6]
                 else:
                     failures.append(f"{push.stage}: {push.reason}")
         if open_ok and close_plan_ok and (opening is None or open_clear):
@@ -464,12 +528,16 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
                 handle_touched = any(pair.endswith(f" -> {did}_handle") or f" -> {did}_tab_" in pair
                                      for pair in close_contacts)
                 other_collision = any(depth >= 1.0 for name, depth in trace_report["unexpected_contacts"].items()
-                                      if name.startswith("close:"))
+                                      if name.split(":", 1)[0] in {"pick", "handover", "retreat", "close"})
                 label_ok = trace_report["label_clearance_mm"] > 0
                 result["close_verified"] = (close_ok and closed <= SIM_CLOSED_MAX and panel_pressed and not handle_touched
                                             and not other_collision and label_ok)
                 if not result["close_verified"]:
                     failures.append("push did not seat on the panel without handle, label or obstacle contact")
+        if watch_retreat:
+            clearance = result["motion_trace"]["wrist_retreat_clearance"]
+            if any(value["mm"] <= 0 for value in clearance.values()):
+                failures.append("wrist camera did not clear the payload, handle or upper row on departure")
         if trace_grasp:
             samples = [s for s in result["motion_trace"]["samples"] if s[1] == "pull"]
             touched = [s for s in samples if s[-1]]
@@ -550,7 +618,7 @@ def main(argv=None) -> int:
                 result = check_drawer(pl, did, Path(tmp), bonus=args.bonus_r2c3 and did == BONUS_DRAWER,
                                       trace_grasp=args.trace_grasp, opening=opening if did == "r1c1" else None,
                                       force_n=args.force_n if did == "r1c1" else None,
-                                      open_close_only=args.open_close_only)
+                                      open_close_only=args.open_close_only, locate_tab=args.locate_tab)
                 report["results"].append(result)
                 summary = {k: v for k, v in result.items() if k != "motion_trace"}
                 if "motion_trace" in result:

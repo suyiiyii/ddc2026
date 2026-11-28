@@ -14,11 +14,11 @@ from drawer_physics_check import add_r1c1_opening_options, check_drawer, r1c1_op
 DRAWER = "r1c1"
 GRIPPER = ("gripper_base", "gripper_link1", "gripper_link2")
 HERE = Path(__file__).resolve().parent
-PHASES = ("approach", "engage", "pull", "release", "open_end", "pick", "handover", "close", "close_end")
+PHASES = ("approach", "engage", "pull", "release", "open_end", "pick", "handover", "retreat", "close", "close_end")
 ARUCO_SIZE = 0.011  # visual only, in metres
 
 
-def capture(revision, output, opening, force_n, tab_offset, open_close_only):
+def capture(revision, output, opening, force_n, tab_offset, open_close_only, locate_tab):
     import mujoco as mj
     import numpy as np
     import trimesh
@@ -51,7 +51,8 @@ def capture(revision, output, opening, force_n, tab_offset, open_close_only):
     try:
         with TemporaryDirectory(prefix="ddc-drawer-web-") as scratch:
             report = check_drawer(planner, DRAWER, Path(scratch), opening=opening, force_n=force_n,
-                                  trace_grasp=True, capture=observe, open_close_only=open_close_only)
+                                  trace_grasp=True, capture=observe, open_close_only=open_close_only,
+                                  locate_tab=locate_tab)
     finally:
         planner.world.close()
     if not records:
@@ -71,9 +72,15 @@ def capture(revision, output, opening, force_n, tab_offset, open_close_only):
                    if model.geom_type[i] == mj.mjtGeom.mjGEOM_MESH and mesh in geom_ids}
         if set(gripper) != set(GRIPPER):
             raise RuntimeError("missing PiPER-X gripper geoms")
+        moving = dict(gripper)
+        for name in ("wrist_camera_body", "red_block"):
+            g = mj.mj_name2id(model, mj.mjtObj.mjOBJ_GEOM, name)
+            if g >= 0:
+                moving[name] = g
+        dynamic = set(moving.values())
 
         scene = trimesh.Scene()
-        for group in ("cabinet", "drawer", "table", "gripper"):
+        for group in ("cabinet", "drawer", "table", "gripper", "payload"):
             scene.graph.update(frame_to=group, matrix=np.eye(4))
         rest = mj.MjData(model)
         mj.mj_kinematics(model, rest)
@@ -89,7 +96,9 @@ def capture(revision, output, opening, force_n, tab_offset, open_close_only):
                 f, nf = model.mesh_faceadr[mesh_id], model.mesh_facenum[mesh_id]
                 mesh = trimesh.Trimesh(model.mesh_vert[v:v + nv], model.mesh_face[f:f + nf], process=False)
             else:
-                if model.geom_bodyid[i] == drawer:
+                if i in dynamic:
+                    group = "payload" if name == "red_block" else "gripper"
+                elif model.geom_bodyid[i] == drawer:
                     group = "drawer"
                 elif body == "drawer_box" or body.startswith("drawer_"):
                     group = "cabinet"
@@ -117,7 +126,7 @@ def capture(revision, output, opening, force_n, tab_offset, open_close_only):
                 baseColorFactor=rgba, metallicFactor=0, roughnessFactor=0.78,
                 alphaMode="BLEND" if rgba[3] < 255 else "OPAQUE"))
             transform = np.eye(4)
-            if group != "gripper":
+            if i not in dynamic:
                 transform[:3, :3] = rest.geom_xmat[i].reshape(3, 3)
                 transform[:3, 3] = rest.geom_xpos[i]
             scene.add_geometry(mesh, node_name=name, geom_name=name, parent_node_name=group, transform=transform)
@@ -134,14 +143,19 @@ def capture(revision, output, opening, force_n, tab_offset, open_close_only):
             rest.qpos[:] = qpos
             mj.mj_kinematics(model, rest)
             parts = []
-            for name in GRIPPER:
-                g = gripper[name]
+            for g in moving.values():
                 mj.mju_mat2Quat(quat, rest.geom_xmat[g])
                 parts.append([*rest.geom_xpos[g], *quat[[1, 2, 3, 0]]])
             frames.append([round(time - t0, 3), phase, round(1000 * qpos[slide], 4),
                            (rest.xpos[drawer] - origin).round(7).tolist(), np.round(parts, 7).tolist()])
         limits = [1000 * box.max_pull * SIM_OPEN_MIN_RATIO, 1000 * (box.max_pull + SIM_OPEN_OVERRUN_MAX)]
         travel = report["pulled_mm"]
+        clearance = report["motion_trace"].get("wrist_retreat_clearance", {})
+        retreat = None
+        if clearance:
+            closest = clearance["cube"]["time_s"]
+            retreat = min((i for i, (_, phase, _) in enumerate(records) if PHASES[phase] == "retreat"),
+                          key=lambda i: abs(records[i][0] - closest))
         close_replayed = report.get("close_replayed", False)
         capture = dict(revision=revision, mujoco=mj.__version__, target=origin.tolist(),
                        pinch=contact, peak=peak, open_end=open_end, frames=frames, travel=round(travel, 4),
@@ -150,7 +164,8 @@ def capture(revision, output, opening, force_n, tab_offset, open_close_only):
                        closed=report.get("close_verified", False),
                        pitch=report["pitch_deg"], yaw=report["yaw_deg"],
                        opening="tab" if tab_offset is not None else "hook" if opening["hook_lift"] else "pinch",
-                       approach_mm=report["open_approach_mm"], phases=PHASES)
+                       approach_mm=report["open_approach_mm"], phases=PHASES, animated=list(moving),
+                       retreat=retreat, retreat_clearance=clearance, tab_detection=report.get("tab_detection"))
         output.with_suffix(".glb").write_bytes(scene.export(file_type="glb"))
         output.with_suffix(".json").write_text(json.dumps(capture, separators=(",", ":")), encoding="utf-8")
         print(f"{revision}: MuJoCo {mj.__version__}, {len(frames)} frames, peak {frames[peak][2]:.4f} mm, "
@@ -195,14 +210,15 @@ def main():
     for arg in ("new", "old", "modules", "output", "model_license"):
         build.add_argument(arg, type=Path)
     build.add_argument("--comparison", required=True, type=Path, help="PNG comparison to embed in the viewer")
-    build.add_argument("--tuned", required=True, type=Path, help="prefix for the comparison pinch replay")
+    build.add_argument("--tuned", required=True, type=Path, help="prefix for the alternate replay")
     args = parser.parse_args()
     if args.command == "capture":
         try:
             tab_offset = r1c1_tab_offset(args)
         except ValueError as err:
             parser.error(str(err))
-        capture(args.revision, args.output, r1c1_opening(args), args.force_n, tab_offset, args.open_close_only)
+        capture(args.revision, args.output, r1c1_opening(args), args.force_n, tab_offset,
+                args.open_close_only, args.locate_tab)
     else:
         bundle(args.new, args.old, args.tuned, args.modules, args.output, args.model_license, args.comparison)
 
