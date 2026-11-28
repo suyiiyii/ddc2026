@@ -200,6 +200,7 @@ class SceneConfig:
     drawer_box: DrawerBox | None = None  # the 18-drawer parts box (ddc.drawers), None = not on the table
     # Collision proxy for the wrist camera and its bracket (Gemini 305 body ~ 6 x 2.5 x 3 cm, 待实测).
     wrist_camera_geom: bool = False
+    r1c1_handle_box: DrawerBox | None = None  # substitute only r1c1's pull plate for sensitivity runs
 
 
 def _look_at_xyaxes(pos, target, up=(0.0, 0.0, 1.0)) -> list[float]:
@@ -281,7 +282,7 @@ def build_spec(cfg: SceneConfig) -> mujoco.MjSpec:
     if cfg.board is not None:
         _add_board(spec, cfg)
     if cfg.drawer_box is not None:
-        _add_drawer_box(spec, cfg.drawer_box)
+        _add_drawer_box(spec, cfg.drawer_box, cfg.r1c1_handle_box)
         # Keep the drawer-mode grip servo unchanged.
         # The real gripper closes with a set effort; this gives about 10 N (the actuator force limit).
         grip = spec.actuator("gripper")
@@ -313,7 +314,7 @@ def build_spec(cfg: SceneConfig) -> mujoco.MjSpec:
 _BOX = dict(type=mujoco.mjtGeom.mjGEOM_BOX, contype=2, conaffinity=1, friction=[0.6, 0.005, 0.0001])
 
 
-def _add_drawer_box(spec: mujoco.MjSpec, b: DrawerBox) -> None:
+def _add_drawer_box(spec: mujoco.MjSpec, b: DrawerBox, r1c1_handle_box: DrawerBox | None = None) -> None:
     frame_rgba, clear_rgba = [0.92, 0.91, 0.86, 1], [0.78, 0.84, 0.88, 0.30]
     x0, y0 = b.x_front, b.y_center
     box = spec.worldbody.add_body(name="drawer_box", pos=[x0, y0, 0])
@@ -327,16 +328,17 @@ def _add_drawer_box(spec: mujoco.MjSpec, b: DrawerBox) -> None:
         y = hw - b.divider / 2 - j * (b.drawer_w + b.divider)
         box.add_geom(name=f"box_div{j}", size=[hd, b.divider / 2, b.height / 2], pos=[hd, y, b.height / 2], rgba=frame_rgba, **_BOX)
     w, d, h, t = b.drawer_w, b.drawer_d, b.drawer_h, b.wall
-    direction = np.array(b.handle_direction)
-    normal = np.array([-math.cos(b.handle_angle), 0.0, math.sin(b.handle_angle)])
-    angle = (b.handle_angle - math.pi / 2) / 2
-    quat = [math.cos(angle), 0, math.sin(angle), 0]
-    root = np.array([0.0, 0.0, h - b.handle_root_below_top])
-    handle_center = root + b.handle_length / 2 * direction
-    surface = (b.handle_thickness / 2 + 0.0002) * normal
-    mark = root + cabinet_m("handle_mark_from_root") * direction + surface
-    label = handle_center + surface + [0, -(b.handle_w - b.label_w) / 2 + 0.010, 0]
     for did in b.ids():
+        pull = r1c1_handle_box if did == "r1c1" and r1c1_handle_box is not None else b
+        direction = np.array(pull.handle_direction)
+        normal = np.array([-math.cos(pull.handle_angle), 0.0, math.sin(pull.handle_angle)])
+        angle = (pull.handle_angle - math.pi / 2) / 2
+        quat = [math.cos(angle), 0, math.sin(angle), 0]
+        root = np.array([0.0, 0.0, h - pull.handle_root_below_top])
+        handle_center = root + pull.handle_length / 2 * direction
+        surface = (pull.handle_thickness / 2 + 0.0002) * normal
+        mark = root + cabinet_m("handle_mark_from_root") * direction + surface
+        label = handle_center + surface + [0, -(pull.handle_w - pull.label_w) / 2 + 0.010, 0]
         r, c = b.parse(did)
         body = spec.worldbody.add_body(name=f"drawer_{did}", pos=[x0, b.center_y(c), b.bottom_z(r)])
         j = body.add_joint(name=f"drawer_{did}", type=mujoco.mjtJoint.mjJNT_SLIDE, axis=[-1, 0, 0], range=[0, b.max_pull + 0.01])
@@ -373,7 +375,7 @@ def _add_drawer_box(spec: mujoco.MjSpec, b: DrawerBox) -> None:
         )
         body.add_geom(
             name=f"{did}_handle",
-            size=[b.handle_length / 2, b.handle_w / 2, b.handle_thickness / 2],
+            size=[pull.handle_length / 2, pull.handle_w / 2, pull.handle_thickness / 2],
             pos=handle_center,
             quat=quat,
             **handle,
@@ -381,7 +383,7 @@ def _add_drawer_box(spec: mujoco.MjSpec, b: DrawerBox) -> None:
         body.add_geom(
             name=f"{did}_label",
             type=mujoco.mjtGeom.mjGEOM_BOX,
-            size=[b.label_length / 2, b.label_w / 2, 0.0002],
+            size=[pull.label_length / 2, pull.label_w / 2, 0.0002],
             pos=label,
             quat=quat,
             rgba=[0.96, 0.96, 0.93, 0.92],

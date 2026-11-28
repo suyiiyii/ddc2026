@@ -6,46 +6,66 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from drawer_physics_check import add_r1c1_opening_options, check_drawer, r1c1_opening
 
 
 DRAWER = "r1c1"
 GRIPPER = ("gripper_base", "gripper_link1", "gripper_link2")
 HERE = Path(__file__).resolve().parent
+PHASES = ("approach", "engage", "pull", "release", "open_end", "pick", "handover", "close", "close_end")
+ARUCO_SIZE = 0.011  # visual only, in metres
 
 
-def capture(revision, output):
+def capture(revision, output, opening, force_n):
     import mujoco as mj
     import numpy as np
     import trimesh
 
-    from ddc.drawers import SIM_OPEN_MIN_RATIO, SIM_OPEN_OVERRUN_MAX, DrawerBox, play_keys
+    from ddc.drawers import SIM_OPEN_MIN_RATIO, SIM_OPEN_OVERRUN_MAX, DrawerBox
     from ddc.sim.drawer_plan import Planner
-    from ddc.sim.scene import SceneConfig, SimObject
-    from ddc.sim.world import SimWorld
 
     box = DrawerBox()
     planner = Planner(box)
+    records = []
+    model = None
+    steps = 0
+    peak_record = None
+    slide = None
+
+    def observe(world, phase):
+        nonlocal model, steps, peak_record, slide
+        if model is None:
+            model = world.model
+            slide = model.joint(f"drawer_{DRAWER}").qposadr[0]
+        phase = PHASES.index(phase)
+        record = None
+        if steps % 20 == 0 or records[-1][1] != phase:
+            record = (world.time, phase, world.data.qpos.copy())
+            records.append(record)
+        if phase <= PHASES.index("open_end") and (peak_record is None or world.data.qpos[slide] > peak_record[2][slide]):
+            peak_record = record or (world.time, phase, world.data.qpos.copy())
+        steps += 1  # 500 Hz simulation -> 25 Hz playback, plus exact phase boundaries and peak
+
     try:
-        plan = planner.best(DRAWER)
-        if not plan.ok:
-            raise RuntimeError(f"{revision} {plan.stage}: {plan.reason}")
-        keys = plan.open_keys.round(5)  # same precision as drawer_physics_check.py
-        # Reproduce the physical check's payload and starting position, not the commanded animation.
-        cube_side = 0.030
-        pick, _ = planner.plan_pick(DRAWER, obj_w=cube_side, obj_h=cube_side)
-        objects = []
-        if pick is not None:
-            x, y, z = planner.pick_spot[DRAWER]
-            objects.append(SimObject("red_block", "box", (cube_side / 2,) * 3,
-                                     (0.85, 0.15, 0.15, 1), (x + box.max_pull, y), z=z))
+        with TemporaryDirectory(prefix="ddc-drawer-web-") as scratch:
+            report = check_drawer(planner, DRAWER, Path(scratch), opening=opening, force_n=force_n,
+                                  trace_grasp=True, capture=observe)
     finally:
         planner.world.close()
-
-    world = SimWorld(SceneConfig(objects=objects, drawer_box=box, wrist_camera_geom=True))
-    try:
-        model, data = world.model, world.data
+    if not records:
+        raise RuntimeError(f"{revision}: {report['reason']}")
+    if not any(r is peak_record for r in records):
+        records.append(peak_record)
+        records.sort(key=lambda r: r[0])
+    if not report.get("open_replayed") or not report.get("close_replayed"):
+        print(f"{revision}: incomplete open/close: {report['reason']}")
+    if report.get("motion_trace", {}).get("label_clearance_mm", 0) <= 0:
+        raise RuntimeError(f"{revision}: finger sweep does not clear the reserved label lane")
+    if model is not None:
         drawer = model.body(f"drawer_{DRAWER}").id
-        slide = model.joint(f"drawer_{DRAWER}").qposadr[0]
+        peak = next(i for i, r in enumerate(records) if r is peak_record)
         geom_ids = {model.mesh(name).id: name for name in GRIPPER}
         gripper = {geom_ids[mesh]: i for i, mesh in enumerate(model.geom_dataid)
                    if model.geom_type[i] == mj.mjtGeom.mjGEOM_MESH and mesh in geom_ids}
@@ -81,13 +101,18 @@ def capture(revision, output):
                 size = model.geom_size[i]
                 kind = model.geom_type[i]
                 if kind == mj.mjtGeom.mjGEOM_BOX:
-                    mesh = trimesh.creation.box(extents=2 * size)
+                    if name == f"{DRAWER}_label":
+                        mesh = trimesh.creation.box(extents=(ARUCO_SIZE, ARUCO_SIZE, 2 * size[2]))
+                    else:
+                        mesh = trimesh.creation.box(extents=2 * size)
                 elif kind == mj.mjtGeom.mjGEOM_ELLIPSOID:
                     mesh = trimesh.creation.icosphere(subdivisions=3)
                     mesh.apply_scale(size)
                 else:
                     raise ValueError(f"unsupported geom {name}: {kind}")
             rgba = np.rint(model.geom_rgba[i] * 255).astype(np.uint8)
+            if name == f"{DRAWER}_label":
+                rgba = [0xFF, 0xBE, 0x56, 0xFF]
             mesh.visual = trimesh.visual.TextureVisuals(material=trimesh.visual.material.PBRMaterial(
                 baseColorFactor=rgba, metallicFactor=0, roughnessFactor=0.78,
                 alphaMode="BLEND" if rgba[3] < 255 else "OPAQUE"))
@@ -97,32 +122,15 @@ def capture(revision, output):
                 transform[:3, 3] = rest.geom_xpos[i]
             scene.add_geometry(mesh, node_name=name, geom_name=name, parent_node_name=group, transform=transform)
 
-        world.settle(0.3)
-        t0 = world.time
-        pinch_key = keys[np.flatnonzero(keys[:, 6] == 0)[0], :6]
-        grip = model.actuator("gripper").id
-        joints = [model.actuator(f"joint{i}").id for i in range(1, 7)]
-        records = [(t0, 0, data.qpos.copy())]
-
-        def observe():
-            previous = records[-1][1]
-            if data.ctrl[grip] == 0:
-                phase = 1 if previous < 2 and np.max(np.abs(data.ctrl[joints] - pinch_key)) < 1e-9 else 2
-            else:
-                phase = 3 if previous >= 2 else 0
-            records.append((world.time, phase, data.qpos.copy()))
-
-        world.add_step_hook(observe)
-        if not play_keys(world.arm, keys):
-            raise RuntimeError(f"{revision}: open-key replay aborted")
-        pinch = max(i for i, (_, phase, _) in enumerate(records) if phase == 1)
-        # Keep every 20th physics step (25 Hz), exact phase boundaries, and the last sample.
-        indices = set(range(0, len(records), 20)) | {len(records) - 1, pinch}
-        indices.update(i for i in range(1, len(records)) if records[i][1] != records[i - 1][1])
+        t0 = records[0][0]
+        open_end = next(i for i, (_, p, _) in enumerate(records) if p == PHASES.index("open_end"))
+        first = report["pull_contact"]["first"]
+        last = report["pull_contact"]["last"]
+        contact = next((i for i, (time, phase, _) in enumerate(records)
+                        if phase == PHASES.index("pull") and first[0] <= round(time, 3) <= last[0]), None) if first else None
         frames = []
         quat = np.empty(4)
-        for i in sorted(indices):
-            time, phase, qpos = records[i]
+        for time, phase, qpos in records:
             rest.qpos[:] = qpos
             mj.mj_kinematics(model, rest)
             parts = []
@@ -133,22 +141,23 @@ def capture(revision, output):
             frames.append([round(time - t0, 3), phase, round(1000 * qpos[slide], 4),
                            (rest.xpos[drawer] - origin).round(7).tolist(), np.round(parts, 7).tolist()])
         limits = [1000 * box.max_pull * SIM_OPEN_MIN_RATIO, 1000 * (box.max_pull + SIM_OPEN_OVERRUN_MAX)]
-        travel = float(1000 * data.qpos[slide])
+        travel = report["pulled_mm"]
+        close_replayed = report.get("close_replayed", False)
         capture = dict(revision=revision, mujoco=mj.__version__, target=origin.tolist(),
-                       pinch=sorted(indices).index(pinch), frames=frames, travel=round(travel, 4),
-                       limits=np.round(limits, 3).tolist(), passed=limits[0] <= travel <= limits[1],
-                       pitch=plan.pitch, yaw=plan.yaw,
-                       approach_mm=round(1000 * keys[0, 6], 3),
-                       pinch_qpos=records[pinch][2].round(7).tolist())
+                       pinch=contact, peak=peak, open_end=open_end, frames=frames, travel=round(travel, 4),
+                       limits=np.round(limits, 3).tolist(), passed=report["open_replayed"] and limits[0] <= travel <= limits[1],
+                       close_replayed=close_replayed, residual=report.get("residual_mm"),
+                       closed=report.get("close_verified", False),
+                       pitch=report["pitch_deg"], yaw=report["yaw_deg"],
+                       opening="hook" if opening["hook_lift"] else "pinch",
+                       approach_mm=report["open_approach_mm"], phases=PHASES)
         output.with_suffix(".glb").write_bytes(scene.export(file_type="glb"))
         output.with_suffix(".json").write_text(json.dumps(capture, separators=(",", ":")), encoding="utf-8")
-        print(f"{revision}: MuJoCo {mj.__version__}, {len(frames)} frames, pinch {frames[capture['pinch']][0]:.3f} s, "
-              f"pitch/yaw {plan.pitch}/{plan.yaw}°, final {travel:.4f} mm, required {limits[0]:g}–{limits[1]:g} mm")
-    finally:
-        world.close()
+        print(f"{revision}: MuJoCo {mj.__version__}, {len(frames)} frames, peak {frames[peak][2]:.4f} mm, "
+              f"open end {travel:.4f} mm, close_replayed={close_replayed}, residual={capture['residual']}")
 
 
-def bundle(new, old, modules, output, model_license, comparison):
+def bundle(new, old, tuned, modules, output, model_license, comparison):
     modules = modules.resolve()
     built = subprocess.run([str(modules / ".bin" / "esbuild"), str(HERE / "drawer_web.js"),
                             "--bundle", "--minify", "--format=iife", "--legal-comments=inline"],
@@ -157,6 +166,9 @@ def bundle(new, old, modules, output, model_license, comparison):
     for name, prefix in [("new", new), ("old", old)]:
         models[name] = json.loads(prefix.with_suffix(".json").read_text())
         models[name]["glb"] = base64.b64encode(prefix.with_suffix(".glb").read_bytes()).decode("ascii")
+    models["tuned"] = json.loads(tuned.with_suffix(".json").read_text())
+    if tuned.with_suffix(".glb").read_bytes() != new.with_suffix(".glb").read_bytes():
+        raise ValueError("the shallow-hook and tuned-pinch replays must share geometry")
     licenses = "\n\n".join(path.read_text() for path in (modules / "three" / "LICENSE", model_license))
     page = (HERE / "drawer_web.html").read_text(encoding="utf-8")
     comparison_data = base64.b64encode(comparison.read_bytes()).decode("ascii")
@@ -178,15 +190,17 @@ def main():
     record = commands.add_parser("capture", help="import ddc from PYTHONPATH at the specified source revision")
     record.add_argument("revision")
     record.add_argument("output", type=Path, help="prefix for the GLB and recorded frames")
+    add_r1c1_opening_options(record)
     build = commands.add_parser("bundle", help="embed both GLBs, frames and viewer in one new HTML file")
     for arg in ("new", "old", "modules", "output", "model_license"):
         build.add_argument(arg, type=Path)
     build.add_argument("--comparison", required=True, type=Path, help="PNG comparison to embed in the viewer")
+    build.add_argument("--tuned", required=True, type=Path, help="prefix for the tuned-pinch replay on the new GLB")
     args = parser.parse_args()
     if args.command == "capture":
-        capture(args.revision, args.output)
+        capture(args.revision, args.output, r1c1_opening(args), args.force_n)
     else:
-        bundle(args.new, args.old, args.modules, args.output, args.model_license, args.comparison)
+        bundle(args.new, args.old, args.tuned, args.modules, args.output, args.model_license, args.comparison)
 
 
 if __name__ == "__main__":

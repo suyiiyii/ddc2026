@@ -2,7 +2,7 @@
 
 > **比赛实物箱与下方旧基线不同。** 实物箱用视频估计尺寸，仿真箱口距 380 mm、目标拉出量 100 mm；不要把下文 400 mm／120 mm 的旧拉片结果当作实物箱验收。
 
-## 比赛箱 r1c1：上沿斜片把手（SU-110）
+## 比赛箱 r1c1：上沿斜片把手与仿真夹法（SU-110 / SU-112）
 
 视频 00:05.0、00:52.2、00:54.2 能看见上沿接缝、接近满宽的透明斜片和中央标记。SU-104 当作「下沿凸唇」的横线是斜片的自由边，不再保留下沿凸唇。图集 01 拉出近景、02 闭合侧视只作形状和比例参考，不认定同款、不套商品规格。
 
@@ -12,6 +12,8 @@
 
 MuJoCo 3.17.0 记录两指夹到斜片；首段抽屉移动到 6.34 mm，开程结束 25.13 mm（SU-104 为 7.57 mm，门槛 90–102 mm）。关程中断，滑轨绝对余量 1.79 mm，不能算关合成功。未达到开程门槛，验收没有执行取物或交接。
 
+旧版记录使用 SU-110 `dfe40f0` 的脚本：
+
 ```bash
 uv run python scripts/drawer_physics_check.py r1c1 --trace-grasp --json /tmp/drawer-r1c1.json
 uv run python scripts/render_drawer_sim.py --geometry /tmp/drawer-r1c1.png
@@ -19,18 +21,32 @@ uv run python scripts/render_drawer_sim.py --geometry /tmp/drawer-r1c1.png
 
 `grasp_contacts` 记录接触对、法向、穿入量和指间距。四宫格是几何静态视图，不是开抽屉演示；运动渲染不会在实际拉距未达标时继续到取物。
 
+SU-112 只对 `r1c1` 试浅勾和推前板。浅勾用固定张口：下探进入、抬高下指尝试托住斜片、上指限位，沿滑轨拉，随后降低卸载、后撤。`pinch` 对照仍闭合两指，改变沿斜面咬入比例和开程闭合力上限；上限只能低于或等于原模型额定值。关程接触对象只允许目标抽屉的前板，不再夹回斜片。台面、腕部、柜壳和邻格仍做避障检查。没有安全轨迹时记录失败，不跳过避障检查。
+
+推关从柜体外侧下降，再沿斜线路径靠近前板外侧（名义接触点距中线 49 mm、距底边 12 mm，工具俯角 50°／偏航 −60°／滚转 15°）。18 mm 固定张口，单指侧面沿 +X 推，再外撤并抬回。仿真用实际滑轨位移重算进给起点，部分拉出不会直接沿用 100 mm 轨迹；实体没有这份仿真读数。1 mm 末端补推仅用于本模型，不是可直接示教的真机参数。
+
+```bash
+uv run python scripts/drawer_physics_check.py r1c1 --opening hook --trace-grasp --json /tmp/r1c1-hook.json
+uv run python scripts/drawer_physics_check.py r1c1 --opening pinch --depth .55 --force-n 6 --trace-grasp --json /tmp/r1c1-pinch.json
+```
+
+敏感性一次只改 `r1c1` 的一个尺寸并按给定尺寸重新规划：`--thickness-mm 1/5`、`--angle-deg 39/69`、`--length-mm 19/39`（每次传一个数）。相邻抽屉保留名义几何。`motion_trace.samples` 是回放的实际拉距、夹爪位置和手指接触；`pull_contact` 显示离开把手前后两个轨迹读数。`close_replayed` 只代表关程控制命令完成；`close_verified` 还要求余量 ≤2 mm、接触前板且未碰斜片或标签，未授权障碍接触不得达到 1 mm。
+
+SU-112 名义几何：浅勾只拉出 0.65 mm，未形成持续朝外的下指支撑；六组上下夹里最好的是 55%／6 N，开程结束 50.24 mm（峰值 50.44 mm），仍早于卸载失去把手接触。两种方法均未达到 90–102 mm，不继续取物或交接。最佳组改推前板后余量 0.81 mm；从仿真中独立预置 100 mm 开度起推的余量是 0.93 mm，不等于开程通过。现场先量斜片自由边截面及上下净空，不要加力绕过门槛。
+
 ### 离线 3D 对照
 
-导出器从两个版本的 MuJoCo 模型编译 GLB，并逐步记录 `r1c1` 开抽屉回放。默认显示 SU-110 上沿斜片；可切换到 SU-104 下沿凸唇作对照。网页初始停在夹紧结束；时间轴显示实际物理位姿和拉距，不插值，不把指令位置当成实际位置。青色只用于标出抓取部位。
+网页默认显示 SU-112 浅勾的实际夹爪位姿和滑轨位移；可切换到本轮最好的一组上下夹（同一模型、含推关回放），或 SU-110 原上下夹（原始 GLB 和仅开程回放）。不把指令位置当成实际位置。青色是把手高亮；侧边橙色 11 × 11 mm 方块是 ArUco 贴标位置示意，未生成码，也未改变碰撞几何。
 
-在独立虚拟环境中准备 Python 3.10、项目已有的仿真依赖（MuJoCo 3.17.0）与 `trimesh==4.11.2`。在项目外装前端构建工具 `npm install three@0.170.0 esbuild@0.24.2`；浏览器无需安装任何库。`NEW` 指向 SU-110 源码目录，`OLD` 指向 SU-104 `13b1b7f` 源码目录（均含 `src/` 和 `assets/sim/piper_x/`）。SU-105 导出的 `new.glb` 和 `new.json` 如果标记为 `13b1b7f`，可以直接用作旧版输入。
+使用 Python 与项目已有的仿真依赖（MuJoCo 3.17.0），导出环境另装 `trimesh==4.11.2`。在项目外准备 `three@0.170.0` 和 `esbuild@0.24.2`；浏览器无需安装库。`BASELINE` 指向 SU-110 的产物目录，其中 `new.glb` 和 `new.json` 是原有上下夹对照，`comparison.png` 是参考形状图。
 
 ```bash
 export MUJOCO_GL=egl EGL_PLATFORM=surfaceless OPENBLAS_NUM_THREADS=1 LP_NUM_THREADS=2
-PYTHONPATH="$NEW/src" "$VENV/bin/python" -B scripts/export_drawer_web.py capture SU-110 "$OUT/new"
-PYTHONPATH="$OLD/src" "$VENV/bin/python" -B scripts/export_drawer_web.py capture 13b1b7f "$OUT/old"
-"$VENV/bin/python" -B scripts/export_drawer_web.py bundle "$OUT/new" "$OUT/old" "$JS/node_modules" \
-  "$OUT/r1c1.html" "$NEW/assets/sim/piper_x/LICENSE" --comparison "$OUT/comparison.png"
+export PYTHONPATH=src
+"$VENV/bin/python" -B scripts/export_drawer_web.py capture SU-112 "$OUT/new" --opening hook
+"$VENV/bin/python" -B scripts/export_drawer_web.py capture 'SU-112 上下夹' "$OUT/tuned" --opening pinch --depth .55 --force-n 6
+"$VENV/bin/python" -B scripts/export_drawer_web.py bundle "$OUT/new" "$BASELINE/new" "$JS/node_modules" \
+  "$OUT/r1c1.html" assets/sim/piper_x/LICENSE --comparison "$BASELINE/comparison.png" --tuned "$OUT/tuned"
 ```
 
 `OUT` 是已建好的产物目录，`JS` 是前端工具的安装目录。把生成的 `r1c1.html` 单独拷走，用支持 WebGL 2 的浏览器打开即可。

@@ -2,6 +2,7 @@
 
 import json
 
+import mujoco
 import numpy as np
 import pytest
 
@@ -108,6 +109,44 @@ def test_open_pick_hand_over_close_in_sim(tmp_path):
     assert not inv.where("红色")  # taken out of the inventory
     bz = world.data.body("red_block").xpos
     assert np.hypot(bz[0] - p[0], bz[1] - p[1]) > 0.1  # it left the drawer
+
+
+@pytest.mark.parametrize("start_pull", [0.10, 0.05])
+def test_r1c1_push_closes_without_grasping_the_handle(start_pull):
+    box = DrawerBox()
+    planner = Planner(box)
+    try:
+        close = planner.plan_push(DID, start_pull)
+    finally:
+        planner.world.close()
+    assert close.ok, close.reason
+    world = SimWorld(SceneConfig(objects=[], drawer_box=box, wrist_camera_geom=True))
+    try:
+        model, data = world.model, world.data
+        slide = model.joint(f"drawer_{DID}").qposadr[0]
+        data.qpos[slide] = start_pull
+        mujoco.mj_forward(model, data)
+        world.settle(0.3)
+        assert data.qpos[slide] == pytest.approx(start_pull, abs=0.001)
+        fingers = {model.body(f"gripper_link{i}").id for i in (1, 2)}
+        panel, handle = (model.geom(f"{DID}_{name}").id for name in ("front", "handle"))
+        touched = set()
+
+        def observe():
+            for contact in data.contact[:data.ncon]:
+                a, b = contact.geom
+                if contact.dist <= 0:
+                    if model.geom_bodyid[a] in fingers:
+                        touched.add(b)
+                    if model.geom_bodyid[b] in fingers:
+                        touched.add(a)
+
+        world.add_step_hook(observe)
+        assert drawers.play_keys(world.arm, close.close_keys.round(5))
+        assert abs(data.qpos[slide]) <= drawers.SIM_CLOSED_MAX
+        assert panel in touched and handle not in touched
+    finally:
+        world.close()
 
 
 def test_failed_gripper_latches_drawer_replay_instead_of_continuing(tmp_path):

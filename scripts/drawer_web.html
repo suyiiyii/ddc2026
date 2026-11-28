@@ -47,7 +47,7 @@
   </header>
   <section class="panel" aria-label="3D 模型和回放控制">
     <div class="bar">
-      <label>模型 <select id="model" disabled><option value="new">SU-110 · 上沿透明斜片</option><option value="old">SU-104 · 下沿凸唇对照</option></select></label>
+      <label>模型 <select id="model" disabled><option value="new">SU-112 · 浅勾／推前板</option><option value="tuned">SU-112 · 最佳上下夹／推前板</option><option value="old">SU-110 · 原上下夹</option></select></label>
       <fieldset id="parts" disabled><legend>显示</legend>
         <label><input id="cabinet" type="checkbox" checked>柜体与其余抽屉</label>
         <label><input id="drawer" type="checkbox" checked>r1c1 抽屉</label>
@@ -58,12 +58,12 @@
     </div>
     <div id="view"><div id="status" role="status">正在加载内嵌模型…</div></div>
     <div class="footer">
-      <div class="controls"><button id="pinch" disabled>跳到夹紧</button><button id="end" disabled>跳到拉出结束</button><output id="readout" for="frame"></output></div>
+      <div class="controls"><button id="pinch" disabled>浅勾接触</button><button id="peak" disabled>最远拉出</button><button id="end" disabled>关程终点</button><output id="readout" for="frame"></output></div>
       <label class="timeline" for="frame">仿真时间轴<input id="frame" type="range" min="0" value="0" disabled></label>
       <p id="result"></p>
       <p class="muted">左键拖动旋转 · 滚轮缩放 · 右键拖动平移；触屏单指旋转、双指缩放和平移。</p>
-      <p class="muted">新版浅色矩形是自贴标签的平整预留区；中央圆角标记仅供外观对照，不是穿孔。</p>
-      <p class="muted">时间轴只展示开抽屉回放，未展示取物或交接。青色突出抓取部位，不代表实际颜色。</p>
+      <p class="muted">橙色 11 × 11 mm 方块是自贴 ArUco 位置示意，不是真实码；中央圆角标记不是穿孔。</p>
+      <p class="muted">时间轴记录仿真实际夹爪位姿与滑轨读数，不展示方块；SU-110 只录了开程。青色是把手高亮，不代表实际颜色。</p>
     </div>
   </section>
   <figure class="comparison">

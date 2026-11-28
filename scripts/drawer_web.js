@@ -5,7 +5,11 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 const el = (id) => document.getElementById(id);
 const parts = ['cabinet', 'drawer', 'table', 'gripper'];
 const gripperNames = ['gripper_base', 'gripper_link1', 'gripper_link2'];
-const phases = ['接近', '夹紧', '尝试拉出', '松开／退回'];
+const baselinePhases = ['接近', '夹紧', '尝试拉出', '松开／退回'];
+const phases = {
+  approach: '接近', engage: '尝试就位', pull: '尝试拉出', release: '卸载／退回',
+  open_end: '开程结束', pick: '取物', handover: '交接', close: '推前板关程', close_end: '关程结束',
+};
 
 async function main() {
   const models = JSON.parse(el('model-data').textContent);
@@ -41,7 +45,7 @@ async function main() {
   }).observe(host);
 
   const loader = new GLTFLoader();
-  for (const model of Object.values(models)) {
+  for (const model of [models.new, models.old]) {
     // Parse an ArrayBuffer directly so even the model loader needs no fetch or origin.
     const bytes = Uint8Array.from(atob(model.glb), (ch) => ch.charCodeAt(0));
     delete model.glb;
@@ -64,6 +68,8 @@ async function main() {
       mesh.material = new THREE.MeshStandardMaterial({ color: 0x677789, flatShading: true, roughness: 0.62 });
     });
   }
+  const { root, parts: newParts, fingers } = models.new;
+  Object.assign(models.tuned, { root, parts: newParts, fingers });
 
   const slider = el('frame');
   let model;
@@ -75,7 +81,9 @@ async function main() {
       mesh.position.fromArray(gripperPoses[i]);
       mesh.quaternion.fromArray(gripperPoses[i], 3).normalize();
     });
-    const text = `${time.toFixed(2)} s · ${phases[phase]} · 滑轨位移 ${travel.toFixed(2)} mm`;
+    const name = model.phases?.[phase];
+    const action = name === 'engage' && model.opening === 'pinch' ? '夹紧' : name ? phases[name] : baselinePhases[phase];
+    const text = `${time.toFixed(2)} s · ${action} · 滑轨位移 ${travel.toFixed(2)} mm`;
     el('readout').textContent = text;
     slider.setAttribute('aria-valuetext', text);
     render();
@@ -86,15 +94,25 @@ async function main() {
     frame.add(model.root);
     for (const name of parts) model.parts[name].visible = el(name).checked;
     slider.max = model.frames.length - 1;
-    slider.value = model.pinch;
+    el('pinch').disabled = model.pinch == null;
+    el('pinch').textContent = model.opening === 'hook' ? '浅勾接触' : '跳到夹紧';
+    el('peak').hidden = model.peak == null;
+    el('end').textContent = model.phases ? (model.residual == null ? '回放终点' : '关程终点') : '拉出结束';
     const [low, high] = model.limits;
     el('result').textContent = `MuJoCo ${model.mujoco} · ${model.revision} · 最终拉出 ${model.travel.toFixed(2)} mm`
       + `（要求 ${low}–${high} mm，${model.passed ? '通过拉距门槛' : '未通过拉距门槛'}）`;
-    show(model.pinch);
+    if (model.phases) {
+      el('result').textContent += model.residual == null
+        ? ' · 未执行关程'
+        : ` · 关合余量 ${model.residual.toFixed(2)} mm`
+          + `（${model.closed ? '通过推关验收' : model.close_replayed ? '未通过推关验收' : '关程中断'}）`;
+    }
+    show(model.pinch ?? 0);
   }
   function view(closeUp) {
     const [x, y, z] = model.target;
-    orbit.target.set(x, z + (closeUp ? 0.023 : 0.14), -y + (closeUp ? 0 : 0.12));
+    const currentX = x + model.frames[slider.valueAsNumber][3][0];
+    orbit.target.set(closeUp ? currentX : x, z + (closeUp ? 0.023 : 0.14), -y + (closeUp ? 0 : 0.12));
     const scale = Math.max(1, 1.2 / (host.clientWidth / host.clientHeight));
     const offset = closeUp ? new THREE.Vector3(-0.125, 0.054, -0.073) : new THREE.Vector3(-0.57, 0.29, -0.41);
     camera.position.copy(orbit.target).addScaledVector(offset, scale);
@@ -108,12 +126,13 @@ async function main() {
   });
   slider.addEventListener('input', () => show(slider.valueAsNumber));
   el('pinch').addEventListener('click', () => show(model.pinch));
+  el('peak').addEventListener('click', () => show(model.peak));
   el('end').addEventListener('click', () => show(model.frames.length - 1));
   el('overview').addEventListener('click', () => view(false));
   el('detail').addEventListener('click', () => view(true));
   changeModel();
   view(false);
-  for (const id of ['model', 'parts', 'frame', 'pinch', 'end', 'overview', 'detail']) el(id).disabled = false;
+  for (const id of ['model', 'parts', 'frame', 'peak', 'end', 'overview', 'detail']) el(id).disabled = false;
   el('status').textContent = '';
 }
 

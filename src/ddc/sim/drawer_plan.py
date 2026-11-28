@@ -37,6 +37,8 @@ from .world import SimWorld
 OPEN_W = 0.018  # clearance around the inclined plate during the approach
 BACK_OFF = 0.01  # retract along the tool axis before lifting away from the face
 CLOSE_SEAT = (0.008, 0.006, 0.004, 0.002)  # extra forward travel to take up slip at the closed stop
+HOOK_WIDTH = 0.018
+PUSH_WIDTH = 0.018
 PITCHES = (35, 30, 40, 20, 10, 0, 45)  # shallow approaches can hit the table; steep ones the next row
 YAWS = (0, 15, -15)
 # In-drawer pick search: tool tilt from vertical (deg), yaw (fingers across / along the drawer), item
@@ -77,12 +79,21 @@ class Result:
     yaw: float | None = None
     open_keys: np.ndarray | None = None
     close_keys: np.ndarray | None = None
+    push_point: tuple[float, float, float] | None = None  # nominal first contact in world coordinates
+    push_pitch: float | None = None
+    push_yaw: float | None = None
+    push_roll: float | None = None
+    push_overtravel: float | None = None
+    engage_index: int | None = None  # first stationary/loaded key, before the straight pull
+    pull_end_index: int | None = None
 
 
 class Planner:
-    def __init__(self, box: DrawerBox):
+    def __init__(self, box: DrawerBox, *, r1c1_handle_box: DrawerBox | None = None):
         self.box = box
-        self.world = SimWorld(SceneConfig(objects=[], drawer_box=box, wrist_camera_geom=True))
+        self.r1c1_handle_box = r1c1_handle_box
+        self.world = SimWorld(SceneConfig(objects=[], drawer_box=box, wrist_camera_geom=True,
+                                          r1c1_handle_box=r1c1_handle_box))
         m = self.world.model
         self.m, self.d = m, mujoco.MjData(m)
         self.arm = self.world.arm
@@ -148,27 +159,35 @@ class Planner:
         return ""
 
     # -- drawer moves ----------------------------------------------------------------------------
-    def grasp_tcp(self, did: str, pull: float, R: np.ndarray) -> np.ndarray:
-        """TCP whose fingertips straddle the plate between its midpoint and free edge."""
-        target = self.box.handle_center(did, pull)
-        target += np.asarray(self.box.handle_direction) * (0.15 * self.box.handle_length)
-        target[2] -= 0.002  # bias below the centreline to engage the bottom face rather than the free edge
+    def grasp_tcp(self, did: str, pull: float, R: np.ndarray, depth: float = 0.65,
+                  z_bias: float = -0.002) -> np.ndarray:
+        """Place the fingertip reference at a fraction of the slope measured from its root."""
+        box = self.r1c1_handle_box if did == "r1c1" and self.r1c1_handle_box is not None else self.box
+        target = box.handle_center(did, pull)
+        target += np.asarray(box.handle_direction) * ((depth - 0.5) * box.handle_length)
+        target[2] += z_bias
         return target - FINGERTIP_BELOW_TCP * R[:, 2]
 
-    def plan_drawer(self, did: str, pitch: float, yaw: float) -> Result:
+    def plan_drawer(self, did: str, pitch: float, yaw: float, *, depth: float = 0.65,
+                    z_bias: float = -0.002, hook_lift: float = 0.0, push: bool = False) -> Result:
+        if (hook_lift or push) and did != "r1c1":
+            raise ValueError("the shallow hook and front-panel push are only validated for r1c1")
         b, R = self.box, plate_rotation(pitch, yaw)
         handle = {self.m.geom(f"{did}_handle").id}
         row, _ = b.parse(did)
         safe_z = 0.25  # high enough to clear the lower cabinet, still reachable at the outer columns
         clear_z = max(b.top_z(row) + 0.06, 0.12)
         pulls = np.linspace(0.0, b.max_pull, math.ceil(b.max_pull / 0.01) + 1)
-        g0 = self.grasp_tcp(did, 0.0, R)
+        g0 = self.grasp_tcp(did, 0.0, R, depth, z_bias)
         q_grasp = self.ik(R, g0, robot.READY_JOINTS)
         if q_grasp is None:
             return Result(False, "reach", "够不到把手")
-        pre_tcp = g0 - BACK_OFF * R[:, 2]
+        unloaded = np.array([0.0, 0.0, -hook_lift])
+        approach_tcp = g0 + unloaded
+        q_entry = self.ik(R, approach_tcp, q_grasp, 0.35) if hook_lift else q_grasp
+        pre_tcp = approach_tcp - BACK_OFF * R[:, 2]
         pre_clear_x = min(pre_tcp[0], 0.22)
-        q_pre = self.ik(R, pre_tcp, q_grasp, 2.0)
+        q_pre = None if q_entry is None else self.ik(R, pre_tcp, q_entry, 2.0)
         q_pre_clear = None if q_pre is None else self.ik(R, (pre_clear_x, pre_tcp[1], clear_z), q_pre, 2.0)
         q_pre_lift = None if q_pre_clear is None else self.ik(R, (pre_clear_x, pre_tcp[1], safe_z), q_pre_clear, 2.0)
         q_pre_via = None if q_pre_lift is None else self.ik(R, (0.15, pre_tcp[1], safe_z), q_pre_lift, 2.0)
@@ -176,12 +195,14 @@ class Planner:
             return Result(False, "reach", "安全接近位没有解")
         pull_q = [q_grasp]
         for s in pulls[1:]:
-            q = self.ik(R, self.grasp_tcp(did, s, R), pull_q[-1], 0.35)
+            q = self.ik(R, g0 - (s, 0.0, 0.0), pull_q[-1], 0.35)
             if q is None:
                 return Result(False, "pull", f"拉到 {s * 100:.0f} cm 时没有连续解")
             pull_q.append(q)
-        ret_tcp = self.grasp_tcp(did, b.max_pull, R) - BACK_OFF * R[:, 2]
-        q_ret = self.ik(R, ret_tcp, pull_q[-1], 2.0)
+        released_tcp = g0 - (b.max_pull, 0.0, 0.0) + unloaded
+        q_release = self.ik(R, released_tcp, pull_q[-1], 0.35) if hook_lift else pull_q[-1]
+        ret_tcp = released_tcp - BACK_OFF * R[:, 2]
+        q_ret = None if q_release is None else self.ik(R, ret_tcp, q_release, 2.0)
         clear_x = min(ret_tcp[0], 0.20)
         q_clear = None if q_ret is None else self.ik(R, (clear_x, ret_tcp[1], clear_z), q_ret, 2.0)
         q_lift = None if q_clear is None else self.ik(R, (clear_x, ret_tcp[1], safe_z), q_clear, 2.0)
@@ -189,19 +210,34 @@ class Planner:
         if q_via is None:
             return Result(False, "pull", "拉开后没有安全撤离解")
         smax = float(pulls[-1])
-        opening = [
+        jaw_width = HOOK_WIDTH if hook_lift else 0.0
+        approach = [
             (HOME, OPEN_W, 0.0), (q_pre_via, OPEN_W, 0.0), (q_pre_lift, OPEN_W, 0.0),
-            (q_pre_clear, OPEN_W, 0.0), (q_pre, OPEN_W, 0.0), (q_grasp, OPEN_W, 0.0),
+            (q_pre_clear, OPEN_W, 0.0), (q_pre, OPEN_W, 0.0), (q_entry, OPEN_W, 0.0),
         ]
-        opening += [(q, 0.0, float(s)) for q, s in zip(pull_q, pulls)]
-        opening += [
-            (pull_q[-1], OPEN_W, smax), (q_ret, OPEN_W, smax), (q_clear, OPEN_W, smax),
+        engaged = [(q, jaw_width, float(s)) for q, s in zip(pull_q, pulls)]
+        retreat = [
+            (q_release, OPEN_W, smax), (q_ret, OPEN_W, smax), (q_clear, OPEN_W, smax),
             (q_lift, OPEN_W, smax), (q_via, OPEN_W, smax), (HOME, OPEN_W, smax),
         ]
-        # Only the fingers may touch the plate; the panel and cabinet are still collision obstacles.
-        hit = self.check_path(opening, did, allow=handle)
+        opening = approach + engaged + retreat
+        # With a hook, only the lift, draw and unseat may touch the plate; the paths to/from
+        # the unloaded pose must pass without touching it. No clearance exception for other geoms.
+        if hook_lift:
+            hit = (self.check_path(approach, did)
+                   or self.check_path([approach[-1], *engaged, retreat[0]], did, allow=handle)
+                   or self.check_path(retreat, did))
+        else:
+            hit = self.check_path(opening, did, allow=handle)
         if hit:
             return Result(False, "collide", hit)
+        if push:
+            result = self.plan_push(did)
+            result.pitch, result.yaw = pitch, yaw
+            result.open_keys = np.array([[*q, w] for q, w, _ in opening])
+            result.engage_index = len(approach)
+            result.pull_end_index = len(approach) + len(engaged) - 1
+            return result
         closing = [
             (HOME, OPEN_W, smax), (q_via, OPEN_W, smax), (q_lift, OPEN_W, smax),
             (q_clear, OPEN_W, smax), (q_ret, OPEN_W, smax), (pull_q[-1], OPEN_W, smax),
@@ -233,7 +269,61 @@ class Planner:
             True, pitch=pitch, yaw=yaw,
             open_keys=np.array([[*q, w] for q, w, _ in opening]),
             close_keys=np.array([[*q, w] for q, w, _ in closing]),
+            engage_index=len(approach),
+            pull_end_index=len(approach) + len(engaged) - 1,
         )
+
+    def plan_push(self, did: str, start_pull: float | None = None) -> Result:
+        """Approach the outer corner so the wrist stays outside the overhanging plate."""
+        if did != "r1c1":
+            raise ValueError("front-panel push is only validated for r1c1")
+        b = self.box
+        start_pull = b.max_pull if start_pull is None else start_pull
+        row, col = b.parse(did)
+        panel = {self.m.geom(f"{did}_front").id}
+        # This oblique pose presents the side of one fingertip to the outer lane of
+        # the front panel; a head-on pose puts a jaw into the handle or wrist into the bench.
+        pitch, yaw, roll = 50, -60, 15
+        R = pinch_rotation(pitch, yaw) @ Rotation.from_euler("z", roll, degrees=True).as_matrix()
+        panel_origin = np.array([b.x_front, b.center_y(col), b.bottom_z(row)])
+        point = panel_origin + (-start_pull, 0.049, 0.012)
+        closed = panel_origin + (-0.02229203, 0.06198654, 0.01915063)
+        q_closed = self.ik(R, closed, HOME)
+        if q_closed is None:
+            return Result(False, "push", "前板外侧推点不可达")
+        press = [(q_closed, PUSH_WIDTH, 0.0)]
+        for slide in np.linspace(0.0, start_pull, max(2, math.ceil(start_pull / 0.01) + 1))[1:]:
+            q = self.ik(R, closed - (slide, 0.0, 0.0), press[-1][0], 0.35)
+            if q is None:
+                return Result(False, "push", "推前板没有连续逆解")
+            press.append((q, PUSH_WIDTH, float(slide)))
+        lateral = np.array([-0.020, 0.035, 0.0])
+        lead = closed - (start_pull, 0.0, 0.0) + lateral
+        entry = self.ik(R, lead, press[-1][0], 1.0)
+        above = None if entry is None else self.ik(R, (lead[0], lead[1], 0.10), entry, 1.8)
+        # Enter and leave via the same outside waypoint used at full travel. Moving straight
+        # from ready to a nearer panel can otherwise swing the elbow into an upper drawer.
+        outside = above
+        if above is not None and abs(start_pull - b.max_pull) > 1e-6:
+            outside = self.ik(R, (closed[0] - b.max_pull + lateral[0], lead[1], 0.10), above, 1.8)
+        travel = 0.001  # unload after 1 mm of seating travel at the closed end
+        seat = self.ik(R, closed + (travel, 0.0, 0.0), q_closed, 0.35)
+        back = None if seat is None else self.ik(R, closed + lateral, seat, 1.0)
+        if outside is None or back is None:
+            return Result(False, "push", "前板外侧无安全接近或撤离逆解")
+        access = (HOME, above, entry) if outside is above else (HOME, outside, above, entry)
+        approach = [(q, PUSH_WIDTH, start_pull) for q in access]
+        seat_key, back_key = (seat, PUSH_WIDTH, 0.0), (back, PUSH_WIDTH, 0.0)
+        retreat = [back_key, *((q, PUSH_WIDTH, 0.0) for q in reversed(access))]
+        push = [*press[::-1], seat_key]
+        hit = (self.check_path(approach, did)
+               or self.check_path([approach[-1], *push, back_key], did, allow=panel)
+               or self.check_path(retreat, did))
+        if hit:
+            return Result(False, "push", hit)
+        keys = approach + push + retreat
+        return Result(True, close_keys=np.array([[*q, w] for q, w, _ in keys]),
+                      push_point=tuple(point), push_pitch=pitch, push_yaw=yaw, push_roll=roll, push_overtravel=travel)
 
     def plan_pick(self, did: str, obj_h: float = 0.03, obj_w: float = 0.03) -> tuple[np.ndarray | None, str]:
         """Keyframes for picking one item out of the pulled-out drawer: ready -> above it (drawer wall
