@@ -211,6 +211,9 @@ def main():
         build.add_argument(arg, type=Path)
     build.add_argument("--comparison", required=True, type=Path, help="PNG comparison to embed in the viewer")
     build.add_argument("--tuned", required=True, type=Path, help="prefix for the alternate replay")
+    tools = commands.add_parser("tools", help="bundle captured tool trials in one offline 3D HTML file")
+    tools.add_argument("archive", type=Path, help="JSON array of captured tool trial clips")
+    tools.add_argument("output", type=Path, help="new standalone HTML file")
     args = parser.parse_args()
     if args.command == "capture":
         try:
@@ -219,6 +222,10 @@ def main():
             parser.error(str(err))
         capture(args.revision, args.output, r1c1_opening(args), args.force_n, tab_offset,
                 args.open_close_only, args.locate_tab)
+    elif args.command == "tools":
+        from tool_grasp_web import write_page
+
+        write_page(json.loads(args.archive.read_text(encoding="utf-8")), args.output)
     else:
         bundle(args.new, args.old, args.tuned, args.modules, args.output, args.model_license, args.comparison)
 
