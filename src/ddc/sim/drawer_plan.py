@@ -89,11 +89,13 @@ class Result:
 
 
 class Planner:
-    def __init__(self, box: DrawerBox, *, r1c1_handle_box: DrawerBox | None = None):
+    def __init__(self, box: DrawerBox, *, r1c1_handle_box: DrawerBox | None = None,
+                 r1c1_tab_offset: tuple[float, float] | None = None):
         self.box = box
         self.r1c1_handle_box = r1c1_handle_box
+        self.r1c1_tab_offset = r1c1_tab_offset
         self.world = SimWorld(SceneConfig(objects=[], drawer_box=box, wrist_camera_geom=True,
-                                          r1c1_handle_box=r1c1_handle_box))
+                                          r1c1_handle_box=r1c1_handle_box, r1c1_tab_offset=r1c1_tab_offset))
         m = self.world.model
         self.m, self.d = m, mujoco.MjData(m)
         self.arm = self.world.arm
@@ -172,13 +174,24 @@ class Planner:
                     z_bias: float = -0.002, hook_lift: float = 0.0, push: bool = False) -> Result:
         if (hook_lift or push) and did != "r1c1":
             raise ValueError("the shallow hook and front-panel push are only validated for r1c1")
-        b, R = self.box, plate_rotation(pitch, yaw)
-        handle = {self.m.geom(f"{did}_handle").id}
+        b = self.box
+        tab = self.r1c1_tab_offset is not None and did == "r1c1"
+        R = pinch_rotation(pitch, yaw) if tab else plate_rotation(pitch, yaw)
+        grip = self.m.geom(f"{did}_tab_fin" if tab else f"{did}_handle")
+        handle = {grip.id}
         row, _ = b.parse(did)
         safe_z = 0.25  # high enough to clear the lower cabinet, still reachable at the outer columns
         clear_z = max(b.top_z(row) + 0.06, 0.12)
         pulls = np.linspace(0.0, b.max_pull, math.ceil(b.max_pull / 0.01) + 1)
-        g0 = self.grasp_tcp(did, 0.0, R, depth, z_bias)
+        if tab:
+            target = self.world.data.geom_xpos[grip.id].copy()
+            # Placement sweeps change the hardware, not the taught lateral/vertical target.
+            target[1:] -= self.r1c1_tab_offset
+            target[0] += (2 * depth - 1) * grip.size[0]
+            target[2] += z_bias
+            g0 = target - FINGERTIP_BELOW_TCP * R[:, 2]
+        else:
+            g0 = self.grasp_tcp(did, 0.0, R, depth, z_bias)
         q_grasp = self.ik(R, g0, robot.READY_JOINTS)
         if q_grasp is None:
             return Result(False, "reach", "够不到把手")
@@ -221,9 +234,8 @@ class Planner:
             (q_lift, OPEN_W, smax), (q_via, OPEN_W, smax), (HOME, OPEN_W, smax),
         ]
         opening = approach + engaged + retreat
-        # With a hook, only the lift, draw and unseat may touch the plate; the paths to/from
-        # the unloaded pose must pass without touching it. No clearance exception for other geoms.
-        if hook_lift:
+        # Only load, pull and unload may touch the fin or hooked plate, not the approach/retreat.
+        if hook_lift or tab:
             hit = (self.check_path(approach, did)
                    or self.check_path([approach[-1], *engaged, retreat[0]], did, allow=handle)
                    or self.check_path(retreat, did))

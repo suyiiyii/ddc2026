@@ -77,7 +77,8 @@ def _trace_motion(world: SimWorld, did: str) -> tuple[dict, Callable[[str], None
     drawer_q = model.joint(f"drawer_{did}").qposadr[0]
     fingers = {model.body(f"gripper_link{i}").id for i in (1, 2)}
     arm_bodies = fingers | {model.body(f"link{i}").id for i in range(1, 7)}
-    handle, panel = f"{did}_handle", f"{did}_front"
+    tab = world.cfg.r1c1_tab_offset is not None and did == "r1c1"
+    handle, panel = f"{did}_tab_fin" if tab else f"{did}_handle", f"{did}_front"
     names = [model.geom(i).name or model.body(model.geom_bodyid[i]).name for i in range(model.ngeom)]
     report = {"columns": ["time_s", "phase", "drawer_mm", "flange_x_mm", "width_mm", "handle_fingers"],
               "samples": [], "contacts": {}, "unexpected_contacts": {}, "opening_closing_force_n": 0.0,
@@ -87,6 +88,26 @@ def _trace_motion(world: SimWorld, did: str) -> tuple[dict, Callable[[str], None
     finger_geoms = [g for g in range(model.ngeom) if model.geom_bodyid[g] in fingers]
     steps = 0
     previous = None
+    force = np.zeros(6) if tab else None
+    if tab:
+        report["peak_tab_outward_force_n"] = 0.0
+        tab_geoms = [model.geom(f"{did}_tab_{p}").id for p in ("base", "shelf", "fin")]
+        original = model.geom(f"{did}_handle").id
+        upper = model.body("drawer_r2c1")
+        # The slider only translates in X: this vertical separation is a lower bound
+        # at every opening, even though drawer-vs-drawer contacts are masked out.
+        def z_extent(g):
+            return float(np.abs(data.geom_xmat[g].reshape(3, 3)[2]) @ model.geom_size[g])
+
+        upper_bottom = min(data.geom_xpos[g, 2] - z_extent(g)
+                           for g in range(upper.geomadr[0], upper.geomadr[0] + upper.geomnum[0]))
+        tab_top = max(data.geom_xpos[g, 2] + z_extent(g) for g in tab_geoms)
+        report["tab_clearance_mm"] = {
+            "r2c1_vertical_gap": (upper_bottom - tab_top) * 1000,
+            "original_handle": 1000 * min(mujoco.mj_geomDistance(model, data, g, original, 0.10, None)
+                                          for g in tab_geoms),
+            "label": 1000 * min(mujoco.mj_geomDistance(model, data, g, label, 0.10, None) for g in tab_geoms),
+        }
 
     def observe(phase):
         nonlocal steps, previous, label_clearance
@@ -97,7 +118,8 @@ def _trace_motion(world: SimWorld, did: str) -> tuple[dict, Callable[[str], None
         width = float(data.qpos[arm._finger_q] - data.qpos[arm._finger_mirror_q]) * 1000
         grasping = set()
         contacts = report["contacts"].setdefault(phase, {})
-        for c in data.contact[:data.ncon]:
+        outward = 0.0
+        for contact_id, c in enumerate(data.contact[:data.ncon]):
             g1, g2 = map(int, c.geom)
             b1, b2 = model.geom_bodyid[[g1, g2]]
             if c.dist > 0 or (b1 in arm_bodies) == (b2 in arm_bodies):
@@ -108,6 +130,9 @@ def _trace_motion(world: SimWorld, did: str) -> tuple[dict, Callable[[str], None
             normal = (sign * c.frame[:3]).round(5).tolist()
             if body in fingers and names[other] == handle:
                 grasping.add(names[finger])
+                if tab and phase == "pull":
+                    mujoco.mj_contactForce(model, data, contact_id, force)
+                    outward -= sign * float(force[:3] @ c.frame[::3])
             allowed = body in fingers and (names[other] == panel if phase == "close"
                                             else names[other] == handle)
             if not allowed:
@@ -126,6 +151,8 @@ def _trace_motion(world: SimWorld, did: str) -> tuple[dict, Callable[[str], None
                     row["samples"] += 1
                     if row["first_mm"] is None:
                         row["first_mm"] = round(float(data.qpos[drawer_q]) * 1000, 4)
+        if tab and phase == "pull":
+            report["peak_tab_outward_force_n"] = max(report["peak_tab_outward_force_n"], outward)
         if phase != "close":
             report["opening_closing_force_n"] = max(report["opening_closing_force_n"],
                                                     -float(data.actuator_force[arm._grip_act]))
@@ -177,27 +204,39 @@ def _opening_phases(world, plan):
 
 
 def add_r1c1_opening_options(parser):
-    parser.add_argument("--opening", choices=("hook", "pinch"), default=None,
-                        help="r1c1 only: shallow hook (default), or tuned pinch with the same panel push")
+    parser.add_argument("--opening", choices=("hook", "pinch", "tab"), default=None,
+                        help="r1c1 only: shallow hook (default), handle pinch, or removable tab")
     parser.add_argument("--pitch-deg", type=float)
-    parser.add_argument("--depth", type=float, help="fingertip reference fraction from root to free edge")
+    parser.add_argument("--depth", type=float, help="fingertip reference fraction along the selected grip surface")
     parser.add_argument("--z-bias-mm", type=float)
     parser.add_argument("--hook-lift-mm", type=float)
     parser.add_argument("--force-n", type=float, help="limit closing force for the opening motion")
+    parser.add_argument("--tab-y-mm", type=float, default=0, help="lateral tab placement error; with --opening tab")
+    parser.add_argument("--tab-z-mm", type=float, default=0, help="vertical tab placement error; with --opening tab")
+    parser.add_argument("--open-close-only", action="store_true", help="r1c1 empty-drawer replay; skip pick and handover")
 
 
 def r1c1_opening(args):
-    hook = args.opening != "pinch"
+    hook = args.opening in (None, "hook")
+    tab = args.opening == "tab"
     return {
         "pitch": 35 if args.pitch_deg is None else args.pitch_deg, "yaw": 0.0,
-        "depth": 0.65 if args.depth is None else args.depth,
-        "z_bias": ((3.0 if hook else -2.0) if args.z_bias_mm is None else args.z_bias_mm) / 1000,
+        "depth": (0.5 if tab else 0.65) if args.depth is None else args.depth,
+        "z_bias": ((0.0 if tab else 3.0 if hook else -2.0) if args.z_bias_mm is None else args.z_bias_mm) / 1000,
         "hook_lift": (6.0 if args.hook_lift_mm is None else args.hook_lift_mm) / 1000 if hook else 0.0,
     }
 
 
+def r1c1_tab_offset(args):
+    if args.opening == "tab":
+        return args.tab_y_mm / 1000, args.tab_z_mm / 1000
+    if args.tab_y_mm or args.tab_z_mm:
+        raise ValueError("tab placement offsets require --opening tab")
+    return None
+
+
 def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, trace_grasp: bool = False,
-                 opening=None, force_n=None, capture=None) -> dict:
+                 opening=None, force_n=None, capture=None, open_close_only: bool = False) -> dict:
     box = pl.box
     row, _ = box.parse(did)
     required = row == 1
@@ -208,6 +247,9 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
         "pitch_deg": BONUS_OPEN_PITCH if bonus else plan.pitch, "yaw_deg": 0.0 if bonus else plan.yaw,
         "status": "fail", "reason": f"{plan.stage}: {plan.reason}" if not plan.ok else "",
     }
+    check_payload = (required or bonus) and not open_close_only
+    if open_close_only:
+        result["payload"] = "not tested (empty drawer)"
     if bonus:
         result.update(pick_pitch_deg=BONUS_PICK_PITCH, pick_yaw_deg=0,
                       cube_back_from_box_face_mm=BONUS_PICK_BACK * 1000, retreat_mm=BONUS_PICK_RETREAT * 1000,
@@ -219,7 +261,7 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
             raise ValueError(f"closing force cap must be within (0, {legacy_cap:g}] N")
         result["gripper_closing_limit_n"] = legacy_cap if force_n is None else force_n
         result["open_approach_mm"] = OPEN_W * 1000
-        result["close_replayed"] = False
+        result.update(open_verified=False, close_replayed=False, close_verified=False)
         if plan.push_point is not None:
             result["push"] = {"nominal_first_contact_xyz_mm": [1000 * p for p in plan.push_point],
                               "pitch_deg": plan.push_pitch, "yaw_deg": plan.push_yaw, "roll_deg": plan.push_roll,
@@ -233,7 +275,7 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
     trace_grasp |= opening is not None
     inv = Inventory(scratch / f"{did}.json")
     objects = []
-    if required or bonus:
+    if check_payload:
         pick, why = _bonus_pick(pl, did) if bonus else pl.plan_pick(did, obj_w=CUBE_SIDE, obj_h=CUBE_SIDE)
         if pick is None:
             result["pick_plan_reason"] = why
@@ -246,7 +288,7 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
     # Exercise the same precision as the saved sim routines, without touching calibration files.
     routines = {did: {kind: frames.round(5) for kind, frames in keys.items()}}
     world = SimWorld(SceneConfig(objects=objects, drawer_box=box, wrist_camera_geom=True,
-                                 r1c1_handle_box=pl.r1c1_handle_box))
+                                 r1c1_handle_box=pl.r1c1_handle_box, r1c1_tab_offset=pl.r1c1_tab_offset))
     try:
         world.settle(0.3)
         jq = world.model.joint(f"drawer_{did}").qposadr[0]
@@ -329,14 +371,18 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
             if trace_report["label_clearance_mm"] <= 0:
                 failures.append("finger touched the reserved label")
                 open_clear = False
+            if pl.r1c1_tab_offset is not None and min(trace_report["tab_clearance_mm"].values()) <= 0:
+                failures.append("pull tab overlaps the original handle, label or upper drawer")
+                open_clear = False
             open_verified &= open_clear and trace_report["peak_pull_mm"] <= (
                 box.max_pull + SIM_OPEN_OVERRUN_MAX) * 1000
         if bonus and peak > box.max_pull + SIM_OPEN_OVERRUN_MAX:
             open_verified = False
         if not open_verified:
             failures.append(open_msg or "open outside accepted travel range")
+        result["open_verified"] = bool(open_verified)
 
-        if (required or bonus) and plan.ok:
+        if check_payload and plan.ok:
             if "pick" not in keys:
                 failures.append("no kinematic pick plan")
             elif open_verified:
@@ -415,7 +461,8 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
             if opening is not None:
                 close_contacts = trace_report["contacts"].get("close", {})
                 panel_pressed = any(pair.endswith(f" -> {did}_front") for pair in close_contacts)
-                handle_touched = any(pair.endswith(f" -> {did}_handle") for pair in close_contacts)
+                handle_touched = any(pair.endswith(f" -> {did}_handle") or f" -> {did}_tab_" in pair
+                                     for pair in close_contacts)
                 other_collision = any(depth >= 1.0 for name, depth in trace_report["unexpected_contacts"].items()
                                       if name.startswith("close:"))
                 label_ok = trace_report["label_clearance_mm"] > 0
@@ -466,15 +513,19 @@ def main(argv=None) -> int:
         drawers.append(BONUS_DRAWER)
     options = (args.opening, args.pitch_deg, args.depth, args.z_bias_mm, args.hook_lift_mm, args.force_n)
     geometry_override = measured != box
-    if (geometry_override or any(v is not None for v in options)) and set(drawers) != {"r1c1"}:
+    if (geometry_override or args.open_close_only or any(v is not None for v in options)) and set(drawers) != {"r1c1"}:
         parser.error("opening and geometry overrides require r1c1 alone")
     if not (0 < args.thickness_mm and 0 < args.angle_deg < 90 and 0 < args.length_mm):
         parser.error("need positive handle dimensions and an angle strictly between 0° and 90°")
     opening = r1c1_opening(args)
     if (not 0 <= opening["depth"] <= 1 or (args.force_n is not None and not args.force_n > 0)
-            or (args.opening == "pinch" and args.hook_lift_mm is not None)
-            or (args.opening != "pinch" and opening["hook_lift"] <= 0)):
+            or (args.opening in ("pinch", "tab") and args.hook_lift_mm is not None)
+            or (args.opening in (None, "hook") and opening["hook_lift"] <= 0)):
         parser.error("invalid opening depth, lift or force")
+    try:
+        tab_offset = r1c1_tab_offset(args)
+    except ValueError as err:
+        parser.error(str(err))
 
     report = {
         "mujoco": mujoco.__version__,
@@ -489,14 +540,17 @@ def main(argv=None) -> int:
     if geometry_override:
         report["scene"]["r1c1_handle_m"] = {name: getattr(measured, name)
                                             for name in ("handle_thickness", "handle_angle", "handle_length")}
+    if tab_offset is not None:
+        report["scene"]["r1c1_tab_offset_yz_m"] = tab_offset
     print(json.dumps({k: v for k, v in report.items() if k != "results"}, ensure_ascii=False), flush=True)
-    pl = Planner(box, r1c1_handle_box=measured if geometry_override else None)
+    pl = Planner(box, r1c1_handle_box=measured if geometry_override else None, r1c1_tab_offset=tab_offset)
     try:
         with TemporaryDirectory(prefix="ddc-drawer-physics-") as tmp:
             for did in dict.fromkeys(drawers):
                 result = check_drawer(pl, did, Path(tmp), bonus=args.bonus_r2c3 and did == BONUS_DRAWER,
                                       trace_grasp=args.trace_grasp, opening=opening if did == "r1c1" else None,
-                                      force_n=args.force_n if did == "r1c1" else None)
+                                      force_n=args.force_n if did == "r1c1" else None,
+                                      open_close_only=args.open_close_only)
                 report["results"].append(result)
                 summary = {k: v for k, v in result.items() if k != "motion_trace"}
                 if "motion_trace" in result:

@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from drawer_physics_check import add_r1c1_opening_options, check_drawer, r1c1_opening
+from drawer_physics_check import add_r1c1_opening_options, check_drawer, r1c1_opening, r1c1_tab_offset
 
 
 DRAWER = "r1c1"
@@ -18,7 +18,7 @@ PHASES = ("approach", "engage", "pull", "release", "open_end", "pick", "handover
 ARUCO_SIZE = 0.011  # visual only, in metres
 
 
-def capture(revision, output, opening, force_n):
+def capture(revision, output, opening, force_n, tab_offset, open_close_only):
     import mujoco as mj
     import numpy as np
     import trimesh
@@ -27,7 +27,7 @@ def capture(revision, output, opening, force_n):
     from ddc.sim.drawer_plan import Planner
 
     box = DrawerBox()
-    planner = Planner(box)
+    planner = Planner(box, r1c1_tab_offset=tab_offset)
     records = []
     model = None
     steps = 0
@@ -51,7 +51,7 @@ def capture(revision, output, opening, force_n):
     try:
         with TemporaryDirectory(prefix="ddc-drawer-web-") as scratch:
             report = check_drawer(planner, DRAWER, Path(scratch), opening=opening, force_n=force_n,
-                                  trace_grasp=True, capture=observe)
+                                  trace_grasp=True, capture=observe, open_close_only=open_close_only)
     finally:
         planner.world.close()
     if not records:
@@ -145,11 +145,11 @@ def capture(revision, output, opening, force_n):
         close_replayed = report.get("close_replayed", False)
         capture = dict(revision=revision, mujoco=mj.__version__, target=origin.tolist(),
                        pinch=contact, peak=peak, open_end=open_end, frames=frames, travel=round(travel, 4),
-                       limits=np.round(limits, 3).tolist(), passed=report["open_replayed"] and limits[0] <= travel <= limits[1],
+                       limits=np.round(limits, 3).tolist(), passed=report["open_verified"],
                        close_replayed=close_replayed, residual=report.get("residual_mm"),
                        closed=report.get("close_verified", False),
                        pitch=report["pitch_deg"], yaw=report["yaw_deg"],
-                       opening="hook" if opening["hook_lift"] else "pinch",
+                       opening="tab" if tab_offset is not None else "hook" if opening["hook_lift"] else "pinch",
                        approach_mm=report["open_approach_mm"], phases=PHASES)
         output.with_suffix(".glb").write_bytes(scene.export(file_type="glb"))
         output.with_suffix(".json").write_text(json.dumps(capture, separators=(",", ":")), encoding="utf-8")
@@ -163,12 +163,12 @@ def bundle(new, old, tuned, modules, output, model_license, comparison):
                             "--bundle", "--minify", "--format=iife", "--legal-comments=inline"],
                            env={**os.environ, "NODE_PATH": str(modules)}, check=True, capture_output=True, text=True).stdout
     models = {}
-    for name, prefix in [("new", new), ("old", old)]:
+    primary_glb = new.with_suffix(".glb").read_bytes()
+    for name, prefix in (("new", new), ("tuned", tuned), ("old", old)):
         models[name] = json.loads(prefix.with_suffix(".json").read_text())
-        models[name]["glb"] = base64.b64encode(prefix.with_suffix(".glb").read_bytes()).decode("ascii")
-    models["tuned"] = json.loads(tuned.with_suffix(".json").read_text())
-    if tuned.with_suffix(".glb").read_bytes() != new.with_suffix(".glb").read_bytes():
-        raise ValueError("the shallow-hook and tuned-pinch replays must share geometry")
+        glb = primary_glb if name == "new" else prefix.with_suffix(".glb").read_bytes()
+        if name != "tuned" or glb != primary_glb:
+            models[name]["glb"] = base64.b64encode(glb).decode("ascii")
     licenses = "\n\n".join(path.read_text() for path in (modules / "three" / "LICENSE", model_license))
     page = (HERE / "drawer_web.html").read_text(encoding="utf-8")
     comparison_data = base64.b64encode(comparison.read_bytes()).decode("ascii")
@@ -191,14 +191,18 @@ def main():
     record.add_argument("revision")
     record.add_argument("output", type=Path, help="prefix for the GLB and recorded frames")
     add_r1c1_opening_options(record)
-    build = commands.add_parser("bundle", help="embed both GLBs, frames and viewer in one new HTML file")
+    build = commands.add_parser("bundle", help="embed the GLBs, frames and viewer in one new HTML file")
     for arg in ("new", "old", "modules", "output", "model_license"):
         build.add_argument(arg, type=Path)
     build.add_argument("--comparison", required=True, type=Path, help="PNG comparison to embed in the viewer")
-    build.add_argument("--tuned", required=True, type=Path, help="prefix for the tuned-pinch replay on the new GLB")
+    build.add_argument("--tuned", required=True, type=Path, help="prefix for the comparison pinch replay")
     args = parser.parse_args()
     if args.command == "capture":
-        capture(args.revision, args.output, r1c1_opening(args), args.force_n)
+        try:
+            tab_offset = r1c1_tab_offset(args)
+        except ValueError as err:
+            parser.error(str(err))
+        capture(args.revision, args.output, r1c1_opening(args), args.force_n, tab_offset, args.open_close_only)
     else:
         bundle(args.new, args.old, args.tuned, args.modules, args.output, args.model_license, args.comparison)
 

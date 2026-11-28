@@ -45,7 +45,13 @@ async function main() {
   }).observe(host);
 
   const loader = new GLTFLoader();
-  for (const model of [models.new, models.old]) {
+  for (const [key, model] of Object.entries(models)) {
+    el('model').add(new Option(model.revision, key));
+    if (!model.glb) {
+      const { root, parts: sharedParts, fingers } = models.new;
+      Object.assign(model, { root, parts: sharedParts, fingers });
+      continue;
+    }
     // Parse an ArrayBuffer directly so even the model loader needs no fetch or origin.
     const bytes = Uint8Array.from(atob(model.glb), (ch) => ch.charCodeAt(0));
     delete model.glb;
@@ -54,7 +60,7 @@ async function main() {
     model.parts = Object.fromEntries(parts.map((name) => [name, root.getObjectByName(name)]));
     model.fingers = gripperNames.map((name) => root.getObjectByName(name));
     const handle = model.parts.drawer.getObjectByName('r1c1_handle');
-    if (model === models.new) {
+    if (key !== 'old') {
       handle.material.color.setHex(0x56b3ae);
       handle.material.opacity = 0.64;
       handle.material.depthWrite = false;
@@ -68,8 +74,6 @@ async function main() {
       mesh.material = new THREE.MeshStandardMaterial({ color: 0x677789, flatShading: true, roughness: 0.62 });
     });
   }
-  const { root, parts: newParts, fingers } = models.new;
-  Object.assign(models.tuned, { root, parts: newParts, fingers });
 
   const slider = el('frame');
   let model;
@@ -82,7 +86,8 @@ async function main() {
       mesh.quaternion.fromArray(gripperPoses[i], 3).normalize();
     });
     const name = model.phases?.[phase];
-    const action = name === 'engage' && model.opening === 'pinch' ? '夹紧' : name ? phases[name] : baselinePhases[phase];
+    const action = name === 'engage' && (model.opening === 'pinch' || model.opening === 'tab')
+      ? '夹紧' : name ? phases[name] : baselinePhases[phase];
     const text = `${time.toFixed(2)} s · ${action} · 滑轨位移 ${travel.toFixed(2)} mm`;
     el('readout').textContent = text;
     slider.setAttribute('aria-valuetext', text);
@@ -95,12 +100,12 @@ async function main() {
     for (const name of parts) model.parts[name].visible = el(name).checked;
     slider.max = model.frames.length - 1;
     el('pinch').disabled = model.pinch == null;
-    el('pinch').textContent = model.opening === 'hook' ? '浅勾接触' : '跳到夹紧';
+    el('pinch').textContent = { hook: '浅勾接触', tab: '拉片接触' }[model.opening] ?? '跳到夹紧';
     el('peak').hidden = model.peak == null;
     el('end').textContent = model.phases ? (model.residual == null ? '回放终点' : '关程终点') : '拉出结束';
     const [low, high] = model.limits;
     el('result').textContent = `MuJoCo ${model.mujoco} · ${model.revision} · 最终拉出 ${model.travel.toFixed(2)} mm`
-      + `（要求 ${low}–${high} mm，${model.passed ? '通过拉距门槛' : '未通过拉距门槛'}）`;
+      + `（目标 ${low}–${high} mm，${model.passed ? '通过开程验收' : '未通过开程验收'}）`;
     if (model.phases) {
       el('result').textContent += model.residual == null
         ? ' · 未执行关程'
@@ -112,9 +117,13 @@ async function main() {
   function view(closeUp) {
     const [x, y, z] = model.target;
     const currentX = x + model.frames[slider.valueAsNumber][3][0];
+    const tabCloseUp = closeUp && model.opening === 'tab';
     orbit.target.set(closeUp ? currentX : x, z + (closeUp ? 0.023 : 0.14), -y + (closeUp ? 0 : 0.12));
+    if (tabCloseUp) model.parts.drawer.getObjectByName('r1c1_tab_fin').getWorldPosition(orbit.target);
     const scale = Math.max(1, 1.2 / (host.clientWidth / host.clientHeight));
-    const offset = closeUp ? new THREE.Vector3(-0.125, 0.054, -0.073) : new THREE.Vector3(-0.57, 0.29, -0.41);
+    // View the protruding fin from outside the wrist's swept volume, not through the gripper.
+    const offset = tabCloseUp ? new THREE.Vector3(-0.095, 0.08, -0.18)
+      : closeUp ? new THREE.Vector3(-0.125, 0.054, -0.073) : new THREE.Vector3(-0.57, 0.29, -0.41);
     camera.position.copy(orbit.target).addScaledVector(offset, scale);
     orbit.update();
     render();

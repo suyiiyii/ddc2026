@@ -34,22 +34,37 @@ uv run python scripts/drawer_physics_check.py r1c1 --opening pinch --depth .55 -
 
 SU-112 名义几何：浅勾只拉出 0.65 mm，未形成持续朝外的下指支撑；六组上下夹里最好的是 55%／6 N，开程结束 50.24 mm（峰值 50.44 mm），仍早于卸载失去把手接触。两种方法均未达到 90–102 mm，不继续取物或交接。最佳组改推前板后余量 0.81 mm；从仿真中独立预置 100 mm 开度起推的余量是 0.93 mm，不等于开程通过。现场先量斜片自由边截面及上下净空，不要加力绕过门槛。
 
+### SU-117：可移除拉片（仅 r1c1 仿真）
+
+现场规则在已查公开资料中未写明，不能把仿真通过当作现场可贴。采用贴在前板中部偏下的带竖鳍折片：28 × 16 mm 座面、50 mm 总前伸、24 × 2 mm 悬臂截面、14 × 20 × 3 mm 竖鳍。夹爪从左右夹住竖鳍，不再沿原斜面找夹点；关程仍沿用前板外侧推点。紫色件按牢固粘接的刚体建模，沿用斜片接触参数，不模拟纸板屈曲、胶带剥离或表面污染。
+
+同一套场景只在 r1c1 加件；其余格子保留原几何。报告记录两指接触、朝抽屉外的峰值合力、禁碰接触、夹爪至保留贴标区的净空，以及拉片对原斜片、贴标区和上一格的净空。`--tab-y-mm`／`--tab-z-mm` 分别改变粘贴的横向／垂直位置，夹取目标保持名义位置。`--open-close-only` 单独验收空抽屉开关；去掉它可另测取物与交接后的关程。
+
+```bash
+uv run python scripts/drawer_physics_check.py r1c1 --opening tab --open-close-only --trace-grasp --json /tmp/r1c1-tab.json
+```
+
+名义空载实测：拉到 97.80 mm、卸载前没有滑脱、关合余量 0.94 mm；原斜片上下夹最佳 50.24 mm。拉片距上一格下界至少 14.43 mm，离贴标区 16.70 mm；开程峰值向外合力 1.34 N，仅说明仿真胶接的轴向载荷量级。
+
+单轴敏感性：斜片 39°／54°／69°、厚 1／3／5 mm、长 19／29／39 mm，各档都拉到 97.80 mm；但 39° 和 39 mm 的推关规划撞原斜片，69° 和 5 mm 虽关合余量 ≤2 mm，回放也碰原斜片，不算关合通过。夹取目标不重新定位时，贴位横偏 ±3 mm 只拉出 8.52／8.82 mm 就中断；竖偏 −3 mm 开关通过，+3 mm 计划碰悬臂、未执行。先量实物并对中，不把这组单轴仿真当装配公差。
+
+带方块的额外回放：拉到 97.81 mm、取起且交接落点误差 8.94 mm；回去关抽屉时腕部相机代理撞到已放下的方块，中断（余量 97.59 mm），因此整链不通过。离线网页播放的是空载开关，不是这次带物整链。
+
 ### 离线 3D 对照
 
-网页默认显示 SU-112 浅勾的实际夹爪位姿和滑轨位移；可切换到本轮最好的一组上下夹（同一模型、含推关回放），或 SU-110 原上下夹（原始 GLB 和仅开程回放）。不把指令位置当成实际位置。青色是把手高亮；侧边橙色 11 × 11 mm 方块是 ArUco 贴标位置示意，未生成码，也未改变碰撞几何。
+SU-117 网页默认显示拉片的实际夹爪位姿和滑轨位移；可切到 SU-112 最佳上下夹（无拉片、含推关），或 SU-110 原上下夹（原始 GLB、仅开程）。紫色是拉片，青色是原把手高亮；侧边橙色 11 × 11 mm 方块只是 ArUco 位置示意，不是真实码。
 
 使用 Python 与项目已有的仿真依赖（MuJoCo 3.17.0），导出环境另装 `trimesh==4.11.2`。在项目外准备 `three@0.170.0` 和 `esbuild@0.24.2`；浏览器无需安装库。`BASELINE` 指向 SU-110 的产物目录，其中 `new.glb` 和 `new.json` 是原有上下夹对照，`comparison.png` 是参考形状图。
 
 ```bash
 export MUJOCO_GL=egl EGL_PLATFORM=surfaceless OPENBLAS_NUM_THREADS=1 LP_NUM_THREADS=2
 export PYTHONPATH=src
-"$VENV/bin/python" -B scripts/export_drawer_web.py capture SU-112 "$OUT/new" --opening hook
-"$VENV/bin/python" -B scripts/export_drawer_web.py capture 'SU-112 上下夹' "$OUT/tuned" --opening pinch --depth .55 --force-n 6
+"$VENV/bin/python" -B scripts/export_drawer_web.py capture 'SU-117 · 空抽屉拉片／推前板' "$OUT/new" --opening tab --open-close-only
 "$VENV/bin/python" -B scripts/export_drawer_web.py bundle "$OUT/new" "$BASELINE/new" "$JS/node_modules" \
-  "$OUT/r1c1.html" assets/sim/piper_x/LICENSE --comparison "$BASELINE/comparison.png" --tuned "$OUT/tuned"
+  "$OUT/r1c1.html" assets/sim/piper_x/LICENSE --comparison "$BASELINE/comparison.png" --tuned "$SU112/tuned"
 ```
 
-`OUT` 是已建好的产物目录，`JS` 是前端工具的安装目录。把生成的 `r1c1.html` 单独拷走，用支持 WebGL 2 的浏览器打开即可。
+`OUT` 是已建好的产物目录，`JS` 是前端工具的安装目录，`SU112` 是旧对照产物所在目录（`tuned.glb`、`tuned.json`）。生成的 `r1c1.html` 可单独用支持 WebGL 2 的浏览器打开。
 
 ## 旧箱基线（仅保留作历史参考）
 

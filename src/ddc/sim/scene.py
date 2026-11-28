@@ -201,6 +201,7 @@ class SceneConfig:
     # Collision proxy for the wrist camera and its bracket (Gemini 305 body ~ 6 x 2.5 x 3 cm, 待实测).
     wrist_camera_geom: bool = False
     r1c1_handle_box: DrawerBox | None = None  # substitute only r1c1's pull plate for sensitivity runs
+    r1c1_tab_offset: tuple[float, float] | None = None  # opt-in peelable tab; (lateral, vertical) metres
 
 
 def _look_at_xyaxes(pos, target, up=(0.0, 0.0, 1.0)) -> list[float]:
@@ -282,7 +283,7 @@ def build_spec(cfg: SceneConfig) -> mujoco.MjSpec:
     if cfg.board is not None:
         _add_board(spec, cfg)
     if cfg.drawer_box is not None:
-        _add_drawer_box(spec, cfg.drawer_box, cfg.r1c1_handle_box)
+        _add_drawer_box(spec, cfg.drawer_box, cfg.r1c1_handle_box, cfg.r1c1_tab_offset)
         # Keep the drawer-mode grip servo unchanged.
         # The real gripper closes with a set effort; this gives about 10 N (the actuator force limit).
         grip = spec.actuator("gripper")
@@ -314,7 +315,8 @@ def build_spec(cfg: SceneConfig) -> mujoco.MjSpec:
 _BOX = dict(type=mujoco.mjtGeom.mjGEOM_BOX, contype=2, conaffinity=1, friction=[0.6, 0.005, 0.0001])
 
 
-def _add_drawer_box(spec: mujoco.MjSpec, b: DrawerBox, r1c1_handle_box: DrawerBox | None = None) -> None:
+def _add_drawer_box(spec: mujoco.MjSpec, b: DrawerBox, r1c1_handle_box: DrawerBox | None,
+                    r1c1_tab_offset: tuple[float, float] | None) -> None:
     frame_rgba, clear_rgba = [0.92, 0.91, 0.86, 1], [0.78, 0.84, 0.88, 0.30]
     x0, y0 = b.x_front, b.y_center
     box = spec.worldbody.add_body(name="drawer_box", pos=[x0, y0, 0])
@@ -391,6 +393,14 @@ def _add_drawer_box(spec: mujoco.MjSpec, b: DrawerBox, r1c1_handle_box: DrawerBo
             conaffinity=0,
             mass=1e-5,
         )
+        if did == "r1c1" and r1c1_tab_offset is not None:
+            y, z = r1c1_tab_offset
+            # Rigid, folded-card proxy: glued foot on the panel, low horizontal shelf and a
+            # vertical fin ahead of the existing handle. Only the fin is a grasp surface.
+            tab = {**handle, "rgba": [0.76, 0.36, 0.79, 1.0], "mass": 0.001}
+            body.add_geom(name="r1c1_tab_base", size=[.001, .014, .008], pos=[-.001, y, .009 + z], **tab)
+            body.add_geom(name="r1c1_tab_shelf", size=[.024, .012, .001], pos=[-.026, y, .010 + z], **tab)
+            body.add_geom(name="r1c1_tab_fin", size=[.007, .0015, .010], pos=[-.043, y, .021 + z], **tab)
 
 
 def _add_board(spec: mujoco.MjSpec, cfg: SceneConfig) -> None:
