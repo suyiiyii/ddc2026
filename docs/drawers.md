@@ -15,6 +15,22 @@ uv run python scripts/render_drawer_sim.py --geometry /tmp/drawer-r1c1.png
 
 `grasp_contacts` 记录接触对、法向、穿入量和指间距。四宫格是几何静态视图，不是开抽屉演示；运动渲染不会在实际拉距未达标时继续到取物。
 
+### 离线 3D 对照
+
+导出器从两个版本的 MuJoCo 模型编译 GLB，并逐步记录 `r1c1` 开抽屉回放。网页默认停在夹紧结束；拖时间轴显示实际物理位姿和拉距，不插值，不把指令位置当成实际位置。青色只用于标出抓取部位。旧版中央凹口仅供比较。
+
+在独立虚拟环境中准备 Python 3.10、项目已有的仿真依赖（MuJoCo 3.17.0）与 `trimesh==4.11.2`。在项目外装前端构建工具 `npm install three@0.170.0 esbuild@0.24.2`；浏览器无需安装任何库。`NEW`、`OLD` 分别指向 `13b1b7f` 和 `c869ac4` 的源码目录（含 `src/` 和 `assets/sim/piper_x/`）。
+
+```bash
+export MUJOCO_GL=egl EGL_PLATFORM=surfaceless OPENBLAS_NUM_THREADS=1 LP_NUM_THREADS=2
+PYTHONPATH="$NEW/src" "$VENV/bin/python" -B scripts/export_drawer_web.py capture 13b1b7f "$OUT/new"
+PYTHONPATH="$OLD/src" "$VENV/bin/python" -B scripts/export_drawer_web.py capture c869ac4 "$OUT/old"
+"$VENV/bin/python" -B scripts/export_drawer_web.py bundle "$OUT/new" "$OUT/old" "$JS/node_modules" \
+  "$OUT/r1c1.html" "$NEW/assets/sim/piper_x/LICENSE"
+```
+
+`OUT` 是已建好的产物目录，`JS` 是前端工具的安装目录。把生成的 `r1c1.html` 单独拷走，用支持 WebGL 2 的浏览器打开即可。
+
 ## 旧箱基线（仅保留作历史参考）
 
 **主演示：底排三格 `r1c1 → r1c2 → r1c3`。可选加分：第二排右格 `r2c3`，在底排三格完成后才考虑。** 第 1 行是最下面一行，第 1 列是从机械臂看过去的左边。箱子居中，箱口离底座中心 400 mm；每格只放一件轻、冷态、易夹物体。仿真用 30 mm 方块，底排开后方块位于箱口向机械臂方向约 70 mm 的示教点。参见[现场演示脚本](demo.md#1-主演示底排三格约-3-分钟)。

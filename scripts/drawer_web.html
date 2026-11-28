@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:">
+<title>r1c1 抽屉 · 3D 仿真回放</title>
+<style>
+  :root { color-scheme: dark; font: 15px/1.5 system-ui,sans-serif; background:#111b24; color:#edf5f7; }
+  * { box-sizing:border-box; }
+  body { margin:0; }
+  main { max-width:1440px; margin:auto; padding:24px; }
+  header, .bar, .controls { display:flex; align-items:center; flex-wrap:wrap; gap:12px; }
+  header { justify-content:space-between; margin-bottom:14px; }
+  h1 { font-size:clamp(22px,4vw,32px); margin:0; }
+  p { margin:3px 0; }
+  .muted { color:#b9c9d2; }
+  .badge { border:1px solid #806440; color:#ffdaa7; padding:4px 10px; border-radius:6px; }
+  .panel { background:#192833; border:1px solid #3b505d; border-radius:12px; overflow:hidden; }
+  .bar, .footer { padding:12px 16px; }
+  .bar { justify-content:space-between; }
+  fieldset { display:flex; align-items:center; flex-wrap:wrap; gap:4px 12px; padding:0; margin:0; border:0; }
+  legend { float:left; color:#b9c9d2; margin-right:4px; }
+  label { display:inline-flex; align-items:center; gap:5px; }
+  select, button { font:inherit; color:inherit; background:#253b49; border:1px solid #718591; border-radius:6px; padding:5px 9px; }
+  button, select, input { cursor:pointer; }
+  input { accent-color:#78ded4; }
+  #view { position:relative; height:clamp(320px,56vh,640px); background:#223440; }
+  canvas { display:block; width:100%; height:100%; touch-action:none; cursor:grab; }
+  canvas:active { cursor:grabbing; }
+  #status { position:absolute; top:12px; left:14px; color:#f2f8fa; pointer-events:none; }
+  #status:empty { display:none; }
+  .footer { border-top:1px solid #3b505d; }
+  .timeline { display:flex; gap:5px 12px; align-items:center; margin:8px 0; }
+  #frame { flex:1; min-width:0; }
+  #readout { color:#a7eee3; font-variant-numeric:tabular-nums; }
+  @media(max-width:620px) { main { padding:12px; } .bar,.footer { padding:10px; } .timeline { flex-wrap:wrap; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>r1c1 抽屉 · 3D 仿真回放</h1><p class="muted">DDC 2026 · 比赛箱模型对照</p></div>
+    <span class="badge">仅仿真 · 非真机验收</span>
+  </header>
+  <section class="panel" aria-label="3D 模型和回放控制">
+    <div class="bar">
+      <label>模型 <select id="model" disabled><option value="new">新版 · 下沿凸唇</option><option value="old">旧版 · 中央凹口</option></select></label>
+      <fieldset id="parts" disabled><legend>显示</legend>
+        <label><input id="cabinet" type="checkbox" checked>柜体与其余抽屉</label>
+        <label><input id="drawer" type="checkbox" checked>r1c1 抽屉</label>
+        <label><input id="table" type="checkbox" checked>桌面</label>
+        <label><input id="gripper" type="checkbox" checked>PiPER-X 夹爪</label>
+      </fieldset>
+      <div id="camera" class="controls"><button id="overview" disabled>全景</button><button id="detail" disabled>把手近景</button></div>
+    </div>
+    <div id="view"><div id="status" role="status">正在加载内嵌模型…</div></div>
+    <div class="footer">
+      <div class="controls"><button id="pinch" disabled>跳到夹紧</button><button id="end" disabled>跳到拉出结束</button><output id="readout" for="frame"></output></div>
+      <label class="timeline" for="frame">仿真时间轴<input id="frame" type="range" min="0" value="0" disabled></label>
+      <p id="result"></p>
+      <p class="muted">左键拖动旋转 · 滚轮缩放 · 右键拖动平移；触屏单指旋转、双指缩放和平移。</p>
+      <p class="muted">时间轴只展示开抽屉回放，未展示取物或交接。青色突出抓取部位，不代表实际颜色。</p>
+    </div>
+  </section>
+</main>
+<!-- LICENSES -->
+<script id="model-data" type="application/json">/* MODEL_DATA */</script>
+<script>/* VIEWER_JS */</script>
+</body>
+</html>
