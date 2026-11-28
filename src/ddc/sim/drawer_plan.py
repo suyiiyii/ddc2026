@@ -1,6 +1,6 @@
 """Plan drawer open/close keyframes and in-drawer picks for PiPER-X in sim, with collision checks.
 
-For each drawer it searches the gripper pitch/yaw for pinching the projecting lower lip, solves
+For each drawer it searches the gripper pitch/yaw for pinching the upper sloped plate, solves
 IK for every keyframe, and samples joint-space interpolation against the cabinet, drawers, table and
 wrist-camera proxy. Each segment moves at the previous gripper width, then changes width at the
 destination. Finger contact with the target handle is allowed during drawer moves. In-drawer picks
@@ -34,10 +34,10 @@ from ..skills import FINGERTIP_BELOW_TCP
 from .scene import SceneConfig
 from .world import SimWorld
 
-OPEN_W = 0.008  # 4 mm nominal lip, with less bottom-jaw overhang than at 12 mm
+OPEN_W = 0.018  # clearance around the inclined plate during the approach
 BACK_OFF = 0.01  # retract along the tool axis before lifting away from the face
 CLOSE_SEAT = (0.008, 0.006, 0.004, 0.002)  # extra forward travel to take up slip at the closed stop
-PITCHES = (45, 35, 32, 30, 15, 0, 60)  # try the low-lip approach before shallower ones
+PITCHES = (35, 30, 40, 20, 10, 0, 45)  # shallow approaches can hit the table; steep ones the next row
 YAWS = (0, 15, -15)
 # In-drawer pick search: tool tilt from vertical (deg), yaw (fingers across / along the drawer), item
 # distance in front of the box face (m) — the item is placed there, see docs/drawers.md.
@@ -58,8 +58,8 @@ def pinch_rotation(pitch_deg: float, yaw_deg: float = 0.0) -> np.ndarray:
     return np.column_stack([x, np.cross(z, x), z])
 
 
-def lip_rotation(pitch_deg: float, yaw_deg: float = 0.0) -> np.ndarray:
-    """Tool points toward the front; jaws close across the lip from above and below."""
+def plate_rotation(pitch_deg: float, yaw_deg: float = 0.0) -> np.ndarray:
+    """Point toward the drawer with the jaws closing across the plate from above and below."""
     p, y = np.radians(pitch_deg), np.radians(yaw_deg)
     z = np.array([np.cos(p) * np.cos(y), np.cos(p) * np.sin(y), -np.sin(p)])
     up = np.array([0.0, 0.0, 1.0])
@@ -149,13 +149,14 @@ class Planner:
 
     # -- drawer moves ----------------------------------------------------------------------------
     def grasp_tcp(self, did: str, pull: float, R: np.ndarray) -> np.ndarray:
-        """TCP whose fingertips straddle the tip-side half of the lower lip."""
+        """TCP whose fingertips straddle the plate between its midpoint and free edge."""
         target = self.box.handle_center(did, pull)
-        target[0] -= 0.001  # just outward of centre: engage the underside without touching the front panel
+        target += np.asarray(self.box.handle_direction) * (0.15 * self.box.handle_length)
+        target[2] -= 0.002  # bias below the centreline to engage the bottom face rather than the free edge
         return target - FINGERTIP_BELOW_TCP * R[:, 2]
 
     def plan_drawer(self, did: str, pitch: float, yaw: float) -> Result:
-        b, R = self.box, lip_rotation(pitch, yaw)
+        b, R = self.box, plate_rotation(pitch, yaw)
         handle = {self.m.geom(f"{did}_handle").id}
         row, _ = b.parse(did)
         safe_z = 0.25  # high enough to clear the lower cabinet, still reachable at the outer columns
@@ -197,7 +198,7 @@ class Planner:
             (pull_q[-1], OPEN_W, smax), (q_ret, OPEN_W, smax), (q_clear, OPEN_W, smax),
             (q_lift, OPEN_W, smax), (q_via, OPEN_W, smax), (HOME, OPEN_W, smax),
         ]
-        # Only the fingers may touch the lip; the panel and cabinet are still collision obstacles.
+        # Only the fingers may touch the plate; the panel and cabinet are still collision obstacles.
         hit = self.check_path(opening, did, allow=handle)
         if hit:
             return Result(False, "collide", hit)

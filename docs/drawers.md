@@ -2,11 +2,15 @@
 
 > **比赛实物箱与下方旧基线不同。** 实物箱用视频估计尺寸，仿真箱口距 380 mm、目标拉出量 100 mm；不要把下文 400 mm／120 mm 的旧拉片结果当作实物箱验收。
 
-## 比赛箱 r1c1：已改原装把手模型，物理验收未通过
+## 比赛箱 r1c1：上沿斜片把手（SU-110）
 
-实拍里手指从透明面板下沿托住横向外凸唇边，不是伸进中央暗色小孔。当前模型恢复整块前板碰撞，中央特征仅作视觉标记；两指改为上下夹唇边。唇边约宽 104 mm、厚 4 mm、向外 12 mm，依据、误差和待实测项见 [尺寸记录](sim-dimensions.md)。未改滑轨摩擦、夹力、限位或验收门槛。
+视频 00:05.0、00:52.2、00:54.2 能看见上沿接缝、接近满宽的透明斜片和中央标记。SU-104 当作「下沿凸唇」的横线是斜片的自由边，不再保留下沿凸唇。图集 01 拉出近景、02 闭合侧视只作形状和比例参考，不认定同款、不套商品规格。
 
-MuJoCo 3.17.0：俯角 45°、偏航 0°、夹前张口 8 mm。第一段拉取记录到两指分别接触唇边，抽屉先移动 6.15 mm，最后只拉出 7.57 mm（门槛 90–102 mm）。关合指令返回成功，回到约 0 mm，但抽屉未打开到位，不能算全行程开合通过；取物和交接未执行。上机前先实测唇边截面、外伸量和底排唇边到桌面的自由净空。
+模型用宽 104 mm、沿斜面长 29 mm、厚 3 mm 的斜片（相对竖直前板 54°），根部在上沿下方 1 mm。前板和斜片都参与碰撞；中央标记和浅色 28 × 14 mm 自贴标签区只用于渲染，不添加穿孔、卡齿或垫片。标签区避开中心夹持通道。尺寸误差见 [尺寸记录](sim-dimensions.md)。
+
+`r1c1` 从正面以 35° 俯角、0° 偏航、18 mm 夹前张口上下夹持；名义指尖目标在从根部到自由边 65% 处再向下偏 2 mm。未改变滑轨摩擦、夹力、关节速度、限位或验收门槛。现场先量斜片、上下相邻板和台面的净空，再示教，不能凭视频估值直接上机。
+
+MuJoCo 3.17.0 记录两指夹到斜片；首段抽屉移动到 6.34 mm，开程结束 25.13 mm（SU-104 为 7.57 mm，门槛 90–102 mm）。关程中断，滑轨绝对余量 1.79 mm，不能算关合成功。未达到开程门槛，验收没有执行取物或交接。
 
 ```bash
 uv run python scripts/drawer_physics_check.py r1c1 --trace-grasp --json /tmp/drawer-r1c1.json
@@ -17,16 +21,16 @@ uv run python scripts/render_drawer_sim.py --geometry /tmp/drawer-r1c1.png
 
 ### 离线 3D 对照
 
-导出器从两个版本的 MuJoCo 模型编译 GLB，并逐步记录 `r1c1` 开抽屉回放。网页默认停在夹紧结束；拖时间轴显示实际物理位姿和拉距，不插值，不把指令位置当成实际位置。青色只用于标出抓取部位。旧版中央凹口仅供比较。
+导出器从两个版本的 MuJoCo 模型编译 GLB，并逐步记录 `r1c1` 开抽屉回放。默认显示 SU-110 上沿斜片；可切换到 SU-104 下沿凸唇作对照。网页初始停在夹紧结束；时间轴显示实际物理位姿和拉距，不插值，不把指令位置当成实际位置。青色只用于标出抓取部位。
 
-在独立虚拟环境中准备 Python 3.10、项目已有的仿真依赖（MuJoCo 3.17.0）与 `trimesh==4.11.2`。在项目外装前端构建工具 `npm install three@0.170.0 esbuild@0.24.2`；浏览器无需安装任何库。`NEW`、`OLD` 分别指向 `13b1b7f` 和 `c869ac4` 的源码目录（含 `src/` 和 `assets/sim/piper_x/`）。
+在独立虚拟环境中准备 Python 3.10、项目已有的仿真依赖（MuJoCo 3.17.0）与 `trimesh==4.11.2`。在项目外装前端构建工具 `npm install three@0.170.0 esbuild@0.24.2`；浏览器无需安装任何库。`NEW` 指向 SU-110 源码目录，`OLD` 指向 SU-104 `13b1b7f` 源码目录（均含 `src/` 和 `assets/sim/piper_x/`）。SU-105 导出的 `new.glb` 和 `new.json` 如果标记为 `13b1b7f`，可以直接用作旧版输入。
 
 ```bash
 export MUJOCO_GL=egl EGL_PLATFORM=surfaceless OPENBLAS_NUM_THREADS=1 LP_NUM_THREADS=2
-PYTHONPATH="$NEW/src" "$VENV/bin/python" -B scripts/export_drawer_web.py capture 13b1b7f "$OUT/new"
-PYTHONPATH="$OLD/src" "$VENV/bin/python" -B scripts/export_drawer_web.py capture c869ac4 "$OUT/old"
+PYTHONPATH="$NEW/src" "$VENV/bin/python" -B scripts/export_drawer_web.py capture SU-110 "$OUT/new"
+PYTHONPATH="$OLD/src" "$VENV/bin/python" -B scripts/export_drawer_web.py capture 13b1b7f "$OUT/old"
 "$VENV/bin/python" -B scripts/export_drawer_web.py bundle "$OUT/new" "$OUT/old" "$JS/node_modules" \
-  "$OUT/r1c1.html" "$NEW/assets/sim/piper_x/LICENSE"
+  "$OUT/r1c1.html" "$NEW/assets/sim/piper_x/LICENSE" --comparison "$OUT/comparison.png"
 ```
 
 `OUT` 是已建好的产物目录，`JS` 是前端工具的安装目录。把生成的 `r1c1.html` 单独拷走，用支持 WebGL 2 的浏览器打开即可。

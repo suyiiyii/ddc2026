@@ -3,10 +3,9 @@
 Drawer ids are ``r<row>c<col>``: row 1 is the bottom row, column 1 is the left one as seen from the
 arm (+y side). The box stands on the table with its drawer fronts facing the arm (-x).
 
-The 2026-11-27 competition cabinet has clear drawers with a molded lip across the lower front edge.
-The simulation targets this lip, not the small dark feature in the face. Moves are keyframes
-``[j1..j6, gripper_width]``: joints first, then the gripper. On the real arm they are taught
-(``add-key``); in sim they come from ``ddc.sim.drawer_plan``.
+The 2026-11-27 competition cabinet is modelled with a clear pull plate sloping down from the upper
+front edge. Moves are keyframes ``[j1..j6, gripper_width]``: joints first, then the gripper. On the
+real arm they are taught (``add-key``); in sim they come from ``ddc.sim.drawer_plan``.
 
     python -m ddc.drawers list
     python -m ddc.drawers add-key r1c2 open --grip 0.03 --backend real
@@ -18,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,12 +56,13 @@ class DrawerBox:
     rows: int = int(CABINET["rows"].value)
     cols: int = int(CABINET["columns"].value)
     max_pull: float = cabinet_m("drawer_max_pull")
-    handle_w: float = cabinet_m("handle_lip_width")
-    handle_grip_h: float = cabinet_m("handle_lip_thickness")
-    handle_bottom_z: float = cabinet_m("handle_lip_bottom")
-    handle_depth: float = cabinet_m("handle_lip_projection")
+    handle_w: float = cabinet_m("handle_width")
+    handle_length: float = cabinet_m("handle_length")
+    handle_thickness: float = cabinet_m("handle_thickness")
+    handle_angle: float = math.radians(CABINET["handle_angle_from_vertical"].value)
+    handle_root_below_top: float = cabinet_m("handle_root_below_top")
     label_w: float = cabinet_m("label_width")
-    label_h: float = cabinet_m("label_height")
+    label_length: float = cabinet_m("label_length")
 
     @property
     def shelf(self) -> float:
@@ -86,16 +87,16 @@ class DrawerBox:
     def center_y(self, col: int) -> float:
         return self.y_center + self.width / 2 - self.divider * col - self.drawer_w * (col - 0.5)
 
+    @property
+    def handle_direction(self) -> tuple[float, float, float]:
+        """Unit vector from the upper rim to the free edge, with the cabinet facing -x."""
+        return -math.sin(self.handle_angle), 0.0, -math.cos(self.handle_angle)
+
     def handle_center(self, drawer_id: str, pull: float = 0.0) -> np.ndarray:
-        """Centre of the projecting lower lip, translated outward by the drawer travel."""
-        r, c = self.parse(drawer_id)
-        return np.array(
-            [
-                self.x_front - pull - self.handle_depth / 2,
-                self.center_y(c),
-                self.bottom_z(r) + self.handle_bottom_z + self.handle_grip_h / 2,
-            ]
-        )
+        """Centre of the sloped pull plate, translated outward with the drawer."""
+        row, col = self.parse(drawer_id)
+        root = (self.x_front - pull, self.center_y(col), self.top_z(row) - self.handle_root_below_top)
+        return root + np.asarray(self.handle_direction) * (self.handle_length / 2)
 
     def floor_z(self, row: int) -> float:
         return self.bottom_z(row) + self.wall

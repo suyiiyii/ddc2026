@@ -148,7 +148,7 @@ def capture(revision, output):
         world.close()
 
 
-def bundle(new, old, modules, output, model_license):
+def bundle(new, old, modules, output, model_license, comparison):
     modules = modules.resolve()
     built = subprocess.run([str(modules / ".bin" / "esbuild"), str(HERE / "drawer_web.js"),
                             "--bundle", "--minify", "--format=iife", "--legal-comments=inline"],
@@ -159,8 +159,10 @@ def bundle(new, old, modules, output, model_license):
         models[name]["glb"] = base64.b64encode(prefix.with_suffix(".glb").read_bytes()).decode("ascii")
     licenses = "\n\n".join(path.read_text() for path in (modules / "three" / "LICENSE", model_license))
     page = (HERE / "drawer_web.html").read_text(encoding="utf-8")
+    comparison_data = base64.b64encode(comparison.read_bytes()).decode("ascii")
     page = (page.replace("<!-- LICENSES -->", f"<!--\n{licenses}-->")
             .replace("/* MODEL_DATA */", json.dumps(models, separators=(",", ":")))
+            .replace("<!-- COMPARISON_PNG -->", comparison_data)
             .replace("/* VIEWER_JS */", built.replace("</script", r"<\/script")))
     content = page.encode("utf-8")
     if len(content) > 10_000_000:
@@ -179,11 +181,12 @@ def main():
     build = commands.add_parser("bundle", help="embed both GLBs, frames and viewer in one new HTML file")
     for arg in ("new", "old", "modules", "output", "model_license"):
         build.add_argument(arg, type=Path)
+    build.add_argument("--comparison", required=True, type=Path, help="PNG comparison to embed in the viewer")
     args = parser.parse_args()
     if args.command == "capture":
         capture(args.revision, args.output)
     else:
-        bundle(args.new, args.old, args.modules, args.output, args.model_license)
+        bundle(args.new, args.old, args.modules, args.output, args.model_license, args.comparison)
 
 
 if __name__ == "__main__":

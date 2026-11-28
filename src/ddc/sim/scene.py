@@ -282,7 +282,7 @@ def build_spec(cfg: SceneConfig) -> mujoco.MjSpec:
         _add_board(spec, cfg)
     if cfg.drawer_box is not None:
         _add_drawer_box(spec, cfg.drawer_box)
-        # Keep the drawer-mode grip servo unchanged; the pull target is the molded lower lip.
+        # Keep the drawer-mode grip servo unchanged.
         # The real gripper closes with a set effort; this gives about 10 N (the actuator force limit).
         grip = spec.actuator("gripper")
         grip.gainprm[0], grip.biasprm[1] = 2000, -2000
@@ -327,8 +327,15 @@ def _add_drawer_box(spec: mujoco.MjSpec, b: DrawerBox) -> None:
         y = hw - b.divider / 2 - j * (b.drawer_w + b.divider)
         box.add_geom(name=f"box_div{j}", size=[hd, b.divider / 2, b.height / 2], pos=[hd, y, b.height / 2], rgba=frame_rgba, **_BOX)
     w, d, h, t = b.drawer_w, b.drawer_d, b.drawer_h, b.wall
-    face_mark_size = [0.0002, cabinet_m("face_mark_width") / 2, cabinet_m("face_mark_height") / 2]
-    face_mark_pos = [-0.0002, 0, cabinet_m("face_mark_center_z")]
+    direction = np.array(b.handle_direction)
+    normal = np.array([-math.cos(b.handle_angle), 0.0, math.sin(b.handle_angle)])
+    angle = (b.handle_angle - math.pi / 2) / 2
+    quat = [math.cos(angle), 0, math.sin(angle), 0]
+    root = np.array([0.0, 0.0, h - b.handle_root_below_top])
+    handle_center = root + b.handle_length / 2 * direction
+    surface = (b.handle_thickness / 2 + 0.0002) * normal
+    mark = root + cabinet_m("handle_mark_from_root") * direction + surface
+    label = handle_center + surface + [0, -(b.handle_w - b.label_w) / 2 + 0.010, 0]
     for did in b.ids():
         r, c = b.parse(did)
         body = spec.worldbody.add_body(name=f"drawer_{did}", pos=[x0, b.center_y(c), b.bottom_z(r)])
@@ -343,13 +350,13 @@ def _add_drawer_box(spec: mujoco.MjSpec, b: DrawerBox) -> None:
             body.add_geom(name=f"{did}_side{'LR'[s > 0]}", size=[d / 2, t / 2, h / 2], pos=[d / 2, s * (w / 2 - t / 2), h / 2], **g)
 
         body.add_geom(name=f"{did}_front", size=[t / 2, w / 2, h / 2], pos=[t / 2, 0, h / 2], **g)
-        # The dark centre feature is not where the hand pulls in the footage. Its depth is
-        # unknown; don't cut an assumed opening into the collision face.
+        # Rounded visual marker only: there is no evidence for a graspable hole.
         body.add_geom(
             name=f"{did}_face_mark",
             type=mujoco.mjtGeom.mjGEOM_ELLIPSOID,
-            size=face_mark_size,
-            pos=face_mark_pos,
+            size=[cabinet_m("handle_mark_length") / 2, cabinet_m("handle_mark_width") / 2, 0.00025],
+            pos=mark,
+            quat=quat,
             rgba=[0.16, 0.19, 0.21, 0.65],
             contype=0,
             conaffinity=0,
@@ -366,15 +373,17 @@ def _add_drawer_box(spec: mujoco.MjSpec, b: DrawerBox) -> None:
         )
         body.add_geom(
             name=f"{did}_handle",
-            size=[b.handle_depth / 2, b.handle_w / 2, b.handle_grip_h / 2],
-            pos=[-b.handle_depth / 2, 0, b.handle_bottom_z + b.handle_grip_h / 2],
+            size=[b.handle_length / 2, b.handle_w / 2, b.handle_thickness / 2],
+            pos=handle_center,
+            quat=quat,
             **handle,
         )
         body.add_geom(
             name=f"{did}_label",
             type=mujoco.mjtGeom.mjGEOM_BOX,
-            size=[0.0003, b.label_w / 2, b.label_h / 2],
-            pos=[-0.0003, 0, b.label_h / 2 + 0.003],
+            size=[b.label_length / 2, b.label_w / 2, 0.0002],
+            pos=label,
+            quat=quat,
             rgba=[0.96, 0.96, 0.93, 0.92],
             contype=0,
             conaffinity=0,

@@ -49,9 +49,16 @@ async function main() {
     model.root = root;
     model.parts = Object.fromEntries(parts.map((name) => [name, root.getObjectByName(name)]));
     model.fingers = gripperNames.map((name) => root.getObjectByName(name));
-    model.parts.drawer.getObjectByName('r1c1_handle').material = new THREE.MeshStandardMaterial({
-      color: 0x238d8a, flatShading: true, roughness: 0.65,
-    });
+    const handle = model.parts.drawer.getObjectByName('r1c1_handle');
+    if (model === models.new) {
+      handle.material.color.setHex(0x56b3ae);
+      handle.material.opacity = 0.64;
+      handle.material.depthWrite = false;
+      handle.add(new THREE.LineSegments(new THREE.EdgesGeometry(handle.geometry),
+        new THREE.LineBasicMaterial({ color: 0x389b99 })));
+    } else {
+      handle.material = new THREE.MeshStandardMaterial({ color: 0x238d8a, flatShading: true, roughness: 0.65 });
+    }
     model.fingers.forEach((mesh) => {
       // STL triangles already encode the shape; flat shading preserves hard jaw edges.
       mesh.material = new THREE.MeshStandardMaterial({ color: 0x677789, flatShading: true, roughness: 0.62 });
@@ -89,7 +96,7 @@ async function main() {
     const [x, y, z] = model.target;
     orbit.target.set(x, z + (closeUp ? 0.023 : 0.14), -y + (closeUp ? 0 : 0.12));
     const scale = Math.max(1, 1.2 / (host.clientWidth / host.clientHeight));
-    const offset = closeUp ? new THREE.Vector3(-0.16, 0.045, -0.085) : new THREE.Vector3(-0.57, 0.29, -0.41);
+    const offset = closeUp ? new THREE.Vector3(-0.125, 0.054, -0.073) : new THREE.Vector3(-0.57, 0.29, -0.41);
     camera.position.copy(orbit.target).addScaledVector(offset, scale);
     orbit.update();
     render();

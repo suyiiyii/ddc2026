@@ -67,7 +67,7 @@ def replay_views(box):
         shots = []
         with mujoco.Renderer(world.model, 600, 900) as r:
             for segment, label in (
-                (keys[:pinch + 1], "1 Pinch lower lip"),
+                (keys[:pinch + 1], "1 Pinch sloped plate"),
                 (keys[pinch + 1:release], "2 Pull"),
                 (keys[release:], None),
                 (pick[:grasp + 1], "3 Grasp cube"),

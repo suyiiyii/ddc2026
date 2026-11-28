@@ -10,9 +10,9 @@ The cabinet had already shipped to Shanghai before this pass, so there is no own
 
 No logo or model number is readable in the footage. The green/orange GREENER 18-drawer cabinet is a different product; no catalogue dimensions are reused.
 
-The grippable feature is the molded clear lip along the lower edge, not the small dark mark near the centre. In `04-drawer-cabinet-1820.mp4` at 51.7–52.2 s a finger bears under the lip; at 52.2–54.2 s the lip projects past the front plane. At 53–57.3 s it is visible across several fronts, including below a label; not every cell can be identified. The lip is parallel to the front edge, with projection in the pull direction. The existing round-feature model targeted the wrong surface.
+The current handle model follows SU-106 gallery 01/02: a near-full-width clear plate slopes down from the upper edge. The apparent lower horizontal strip is its free edge, not a second pull lip. Video frames at 5.0, 52.2 and 54.2 s support the upper root and small centre mark; they do not resolve section thickness, slope or whether the mark is a hole. The collision model uses a single solid plate and leaves the panel intact.
 
-Lip estimates use the photographed face as a scale (108 ±8 mm wide, 40 ±5 mm high, themselves video estimates). At 52.2 s the lip spans about 95% of the ~260 px face; its ~7 px vertical band is about one tenth of the ~65 px apparent face height. In the oblique frames at 5 and 52.2–54.2 s, the end profile is roughly 15–25 px across the projecting direction versus a ~250–270 px face; foreshortening makes the depth only an order-of-magnitude estimate. No calibrated side view, lip cross-section, or bore depth is available. The collision face stays solid and the centre mark is visual only.
+Normalize width against the estimated 108 ±8 mm front: at 52.2 s the plate occupies about 258 px of the roughly 270 px front. In 02 the close-side root-to-tip vector (~−88, 113 px) is split along the case depth and vertical axes; the vertical component is roughly 70 px against about 185 px of panel height. Using 40 ±5 mm for that height with approximate perspective correction gives about 23 mm forward and 17 mm down (±10 mm and ±8 mm respectively). These are rough dimensions, not a calibrated reconstruction or catalogue measurements. The shallow corner detail and reinforcement ribs are not modelled.
 
 | Object | Item | Value | Estimated error | Source | Confidence | Measure at event | Note |
 |---|---|---:|---:|---|---|---|---|
@@ -29,15 +29,16 @@ Lip estimates use the photographed face as a scale (108 ±8 mm wide, 40 ±5 mm h
 | cabinet | drawer_internal_height | 38 mm | ±6 mm | video estimate | low | yes | derived from 2 mm floor |
 | cabinet | drawer_max_pull | 100 mm | ±15 mm | video estimate | low | yes | conservative planning travel |
 | cabinet | panel_thickness | 2 mm | ±1 mm | video estimate | low | yes | |
-| cabinet | handle_lip_width | 104 mm | ±10 mm | cabinet video 52.2–54.2 s | medium | yes | roughly 95% of the clear front |
-| cabinet | handle_lip_thickness | 4 mm | ±2 mm | cabinet video 52.2–54.2 s | low | yes | apparent lower-band thickness |
-| cabinet | handle_lip_bottom | 0 mm | ±3 mm | cabinet video 52.2–54.2 s | low | yes | aligned with the bottom of the front |
-| cabinet | handle_lip_projection | 12 mm | ±7 mm | cabinet video 5 and 52.2–54.2 s | low | yes | outward from the panel; oblique views only |
-| cabinet | face_mark_width | 14 mm | ±4 mm | cabinet video 5 and 52.2 s | medium | yes | non-grasp visual reference |
-| cabinet | face_mark_height | 12 mm | ±4 mm | cabinet video 5 and 52.2 s | low | yes | bore shape and depth unknown |
-| cabinet | face_mark_center_z | 18 mm | ±5 mm | cabinet video 5 and 52.2 s | low | yes | above the panel lower edge |
-| cabinet | label_width | 86 mm | ±8 mm | video close-up at 55 s | medium | yes | |
-| cabinet | label_height | 11 mm | ±3 mm | video close-up at 55 s | medium | yes | |
+| cabinet | handle_width | 104 mm | ±10 mm | gallery 01 + video 52.2 s | medium | yes | about 96% of the 108 mm drawer front |
+| cabinet | handle_length | 29 mm | ±10 mm | gallery 02 side profile | low | yes | along the plate; 40 mm front height for scale after separating depth and vertical |
+| cabinet | handle_angle_from_vertical | 54 deg | ±15 deg | gallery 02 side profile | low | yes | about 23 mm forward / 17 mm down; cannot resolve from video |
+| cabinet | handle_thickness | 3 mm | ±2 mm | gallery 01 free edge | low | yes | includes edge appearance; actual plate thickness not resolved in video |
+| cabinet | handle_root_below_top | 1 mm | ±3 mm | gallery 01/02 + video 5 and 52.2 s | medium | yes | angle starts at the upper rim, measured down from top to plate centreline |
+| cabinet | handle_mark_width | 16 mm | ±5 mm | gallery 01 + video 5, 52.2 and 54.2 s | medium | yes | centred across the width, about 15% of 108 mm |
+| cabinet | handle_mark_length | 13 mm | ±5 mm | gallery 01 | low | yes | along the slope; depth and whether it is a through-hole are unknown |
+| cabinet | handle_mark_from_root | 16 mm | ±5 mm | gallery 01 | low | yes | about 55% of 29 mm along the slope |
+| cabinet | label_width | 28 mm | ±0 mm | SU-110 layout | high | no | chosen flat zone; not a factory dimension |
+| cabinet | label_length | 14 mm | ±0 mm | SU-110 layout | high | no | chosen along-slope length; keep the central pinch lane clear |
 | yellow needle-nose pliers | length | 165 mm | ±15 mm | video `01-tool-bench-0000.mp4`, 20–44 s | medium | yes | |
 | yellow needle-nose pliers | max width | 55 mm | ±8 mm | same | medium | yes | |
 | yellow needle-nose pliers | thickness | 18 mm | ±4 mm | same | low | yes | |
@@ -56,4 +57,4 @@ Lip estimates use the photographed face as a scale (108 ±8 mm wide, 40 ±5 mm h
 
 ## Event measurements with the highest leverage
 
-Before real-arm teaching, measure cabinet and internal drawer dimensions, maximum safe pull, lip width, thickness, outward projection and free clearance below the bottom-row lip. The low lip, closed panel and table all constrain pinch approach. Do not change the 80 mm grasp-width or workspace safety limits to fit the model.
+Before real-arm teaching, measure cabinet and internal drawer dimensions, maximum safe pull, and the plate section, its projection, and clearance to the table and adjacent drawer. Do not change the 80 mm grasp-width or workspace safety limits to fit the model.
