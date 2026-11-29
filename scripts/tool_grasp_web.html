@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
 <title>工具抓取 · 3D 仿真回放</title>
 <style>
   :root { color-scheme:dark; font:15px/1.55 system-ui,sans-serif; color:#edf5f7; background:#111b24; }
@@ -29,6 +29,13 @@
   canvas { display:block; width:100%; height:100%; touch-action:none; cursor:grab; }
   canvas:active { cursor:grabbing; }
   #status { position:absolute; top:12px; left:14px; pointer-events:none; }
+  #stage.with-camera { display:grid; grid-template-columns:minmax(0,1.6fr) minmax(250px,1fr); }
+  #perception { margin:auto; width:100%; padding:12px; }
+  #perception .image { position:relative; }
+  #sensor, #boxes { display:block; width:100%; }
+  #boxes { position:absolute; inset:0; height:100%; pointer-events:none; }
+  #perception figcaption { font-size:14px; }
+  @media(max-width:760px) { #stage.with-camera { display:block; } #perception { max-width:480px; } }
   .timeline { display:flex; margin:10px 0; }
   #frame { flex:1; min-width:90px; }
   #readout { color:#a7eee3; font-variant-numeric:tabular-nums; }
@@ -60,10 +67,16 @@
         <label id="cabinet-control" hidden><input id="cabinet" type="checkbox" checked>显示柜体与抽屉</label>
       </div>
     </div>
+    <div id="stage">
     <div id="view">
       <canvas id="canvas" aria-label="可旋转与缩放的 3D 仿真场景"></canvas>
       <div id="status" role="status">正在加载内嵌仿真数据…</div>
     </div>
+    <figure id="perception" hidden>
+      <div class="image"><img id="sensor" width="640" style="height:auto" alt="抓取决策使用的俯视 RGB 原图">
+        <svg id="boxes" viewBox="0 0 640 480" aria-label="检测框"></svg></div>
+      <figcaption>决策时的相机画面（不随回放更新） · 青色为选中框，橙色为其他检测。<span id="decision"></span></figcaption>
+    </figure></div>
     <div class="footer">
       <div class="controls">
         <button id="play" disabled>播放</button><button id="end" disabled>跳到终点</button>
@@ -76,6 +89,7 @@
   </section>
   <details class="muted"><summary>定位回放与模型许可</summary>
     <p>可在文件名后加 <code>?tool=pen&amp;scenario=table&amp;at=last</code> 定位回放；也可用 <code>trial</code> 指定试验序号，<code>at</code> 选择首帧（<code>first</code>）、终点（<code>last</code>）或已录制的阶段代号（如 <code>pinch</code>）。</p>
+    <p>杂物桌面：<code>?clip=0&amp;at=hold</code> 按导出顺序（从 0 起）选试验；也可用 <code>?level=…&amp;target=…&amp;trial=种子&amp;frame=帧号</code>。回放默认暂停。</p>
     <pre><!-- MODEL LICENSE --></pre>
   </details>
 </main>
@@ -104,6 +118,7 @@ const indices = text => new Uint32Array(bytes(text).buffer);
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 
 function primitive(kind, [a,b,c]) {
+  if (kind === 'plane') return [[-a,-b,0,a,-b,0,a,b,0,-a,b,0],[0,1,2,0,2,3]];
   if (kind === 'box') return [
     [-a,-b,-c,a,-b,-c,a,b,-c,-a,b,-c,-a,-b,c,a,-b,c,a,b,c,-a,b,c],
     [0,2,1,0,3,2,4,5,6,4,6,7,0,1,5,0,5,4,1,2,6,1,6,5,2,3,7,2,7,6,3,0,4,3,4,7],
@@ -265,6 +280,32 @@ function renderer(canvas, atlas) {
   return {load,draw};
 }
 
+function showCamera(clip) {
+  const hasCamera = Boolean(clip.camera_png);
+  el('perception').hidden = !hasCamera;
+  el('stage').classList.toggle('with-camera',hasCamera);
+  if (!hasCamera) return Promise.resolve();
+  const img = el('sensor'), overlay = el('boxes');
+  img.src = `data:image/png;base64,${clip.camera_png}`;
+  overlay.replaceChildren();
+  function svg(tag,attrs) {
+    const node = document.createElementNS(overlay.namespaceURI,tag);
+    for (const [key,value] of Object.entries(attrs)) node.setAttribute(key,value);
+    overlay.append(node);
+    return node;
+  }
+  const detections = clip.detections;
+  for (const d of detections) {
+    const [x1,y1,x2,y2] = d.bbox, color = d.selected ? '#48ffe1' : '#ffae4d';
+    svg('rect',{x:x1,y:y1,width:x2-x1,height:y2-y1,fill:'none',stroke:color,'stroke-width':d.selected ? 4 : 2});
+    const text = svg('text',{x:clamp(x1,2,510),y:clamp(y1-4,17,478),fill:color,stroke:'#142028',
+      'stroke-width':3,'paint-order':'stroke','font-family':'sans-serif','font-size':15});
+    text.textContent = Number.isFinite(d.score) ? `${d.label} ${Math.round(100*d.score)}%` : d.label;
+  }
+  el('decision').textContent = detections.length ? ` 共 ${detections.length} 个检测。` : ' 未检测到物体。';
+  return img.decode();
+}
+
 async function main() {
   const stream = new Blob([bytes(el('archive').textContent)]).stream().pipeThrough(new DecompressionStream('gzip'));
   const {clips,meshes} = await new Response(stream).json();
@@ -337,7 +378,12 @@ async function main() {
   function load(requestedFrame) {
     stop();
     clip = clips.find(c => c.scenario === scenario.value && c.tool === tool.value && String(c.trial) === trial.value);
-    motion = floats(clip.motion);
+    document.documentElement.dataset.replayReady = 'false';
+    const loaded = clip;
+    const imageReady = showCamera(clip);
+    motion = clip.motion_scales
+      ? Float32Array.from(new Int16Array(bytes(clip.motion).buffer),(v,i) => v*clip.motion_scales[i%7])
+      : floats(clip.motion);
     stride = clip.moving.length*7;
     poses = clip.bodies.map(b => new Float32Array(b.pose));
     payload = clip.bodies.findIndex(b => b.geoms.some(g => g.group === 'payload'));
@@ -350,7 +396,8 @@ async function main() {
     result.dataset.success = clip.success;
     const failure = failures[clip.failure_code] ?? clip.failure_code;
     const verdict = clip.success ? '通过' : failure ? `未通过（${failure}）` : '未通过';
-    result.textContent = `${clip.tool_name} · ${scenarioText[clip.scenario]}第 ${clip.trial} 次：${verdict}`
+    const sceneLabel = clip.camera_png ? `${clip.scenario} · seed ${clip.trial}` : `${scenarioText[clip.scenario]}第 ${clip.trial} 次`;
+    result.textContent = `${clip.tool_name} · ${sceneLabel}：${verdict}`
       + `${clip.reason ? ` — ${clip.reason}` : ''} · MuJoCo ${clip.mujoco}`;
     const dl = el('metrics');
     dl.replaceChildren();
@@ -365,13 +412,17 @@ async function main() {
       dl.append(item);
     }
     const requested = requestedFrame === 'last' ? clip.frames.length-1
+      : /^\d+$/.test(requestedFrame) ? Math.min(Number(requestedFrame),clip.frames.length-1)
       : clip.frames.findIndex(([,phase]) => phase === requestedFrame);
     show(Math.max(0,requested));
     cameraView(false);
+    imageReady.then(() => {
+      if (loaded === clip) document.documentElement.dataset.replayReady = view ? 'true' : 'no-webgl';
+    }).catch(err => { if (loaded === clip) status.textContent = `无法加载相机画面：${err.message}`; });
   }
   function chooseTrial(trialNumber, at) {
     opts(trial,clips.filter(c => c.scenario === scenario.value && c.tool === tool.value)
-      .sort((a,b) => a.trial-b.trial).map(c => [c.trial,`第 ${c.trial} 次`]),trialNumber);
+      .sort((a,b) => a.trial-b.trial).map(c => [c.trial,c.camera_png ? `seed ${c.trial}` : `第 ${c.trial} 次`]),trialNumber);
     load(at);
   }
   function chooseTool(toolName, trialNumber, at) {
@@ -379,8 +430,12 @@ async function main() {
     chooseTrial(trialNumber,at);
   }
   const query = new URLSearchParams(location.search);
-  opts(scenario,[...new Set(clips.map(c => c.scenario))].map(s => [s,scenarioText[s]]),query.get('scenario'));
-  chooseTool(query.get('tool'),query.get('trial'),query.get('at'));
+  const selected = query.has('clip') ? clips[Number(query.get('clip'))] : null;
+  opts(scenario,[...new Set(clips.map(c => c.scenario))].map(s => [s,scenarioText[s] ?? s]),
+    selected?.scenario ?? query.get('level') ?? query.get('scenario'));
+  chooseTool(selected?.tool ?? query.get('target') ?? query.get('tool'),
+    selected ? String(selected.trial) : query.get('trial'),query.get('frame') ?? query.get('at'));
+  if (clip.camera_png) document.querySelector('header .muted').textContent = 'DDC 2026 · 杂物桌面视觉抓取';
   scenario.disabled = tool.disabled = trial.disabled = false;
   scenario.addEventListener('change',() => chooseTool(tool.value));
   tool.addEventListener('change',() => chooseTrial());

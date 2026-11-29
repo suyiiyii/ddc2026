@@ -63,7 +63,7 @@ def _json_value(value):
     return value.tolist()
 
 
-def capture_clip(model, records, trial):
+def capture_clip(model, records, trial, *, clutter=False):
     """Return a JSON-serializable clip with world body poses and body-local geoms."""
     import mujoco as mj
     import numpy as np
@@ -94,8 +94,12 @@ def capture_clip(model, records, trial):
             group = "cabinet"
         elif body_name.startswith("drawer_"):
             group = "drawer"
+        elif clutter:
+            group = "scene"
         else:
             continue
+        if clutter and model.geom_type[g] == mj.mjtGeom.mjGEOM_PLANE:
+            kind = "plane"
         if kind is None:
             raise ValueError(f"unsupported tool replay geom {name!r}: {model.geom_type[g]}")
         rgba = np.rint(model.geom_rgba[g] * 255).astype(np.uint8).tolist()
@@ -112,7 +116,7 @@ def capture_clip(model, records, trial):
     if not any(g["group"] == "payload" for b in bodies.values() for g in b["geoms"]):
         raise ValueError("tool replay model contains no payload_ geoms")
 
-    samples = list(_sample(records))
+    samples = records if clutter else list(_sample(records))
     body_ids = list(bodies)
     poses = np.empty((len(samples), len(body_ids), 7), dtype="<f4")
     frames = []
@@ -127,6 +131,15 @@ def capture_clip(model, records, trial):
     for body, pose in zip(bodies.values(), poses[0]):
         body["pose"] = pose.astype(float).round(7).tolist()
     moving = np.flatnonzero(np.any(poses != poses[0], axis=(0, 2)))
+    motion = poses[:, moving, :]
+    encoding = {}
+    if clutter:
+        # Signed 16-bit absolute coordinates. A tabletop-sized workspace retains
+        # sub-millimetre precision; quaternions use the full unit range.
+        xyz_scale = max(1., float(np.max(np.abs(motion[:, :, :3]), initial=0.))) / 32767
+        scales = np.array([xyz_scale] * 3 + [1 / 32767] * 4)
+        motion = np.rint(motion / scales).astype("<i2")
+        encoding["motion_scales"] = scales.tolist()
     return {
         **json.loads(json.dumps(trial, default=_json_value)),
         "mujoco": mj.__version__,
@@ -134,7 +147,8 @@ def capture_clip(model, records, trial):
         "meshes": meshes,
         "frames": frames,
         "moving": moving.tolist(),
-        "motion": _pack(poses[:, moving, :]),
+        **encoding,
+        "motion": _pack(motion),
     }
 
 
