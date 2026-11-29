@@ -17,14 +17,16 @@ from ddc.drawers import (
 )
 from ddc.geometry import invert, make_transform, top_down_rotation
 from ddc.sim.drawer_plan import OPEN_W, Planner
-from ddc.sim.grasp_tools import TOOLS, add_tool
+from ddc.sim.grasp_tools import TOOLS, Grasp, add_tool
 from ddc.sim.scene import SceneConfig, SimObject, build_spec
 from ddc.sim.tab_vision import locate_fin
 from ddc.sim.world import SimWorld
 from ddc.skills import FINGERTIP_BELOW_TCP, Workspace
-from drawer_physics_check import HANDOVER_XY_MAX, _opening_phases, _trace_motion
+from drawer_physics_check import CUBE_SIDE, HANDOVER_XY_MAX, _opening_phases, _trace_motion
 
 DRAWER = "r1c1"
+CUBE_CONTROL = "cube_control"
+CUBE_NAME = "SU-119 30 mm 方块对照"
 BOX = DrawerBox()
 OPEN_MIN = BOX.max_pull * SIM_OPEN_MIN_RATIO
 OPEN_MAX = BOX.max_pull + SIM_OPEN_OVERRUN_MAX
@@ -58,13 +60,31 @@ def create_world(key, scenario, jitter):
     floor = BOX.floor_z(1) if drawer else 0.
     offset_x = .052 if key in {"solder_spool", "red_tape"} else BOX.drawer_d / 2
     center = (BOX.x_front + offset_x, BOX.center_y(1)) if drawer else (.29, -.05)
-    nominal_yaw = .60 if drawer and key in {"pen", "needle_nose_pliers", "tweezers"} else 0.
+    if key == CUBE_CONTROL:
+        if not drawer or np.any(jitter):
+            raise ValueError("the SU-119 control requires the nominal r1c1 drawer with zero disturbance")
+        # SU-119 defines placement by its first feasible taught pick. Import
+        # only the placement: run_trial plans and executes its own pick.
+        reference = Planner(BOX, r1c1_tab_offset=(0., 0.))
+        try:
+            keys, why = reference.plan_pick(DRAWER, obj_w=CUBE_SIDE, obj_h=CUBE_SIDE)
+            if keys is None:
+                raise RuntimeError(f"SU-119 reference placement unavailable: {why}")
+            x, y, floor = reference.pick_spot[DRAWER]
+            center = (x + BOX.max_pull, y)
+        finally:
+            reference.world.close()
+    nominal_yaw = .60 if drawer and key == "needle_nose_pliers" else 0.
     xy = np.array(center) + jitter[:2] / 1000
     yaw = nominal_yaw + math.radians(jitter[2])
-    cfg = SceneConfig(objects=[], wrist_camera_geom=True, drawer_box=BOX if drawer else None,
+    cube_geom = "payload_cube"
+    objects = ([SimObject(cube_geom, "box", (CUBE_SIDE / 2,) * 3, (.85, .15, .15, 1.), tuple(xy), z=floor)]
+               if key == CUBE_CONTROL else [])
+    cfg = SceneConfig(objects=objects, wrist_camera_geom=True, drawer_box=BOX if drawer else None,
                       r1c1_tab_offset=(0., 0.) if drawer else None)
     spec = build_spec(cfg)
-    grips = add_tool(spec, key, xy, floor, yaw, drawer=drawer)
+    grips = ([Grasp(cube_geom, CUBE_SIDE, axis) for axis in (math.pi / 2, 0.)]
+             if key == CUBE_CONTROL else add_tool(spec, key, xy, floor, yaw, drawer=drawer))
     world = SimWorld(cfg, spec=spec, gripper_width=OPEN_W if drawer else WIDTH_LIMIT)
     return world, grips, floor, [*xy, yaw]
 
@@ -177,7 +197,7 @@ class CollisionCheck:
             if depth >= COLLISION_LIMIT:
                 self.unexpected[pair] = max(depth, self.unexpected.get(pair, 0.))
 
-    def check_path(self, path, *, carried=False):
+    def check_path(self, path, *, carried=False, released=False):
         arm, d = self.world.arm, self.scratch
         d.qpos[:] = self.world.data.qpos
         for (a, aw), (b, bw) in zip(path, path[1:]):
@@ -187,7 +207,8 @@ class CollisionCheck:
                 d.qpos[arm._qadr] = a + (b - a) * t
                 d.qpos[arm._finger_q], d.qpos[arm._finger_mirror_q] = w / 2, -w / 2
                 mj.mj_fwdPosition(self.world.model, d)
-                for i, j, depth in self.pairs(d, planning=True, allow_payload="carried" if carried else False):
+                for i, j, depth in self.pairs(d, planning=True, allow_payload="carried" if carried else False,
+                                              resting=not released, released=released):
                     if depth >= COLLISION_LIMIT:
                         return f"{self.names[i]} / {self.names[j]}（{depth * 1000:.2f} mm）"
         return ""
@@ -243,7 +264,7 @@ def handover_path(checker, start, width):
     return None, blocked
 
 
-def grip_plan(world, checker, grips, floor, drawer):
+def grip_plan(world, checker, grips, floor, drawer, spool_table_grip):
     """The settled sim pose isolates pinch mechanics from tool detection error."""
     arm, data = world.arm, world.data
     current = arm.joint_angles()
@@ -263,19 +284,33 @@ def grip_plan(world, checker, grips, floor, drawer):
             continue
         width_ok = True
         pre_width = min(g.width + (.012 if drawer else .024), WIDTH_LIMIT)
+        pen = g.geom == "payload_pen"
+        if pen and not drawer:
+            pre_width = .060  # allow lateral roll during the final approach, before jaw closure
+        spool = g.geom.startswith("payload_solder_spool_")
         tilts = ((t, direction) for direction in (0, -30, 30) for t in (15, 30, 0, 45)
                  if direction == 0 or t != 0) if drawer else ((0, 0), (15, 0))
+        if spool and not drawer:
+            # Match the drawer's opposing pads across Y when leaning over the flange.
+            if spool_table_grip == "tilted" and g.yaw_offset == 0:
+                continue
+            tilts = ((30, 0),) if spool_table_grip == "tilted" else ((0, 0),)
         for tilt, direction in tilts:
             pitch = Rotation.from_euler("z", direction, degrees=True).as_matrix()
             pitch = pitch @ Rotation.from_euler("y", -tilt, degrees=True).as_matrix() @ pitch.T
             for yaw in (angle, angle + math.pi):
                 orient = pitch @ top_down_rotation(yaw)
                 tip = point.copy()
-                if int(world.model.geom(g.geom).type[0]) == GEOM.mjGEOM_CYLINDER:
-                    tip[2] -= .003  # give the pads purchase below a round surface or rolled rim
+                if spool and not drawer and spool_table_grip == "diameter":
+                    tip[2] = floor + .008  # both pads span the OD rather than touching only the top edge
+                elif not pen and int(world.model.geom(g.geom).type[0]) == GEOM.mjGEOM_CYLINDER:
+                    tip[2] -= .003
                 tip[2] = max(floor + .001, tip[2])
                 tcp = tip - orient[:, 2] * FINGERTIP_BELOW_TCP
                 high_z = (BOX.top_z(1) + OVER_DRAWER_CLEARANCE + FINGERTIP_BELOW_TCP) if drawer else WORKSPACE.transit_z
+                if drawer and spool:
+                    # Clear the rim with the carried lower flange, not just the empty fingertips.
+                    high_z += .012
                 high = tcp.copy()
                 high[2] = max(high_z, tcp[2] + .075)
                 outside = high.copy()
@@ -327,9 +362,48 @@ def grip_plan(world, checker, grips, floor, drawer):
     raise TrialFailure("reach", "工作区内没有连续逆解，未执行下探")
 
 
-def run_trial(key, scenario, n, jitter, opening):
+def follow_rolling_pen(world, checker, grip, origin, width, low, mid, high):
+    """At the last hover, update the intercept once from the current simulated barrel velocity."""
+    arm, data = world.arm, world.data
+    geom = data.geom(grip["geom"])
+    velocity = np.empty(6)
+    mj.mj_objectVelocity(world.model, data, mj.mjtObj.mjOBJ_GEOM, geom.id, velocity, 0)
+    current = arm.joint_angles()
+    nominal = [arm.fk(q) @ robot.T_FLANGE_TCP for q in (low, mid, high)]
+    horizon = .6
+
+    def translated(pose, shift, seed):
+        target = pose.copy()
+        target[:2, 3] += shift
+        if not WORKSPACE.contains_xy(target[:3, 3]) or target[2, 3] < WORKSPACE.min_z:
+            raise TrialFailure("reach", "滚笔预测夹点超出工作区，拒绝下探")
+        q = kinematics.dls(arm.fk, target @ INV_TCP, seed, iters=70)
+        if q is None:
+            raise TrialFailure("reach", "滚笔预测夹点无连续逆解")
+        return q
+
+    for _ in range(3):
+        shift = geom.xpos[:2] - origin + velocity[3:5] * horizon
+        low = translated(nominal[0], shift, current)
+        # Same minimum segment time and speed as SimArm.move_j, plus settling/closure.
+        duration = max(.3, float(np.max(np.abs(low - current))) / arm.max_joint_speed) + .2
+        if abs(duration - horizon) < .02:
+            break
+        horizon = duration
+    mid = translated(nominal[1], shift, low)
+    high = translated(nominal[2], shift, mid)
+    blocked = checker.check_path([(current, width), (low, width)]) or checker.check_path(
+        [(q, grip["nominal_width_mm"] / 1000) for q in (low, mid, high)], carried=True)
+    if blocked:
+        raise TrialFailure("collision", f"滚笔跟随预检碰撞：{blocked}")
+    grip["intercept_xy_mm"] = (np.asarray(grip["target_xyz_mm"][:2]) + 1000 * shift).tolist()
+    return low, mid, high
+
+
+def run_trial(key, scenario, n, jitter, opening, spool_table_grip="diameter"):
     world, grips, floor, initial_pose = create_world(key, scenario, jitter)
-    result = {"tool": key, "tool_name": TOOLS[key].name, "scenario": scenario, "trial": n, "success": False,
+    result = {"tool": key, "tool_name": CUBE_NAME if key == CUBE_CONTROL else TOOLS[key].name,
+              "scenario": scenario, "trial": n, "success": False,
               "disturbance_mm_deg": jitter.tolist(), "initial_xy_m_yaw_rad": initial_pose, "failure_code": None}
     records = []
     try:
@@ -345,6 +419,8 @@ def run_trial(key, scenario, n, jitter, opening):
         peak_pull = 0.
         slide = model.joint("drawer_r1c1").qposadr[0] if drawer else None
         trace = None
+        from tool_grasp_trace import GraspTrace, TRACED_TOOLS
+        diagnostic = GraspTrace(world, key, payload, slide) if key in TRACED_TOOLS else None
 
         def record(label):
             if not records or records[-1][:2] != (world.time, label):
@@ -356,6 +432,8 @@ def run_trial(key, scenario, n, jitter, opening):
             if not records or active != records[-1][1] or world.time - records[-1][0] >= .065:
                 record(active)
             check.observe(active)
+            if diagnostic is not None:
+                diagnostic.observe(active)
             max_force = max(max_force, abs(float(data.actuator_force[arm._grip_act])))
             max_width = max(max_width, float(data.ctrl[arm._grip_act]) * 2)
             if trace is not None and phase in {"open", "close"}:
@@ -429,12 +507,17 @@ def run_trial(key, scenario, n, jitter, opening):
                         motion_report["label_clearance_mm"] > 0 and min(motion_report["tab_clearance_mm"].values()) > 0):
                     raise TrialFailure("open", f"SU-119 拉片开程不合格：{pulled * 1000:.2f} mm（需 90–102 mm）或净空失败")
             lift_reference = payload.lowest_z(data)
-            (high, mid, low, width, extracting), result["grasp"] = grip_plan(world, check, grips, floor, drawer)
+            (high, mid, low, width, extracting), result["grasp"] = grip_plan(world, check, grips, floor, drawer, spool_table_grip)
+            track = key == "pen" and not drawer
+            if track:
+                barrel_xy = data.geom(result["grasp"]["geom"]).xpos[:2].copy()
             phase = "pregrasp"
             jaws(width)
             move(high)
             phase = "descend"
             move(mid)
+            if track:
+                low, mid, high = follow_rolling_pen(world, check, result["grasp"], barrel_xy, width, low, mid, high)
             move(low)
             phase = "pinch"
             jaws(0.)
@@ -477,7 +560,7 @@ def run_trial(key, scenario, n, jitter, opening):
             if error > HANDOVER_XY_MAX:
                 raise TrialFailure("handover", f"交接释放后整件质心 XY 偏差 {error * 1000:.2f} mm 超过 50 mm")
             phase = "retreat"
-            blocked = check.check_path([(arm.joint_angles(), WIDTH_LIMIT), (READY, WIDTH_LIMIT)])
+            blocked = check.check_path([(arm.joint_angles(), WIDTH_LIMIT), (READY, WIDTH_LIMIT)], released=True)
             if blocked:
                 raise TrialFailure("collision", f"交接撤离预检碰撞：{blocked}")
             move(READY, "handover")
@@ -493,6 +576,8 @@ def run_trial(key, scenario, n, jitter, opening):
         result.update(lift_mm=1000 * max_lift, hold_s=hold_s, max_force_n=max_force, max_command_width_mm=1000 * max_width,
                       max_unexpected_mm=1000 * check.max_unexpected,
                       unexpected_contacts_mm={k: 1000 * v for k, v in check.unexpected.items()})
+        if diagnostic is not None:
+            result["contact_trace"] = diagnostic.finish()
         record("finished" if result["success"] else "failure")
         return result, model, records
     finally:
@@ -534,7 +619,9 @@ def verdict(count):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tool", action="append", choices=TOOLS, help="only run selected tools (repeatable)")
+    parser.add_argument("--cube-control", action="store_true", help="run only the unjittered SU-119 r1c1 cube control")
     parser.add_argument("--scenario", choices=("table", "drawer"))
+    parser.add_argument("--spool-table-grip", choices=("tilted", "diameter"), default="diameter")
     parser.add_argument("--trial", type=int, choices=range(1, TRIAL_COUNT + 1))
     parser.add_argument("--json", type=Path)
     parser.add_argument("--clips", type=Path, help="one real replay per tool/scenario for export_drawer_web.py tools")
@@ -543,9 +630,11 @@ def main(argv=None):
     if args.self_check:
         self_check()
         return 0
-    scenarios = (args.scenario,) if args.scenario else ("table", "drawer")
+    if args.cube_control and (args.tool or args.trial not in (None, 1) or args.scenario == "table"):
+        parser.error("--cube-control is a single nominal drawer trial, not a jittered tool group")
+    scenarios = ("drawer",) if args.cube_control else (args.scenario,) if args.scenario else ("table", "drawer")
     opening, detection = opening_plan() if "drawer" in scenarios else (None, None)
-    jitters = disturbances()
+    jitters = (np.zeros(3),) if args.cube_control else disturbances()
     report = {"seed": SEED, "mujoco": mj.__version__, "thresholds": {
         "lift_mm": 1000 * LIFT_MIN, "hold_s": HOLD_SECONDS, "handover_xy_mm": 1000 * HANDOVER_XY_MAX,
         "unexpected_penetration_mm": 1000 * COLLISION_LIMIT, "gripper_width_mm": 1000 * WIDTH_LIMIT,
@@ -553,10 +642,16 @@ def main(argv=None):
         "close_max_mm": 1000 * SIM_CLOSED_MAX,
     }, "r1c1_tab_detection": detection, "tools": {key: asdict(tool) for key, tool in TOOLS.items()},
         "groups": [], "trials": []}
+    if args.cube_control:
+        report["seed"] = None
+        report["tools"] = {CUBE_CONTROL: {"name": CUBE_NAME, "mass": SimObject.mass,
+                                          "dimensions_mm": [CUBE_SIDE * 1000] * 3,
+                                          "basis": "SU-119 nominal plan_pick placement, zero disturbance",
+                                          "construction": "SU-119 free box from SceneConfig"}}
     clips = []
     if args.clips:
         from tool_grasp_web import capture_clip
-    for key in dict.fromkeys(args.tool or TOOLS):
+    for key in ((CUBE_CONTROL,) if args.cube_control else dict.fromkeys(args.tool or TOOLS)):
         for scene in scenarios:
             group = []
             representative = None
@@ -564,7 +659,7 @@ def main(argv=None):
             for trial, jitter in enumerate(jitters, start=1):
                 if args.trial and trial != args.trial:
                     continue
-                result, model, records = run_trial(key, scene, trial, jitter, opening)
+                result, model, records = run_trial(key, scene, trial, jitter, opening, args.spool_table_grip)
                 print(f"{key:19} {scene:6} #{trial} {'PASS' if result['success'] else 'FAIL'}: {result['reason']}",
                       flush=True)
                 group.append(result)
