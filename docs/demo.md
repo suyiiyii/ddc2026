@@ -82,6 +82,8 @@ python -m ddc.assistant --backend sim --scene tools --detector vlm --record reco
 
 ## 3. 现场上手顺序（12-05，对应计划 C15–C17）
 
+比赛箱 `r1c1` 的仿真依据：[原把手拉距与前板推关](drawers.md#比赛箱-r1c1上沿斜片把手与仿真夹法su-110--su-112)、[可移除拉片空载开关](drawers.md#su-117可移除拉片仅-r1c1-仿真)、[RGB-D 定位拉片与带方块推关](drawers.md#su-119用-rgb-d-对齐拉片绕开交接区再推关)。只有最后一项验证了新几何下该格的方块整链；不代表底排其余两格或真机通过。
+
 1. **验设备（C15）**：`python3 -m ddc.selfcheck`。全部 PASS 后再往下走；它只读，不会让机械臂上使能。
    - 确认两台相机的序列号，按序列号设 `DDC_OVERHEAD_SERIAL`、`DDC_WRIST_SERIAL`
    - 确认声卡编号，设 `DDC_AUDIO_IN`、`DDC_AUDIO_OUT`
