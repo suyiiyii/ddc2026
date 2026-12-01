@@ -12,7 +12,8 @@ from drawer_physics_check import add_r1c1_opening_options, check_drawer, r1c1_op
 
 
 DRAWER = "r1c1"
-GRIPPER = ("gripper_base", "gripper_link1", "gripper_link2")
+ROBOT_MESHES = ("base_link", *(f"link{i}" for i in range(1, 7)), "flange",
+                "gripper_base", "gripper_link1", "gripper_link2")
 HERE = Path(__file__).resolve().parent
 PHASES = ("approach", "engage", "pull", "release", "open_end", "pick", "handover", "retreat", "close", "close_end")
 ARUCO_SIZE = 0.011  # visual only, in metres
@@ -48,11 +49,13 @@ def capture(revision, output, opening, force_n, tab_offset, open_close_only, loc
             peak_record = record or (world.time, phase, world.data.qpos.copy())
         steps += 1  # 500 Hz simulation -> 25 Hz playback, plus exact phase boundaries and peak
 
+    # Without RGB-D, allow the archived SU-117 checker to provide the comparison replay.
+    localization = {"locate_tab": True} if locate_tab else {}
     try:
         with TemporaryDirectory(prefix="ddc-drawer-web-") as scratch:
             report = check_drawer(planner, DRAWER, Path(scratch), opening=opening, force_n=force_n,
                                   trace_grasp=True, capture=observe, open_close_only=open_close_only,
-                                  locate_tab=locate_tab)
+                                  **localization)
     finally:
         planner.world.close()
     if not records:
@@ -67,37 +70,48 @@ def capture(revision, output, opening, force_n, tab_offset, open_close_only, loc
     if model is not None:
         drawer = model.body(f"drawer_{DRAWER}").id
         peak = next(i for i, r in enumerate(records) if r is peak_record)
-        geom_ids = {model.mesh(name).id: name for name in GRIPPER}
-        gripper = {geom_ids[mesh]: i for i, mesh in enumerate(model.geom_dataid)
-                   if model.geom_type[i] == mj.mjtGeom.mjGEOM_MESH and mesh in geom_ids}
-        if set(gripper) != set(GRIPPER):
-            raise RuntimeError("missing PiPER-X gripper geoms")
-        moving = dict(gripper)
-        for name in ("wrist_camera_body", "red_block"):
-            g = mj.mj_name2id(model, mj.mjtObj.mjOBJ_GEOM, name)
-            if g >= 0:
-                moving[name] = g
+        mesh_names = {model.mesh(name).id: name for name in ROBOT_MESHES}
+        robot_geoms = {i: mesh_names[mesh] for i, mesh in enumerate(model.geom_dataid)
+                       if model.geom_type[i] == mj.mjtGeom.mjGEOM_MESH and mesh in mesh_names}
+        if set(robot_geoms.values()) != set(ROBOT_MESHES):
+            raise RuntimeError("incomplete PiPER-X mesh")
+        base = next(i for i, name in robot_geoms.items() if name == "base_link")
+        wrist = model.geom("wrist_camera_body").id
+        moving = {name: i for i, name in robot_geoms.items() if i != base}
+        moving["wrist_camera_body"] = wrist
+        block = mj.mj_name2id(model, mj.mjtObj.mjOBJ_GEOM, "red_block")
+        if block >= 0:
+            moving["red_block"] = block
         dynamic = set(moving.values())
 
         scene = trimesh.Scene()
-        for group in ("cabinet", "drawer", "table", "gripper", "payload"):
+        for group in ("cabinet", "drawer", "table", "payload"):
             scene.graph.update(frame_to=group, matrix=np.eye(4))
+        robot = trimesh.Scene()
+        for group in ("base", "arm"):
+            robot.graph.update(frame_to=group, matrix=np.eye(4))
         rest = mj.MjData(model)
         mj.mj_kinematics(model, rest)
         origin = rest.xpos[drawer].copy()
+        mounting_body = model.geom_bodyid[base]  # the base mesh is attached to worldbody
+        mounting = rest.xpos[mounting_body].copy()
+        forward = rest.xmat[mounting_body].reshape(3, 3)[:, 0].copy()
+        cabinet = rest.xpos[model.body("drawer_box").id].copy()
+        table = model.geom("table").id
+        table_top = rest.geom_xpos[table, 2] + model.geom_size[table, 2]
         for i in range(model.ngeom):
             name = model.geom(i).name
             body = model.body(model.geom_bodyid[i]).name
-            if i in gripper.values():
-                group = "gripper"
+            if i in robot_geoms:
+                group = "base" if i == base else "arm"
                 mesh_id = model.geom_dataid[i]
-                name = model.mesh(mesh_id).name
+                name = robot_geoms[i]
                 v, nv = model.mesh_vertadr[mesh_id], model.mesh_vertnum[mesh_id]
                 f, nf = model.mesh_faceadr[mesh_id], model.mesh_facenum[mesh_id]
                 mesh = trimesh.Trimesh(model.mesh_vert[v:v + nv], model.mesh_face[f:f + nf], process=False)
             else:
                 if i in dynamic:
-                    group = "payload" if name == "red_block" else "gripper"
+                    group = "payload" if i == block else "arm"
                 elif model.geom_bodyid[i] == drawer:
                     group = "drawer"
                 elif body == "drawer_box" or body.startswith("drawer_"):
@@ -129,7 +143,10 @@ def capture(revision, output, opening, force_n, tab_offset, open_close_only, loc
             if i not in dynamic:
                 transform[:3, :3] = rest.geom_xmat[i].reshape(3, 3)
                 transform[:3, 3] = rest.geom_xpos[i]
-            scene.add_geometry(mesh, node_name=name, geom_name=name, parent_node_name=group, transform=transform)
+            if i == base:
+                footprint = np.ptp(trimesh.transform_points(mesh.vertices, transform), axis=0)
+            target_scene = robot if group in ("base", "arm") else scene
+            target_scene.add_geometry(mesh, node_name=name, geom_name=name, parent_node_name=group, transform=transform)
 
         t0 = records[0][0]
         open_end = next(i for i, (_, p, _) in enumerate(records) if p == PHASES.index("open_end"))
@@ -157,6 +174,9 @@ def capture(revision, output, opening, force_n, tab_offset, open_close_only, loc
             retreat = min((i for i, (_, phase, _) in enumerate(records) if PHASES[phase] == "retreat"),
                           key=lambda i: abs(records[i][0] - closest))
         close_replayed = report.get("close_replayed", False)
+        mounting_info = dict(center=mounting.tolist(), forward=forward.tolist(), cabinet=cabinet.tolist(),
+                             cabinet_width=box.width, table_top=table_top, footprint=footprint.tolist(),
+                             front_bottom_z=origin[2])
         capture = dict(revision=revision, mujoco=mj.__version__, target=origin.tolist(),
                        pinch=contact, peak=peak, open_end=open_end, frames=frames, travel=round(travel, 4),
                        limits=np.round(limits, 3).tolist(), passed=report["open_verified"],
@@ -165,8 +185,10 @@ def capture(revision, output, opening, force_n, tab_offset, open_close_only, loc
                        pitch=report["pitch_deg"], yaw=report["yaw_deg"],
                        opening="tab" if tab_offset is not None else "hook" if opening["hook_lift"] else "pinch",
                        approach_mm=report["open_approach_mm"], phases=PHASES, animated=list(moving),
-                       retreat=retreat, retreat_clearance=clearance, tab_detection=report.get("tab_detection"))
+                       retreat=retreat, retreat_clearance=clearance, tab_detection=report.get("tab_detection"),
+                       mounting=mounting_info)
         output.with_suffix(".glb").write_bytes(scene.export(file_type="glb"))
+        output.with_suffix(".arm.glb").write_bytes(robot.export(file_type="glb"))
         output.with_suffix(".json").write_text(json.dumps(capture, separators=(",", ":")), encoding="utf-8")
         print(f"{revision}: MuJoCo {mj.__version__}, {len(frames)} frames, peak {frames[peak][2]:.4f} mm, "
               f"open end {travel:.4f} mm, close_replayed={close_replayed}, residual={capture['residual']}")
@@ -179,11 +201,15 @@ def bundle(new, old, tuned, modules, output, model_license, comparison):
                            env={**os.environ, "NODE_PATH": str(modules)}, check=True, capture_output=True, text=True).stdout
     models = {}
     primary_glb = new.with_suffix(".glb").read_bytes()
+    arm_glb = new.with_suffix(".arm.glb").read_bytes()
     for name, prefix in (("new", new), ("tuned", tuned), ("old", old)):
         models[name] = json.loads(prefix.with_suffix(".json").read_text())
         glb = primary_glb if name == "new" else prefix.with_suffix(".glb").read_bytes()
         if name != "tuned" or glb != primary_glb:
             models[name]["glb"] = base64.b64encode(glb).decode("ascii")
+        if name != "new" and prefix.with_suffix(".arm.glb").read_bytes() != arm_glb:
+            raise ValueError(f"{name}: PiPER-X geometry differs from the primary replay")
+    models["new"]["armGlb"] = base64.b64encode(arm_glb).decode("ascii")
     licenses = "\n\n".join(path.read_text() for path in (modules / "three" / "LICENSE", model_license))
     page = (HERE / "drawer_web.html").read_text(encoding="utf-8")
     comparison_data = base64.b64encode(comparison.read_bytes()).decode("ascii")
@@ -192,8 +218,8 @@ def bundle(new, old, tuned, modules, output, model_license, comparison):
             .replace("<!-- COMPARISON_PNG -->", comparison_data)
             .replace("/* VIEWER_JS */", built.replace("</script", r"<\/script")))
     content = page.encode("utf-8")
-    if len(content) > 10_000_000:
-        raise ValueError(f"offline HTML exceeds 10 MB: {len(content):,} bytes")
+    if len(content) > 15_000_000:
+        raise ValueError(f"offline HTML exceeds 15 MB: {len(content):,} bytes")
     with output.open("xb") as handle:
         handle.write(content)
     print(f"{output}: {len(content):,} bytes")

@@ -30,6 +30,8 @@
   canvas:active { cursor:grabbing; }
   #status { position:absolute; top:12px; left:14px; color:#f2f8fa; pointer-events:none; }
   #status:empty { display:none; }
+  #mounting { margin-top:10px; }
+  #mounting summary { cursor:pointer; color:#a7eee3; }
   .footer { border-top:1px solid #3b505d; }
   .timeline { display:flex; gap:5px 12px; align-items:center; margin:8px 0; }
   #frame { flex:1; min-width:0; }
@@ -49,21 +51,32 @@
     <div class="bar">
       <label>模型 <select id="model" disabled></select></label>
       <fieldset id="parts" disabled><legend>显示</legend>
-        <label><input id="cabinet" type="checkbox" checked>柜体与其余抽屉</label>
-        <label><input id="drawer" type="checkbox" checked>r1c1 抽屉</label>
+        <label><input id="cabinet" type="checkbox" checked>柜子</label>
+        <label><input id="drawer" type="checkbox" checked>其中的 r1c1 抽屉</label>
         <label><input id="table" type="checkbox" checked>桌面</label>
-        <label><input id="gripper" type="checkbox" checked>PiPER-X 夹爪</label>
+        <label><input id="base" type="checkbox" checked>底座</label>
+        <label><input id="arm" type="checkbox" checked>手臂</label>
       </fieldset>
-      <div id="camera" class="controls"><button id="overview" disabled>全景</button><button id="detail" disabled>把手近景</button></div>
+      <fieldset id="camera" disabled><legend>视角</legend>
+        <button id="overview">全景／自由</button><button id="front">正面</button><button id="side">侧面</button>
+        <button id="top">俯视</button><button id="detail">把手近景</button>
+      </fieldset>
     </div>
     <div id="view"><div id="status" role="status">正在加载内嵌模型…</div></div>
     <div class="footer">
       <div class="controls"><button id="play" disabled>播放</button><button id="pinch" disabled>接触</button><button id="peak" disabled>最远拉出</button><button id="retreat" hidden>撤离净空</button><button id="end" disabled>关程终点</button><output id="readout" for="frame"></output></div>
       <label class="timeline" for="frame">仿真时间轴<input id="frame" type="range" min="0" value="0" disabled></label>
       <p id="result"></p>
+      <details id="mounting" open>
+        <summary>安装位置｜仿真假设：没有独立机架，PiPER-X 底座直接固定在桌面高度</summary>
+        <p id="mount-coordinates"></p>
+        <p id="mount-offsets"></p>
+        <p class="muted">现场比对：以底座安装面中心为原点，沿机械臂 +X 量到闭合前板平面，避开突出的斜片和拉片；对齐柜宽中线，前板面向机械臂，柜底与底座安装面同高。先复测实物尺寸、固定方式和净空，再重新标定、示教和低速验收；不要直接执行仿真轨迹。</p>
+        <p class="muted">来源：安装面与朝向 <code>assets/sim/piper_x/piper_x.xml:21–22</code>、<code>src/ddc/sim/scene.py:4–5</code>；底座三轴外包络取自该 XML 引用的 <code>meshes/base_link.stl</code>；台面 <code>scene.py:238–245</code>；柜正面基准 <code>src/ddc/drawers.py:47–51</code>、<code>scene.py:321–323, 345–356</code>；r1c1 前板下缘 <code>drawers.py:49–57, 68–69, 84–85</code> 依赖视频估计的柜高、抽屉高（<code>src/ddc/sim/dimensions.py:36–42</code>）。</p>
+      </details>
       <p class="muted">左键拖动旋转 · 滚轮缩放 · 右键拖动平移；触屏单指旋转、双指缩放和平移。</p>
       <p class="muted">橙色 11 × 11 mm 方块是自贴 ArUco 位置示意，不是真实码；中央圆角标记不是穿孔。</p>
-      <p class="muted">时间轴来自实际仿真。红色是交接方块，夹爪旁深灰长方体是腕部相机碰撞代理。紫色是拉片，青色是原把手。</p>
+      <p class="muted">逐帧姿态来自原回放 qpos 的 MuJoCo <code>geom_xpos/geom_xmat</code>。红色是交接方块，夹爪旁深灰长方体是腕部相机碰撞代理（<code>scene.py:298–309</code>）。紫色是拉片，青色是原把手；台面上的青色测距线指向闭合前板基准。</p>
     </div>
   </section>
   <figure class="comparison">
