@@ -237,9 +237,10 @@ class DrawerSkills:
 
     def hand_over(self) -> bool:
         """Use the taught handover from ready, release, then reverse the same joint path."""
-        arm, q = self.skills.arm, self.skills.poses.get("hand_over")
+        q = poses.require_handover(self.skills.poses)
+        arm = self.skills.arm
         ready = self.skills.poses["ready"]
-        if self.faulted or not self.skills.holding or q is None or not _near_ready(arm.joint_angles(), ready):
+        if self.faulted or not self.skills.holding or not _near_ready(arm.joint_angles(), ready):
             return False
         self.faulted = True
         if not arm.move_j(q) or not arm.set_gripper(robot.GRIPPER_MAX_WIDTH / 2):

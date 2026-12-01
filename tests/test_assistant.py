@@ -1,11 +1,14 @@
+import json
 import queue
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
+import pytest
 
-from ddc import assistant
+from ddc import assistant, drawers, poses, robot
 from ddc.assistant import FallbackDetector
 from ddc.perception import Detection
 from ddc.vlm import VLMError
@@ -32,6 +35,158 @@ def test_fallback_on_error_and_empty():
     assert FallbackDetector(Fixed([]), Fixed([d])).detect(rgb, "红色") == [d]
     v = Detection("vlm", (0, 0, 3, 3), 0.9)
     assert FallbackDetector(Fixed([v]), Fixed([d])).detect(rgb, "红色") == [v]
+
+
+@pytest.mark.parametrize(
+    ("backend", "pick", "hand_over"),
+    [
+        pytest.param("real", True, False, id="real-pick-without-handover"),
+        pytest.param("real", True, True, id="real-pick-with-handover"),
+        pytest.param("real", False, False, id="real-open-close-only"),
+        pytest.param("sim", True, False, id="sim-default-handover"),
+    ],
+)
+def test_drawer_startup_handover(tmp_path, monkeypatch, backend, pick, hand_over):
+    monkeypatch.chdir(tmp_path)
+    path = drawers.TAUGHT_ROUTINES_PATH if backend == "real" else drawers.ROUTINES_PATH
+    keys = [[*robot.READY_JOINTS, 0.03], [*robot.READY_JOINTS, 0.0]]
+    actions = {"open": keys, "close": keys}
+    if pick:
+        actions["pick"] = keys
+    path.parent.mkdir()
+    path.write_text(json.dumps({"r1c1": actions}))
+    if hand_over:
+        poses.save("hand_over", robot.READY_JOINTS)
+    monkeypatch.setenv("DDC_LLM_BASE_URL", "http://llm.invalid/v1")
+    monkeypatch.setenv("DDC_LLM_API_KEY", "test")
+    monkeypatch.delenv("ALLDAYREC_URL", raising=False)
+    monkeypatch.delenv("LIVE_RECORD_URL", raising=False)
+    args = ["--backend", backend, "--drawers", "--detector", "color"]
+
+    if backend == "real":
+        args.append("--confirm-drawer-start")
+
+        def open_without_hardware(*args, **kwargs):
+            if pick and not hand_over:
+                pytest.fail("real rig opened before rejecting missing hand_over")
+            return SimpleNamespace(
+                backend="real", world=None, arm=FakeArm(), cameras={"overhead": None},
+                T_base_overhead=lambda: np.eye(4), close=lambda: None,
+            )
+
+        monkeypatch.setattr(assistant, "open_rig", open_without_hardware)
+
+    if backend == "real" and pick and not hand_over:
+        with pytest.raises(SystemExit, match=r"hand_over.*calib/poses\.json"):
+            assistant.main(args)
+    else:
+        assert assistant.main(args) == 0
+
+
+class HandoverArm:
+    halted = False
+
+    def __init__(self):
+        self.q = robot.READY_JOINTS
+        self.commands = []
+
+    def joint_angles(self):
+        return self.q
+
+    def flange_pose(self):
+        T = np.eye(4)
+        T[2, 3] = 1.0  # already above transit height
+        return T
+
+    def move_p(self, T):
+        self.commands.append(("move_p", T))
+        return True
+
+    def move_j(self, q):
+        self.commands.append(("move_j", q))
+        self.q = q
+        return True
+
+    def set_gripper(self, width):
+        self.commands.append(("grip", width))
+        return True
+
+
+@pytest.mark.parametrize("drawer_mode", [False, True], ids=["tabletop", "drawers"])
+@pytest.mark.parametrize(
+    ("backend", "taught"),
+    [("real", False), ("real", True), ("sim", False)],
+    ids=["real-missing", "real-taught", "sim-default"],
+)
+def test_assistant_handover(tmp_path, monkeypatch, backend, taught, drawer_mode):
+    monkeypatch.chdir(tmp_path)
+    q = np.array([0.2, 0, 0, 0, 0, 0])
+    if taught:
+        poses.save("hand_over", q)
+    calls = [{"id": "1", "function": {"name": "hand_over", "arguments": "{}"}}]
+    if backend == "real" and not taught:
+        # A second tool in the same model response must not run after refusal.
+        after = "close_drawer" if drawer_mode else "go_home"
+        calls.append({"id": "2", "function": {"name": after, "arguments": "{}"}})
+    llm = Mock(chat=Mock(side_effect=[{"tool_calls": calls}, {"content": "递好了。"}]))
+    monkeypatch.setattr(assistant.LLM, "from_env", lambda: llm)
+    monkeypatch.delenv("ALLDAYREC_URL", raising=False)
+    monkeypatch.delenv("LIVE_RECORD_URL", raising=False)
+    arm = HandoverArm()
+    rig = SimpleNamespace(backend=backend, arm=arm, cameras={"overhead": None}, T_base_overhead=lambda: np.eye(4))
+    routines = {"r1c1": {"open": None, "close": None}} if drawer_mode else None
+    agent = assistant.build_agent(rig, "color", drawer_routines=routines)
+    agent.skills.holding = True
+    tools = []
+    agent.on_tool = lambda name, args, result: tools.append((name, result))
+
+    reply = agent.handle("把镊子递给我")
+
+    if backend == "real" and not taught:
+        assert "calib/poses.json" in reply and "hand_over" in reply, reply
+        assert [name for name, _ in tools] == ["hand_over"]
+        assert tools[0][1]["ok"] is False
+        assert llm.chat.call_count == 1
+        assert arm.commands == []
+        assert agent.skills.holding
+    else:
+        assert tools[0][1]["ok"] is True
+        assert [name for name, _ in arm.commands] == ["move_j", "grip"] + (["move_j"] if drawer_mode else [])
+        np.testing.assert_allclose(arm.commands[0][1], q if taught else poses.SIM_DEFAULTS["hand_over"])
+        assert not agent.skills.holding
+
+
+@pytest.mark.parametrize(
+    ("backend", "taught"),
+    [("real", False), ("real", True), ("sim", False)],
+    ids=["real-missing", "real-taught", "sim-default"],
+)
+def test_poses_cli_handover(tmp_path, monkeypatch, capsys, backend, taught):
+    from ddc import backend as rig_backend
+
+    monkeypatch.chdir(tmp_path)
+    q = [0.2, 0, 0, 0, 0, 0]
+    if taught:
+        poses.save("hand_over", q)
+    arm = HandoverArm()
+    open_rig = Mock(return_value=SimpleNamespace(arm=arm, close=lambda: None))
+    monkeypatch.setattr(rig_backend, "open_rig", open_rig)
+    args = ["goto", "hand_over", "--backend", backend]
+
+    if backend == "real" and not taught:
+        with pytest.raises(SystemExit) as exc:
+            poses.main(args)
+        assert exc.value.code != 0
+        err = capsys.readouterr().err
+        assert "calib/poses.json" in err and "hand_over" in err
+        open_rig.assert_not_called()
+        assert arm.commands == []
+        assert poses.main(["list", "--backend", "real"]) == 0
+        assert "hand_over" not in capsys.readouterr().out
+    else:
+        assert poses.main(args) == 0
+        assert [name for name, _ in arm.commands] == ["move_j"]
+        np.testing.assert_allclose(arm.commands[0][1], q if taught else poses.SIM_DEFAULTS["hand_over"])
 
 
 # -- Session: e-stop, resume, overhearing --------------------------------------------------------

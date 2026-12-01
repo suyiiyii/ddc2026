@@ -154,7 +154,7 @@ uv run --project "$REPO" python -m ddc.assistant --backend sim --detector color 
 
 - `cycle` 在同一仿真进程依次开和关，会打印由 MuJoCo 测得的毫米数。`assistant --drawers` 建的是**空抽屉场景**；`put` 仅登记清单，不生成物体。要复现取物与交接，用上面的物理检查脚本。
 - 助手仍需配置 `DDC_LLM_*`。抽屉模式只提供查清单、开、抓取、交接、关、记忆，不提供会自动回 `park` 的桌面动作。只允许一个抽屉处于打开状态；拒绝关错格、夹取与清单不符的物品，或从未经示教的姿态启动。关节或夹爪动作中断后锁定本次会话，不接受语音恢复；需人工确认抽屉／夹爪状态、复位至待命再重启。
-- 仿真写 `calib/drawers.json`；真机只读单独的 `calib/drawers-taught.json`。到货后在拖动示教模式下用 `python -m ddc.drawers add-key r1c2 open --grip 0.03 --backend real` 记录单帧；首尾都必须是 `ready`，返回后才保存成可回放动作。真机助手还需 `--confirm-drawer-start`；未实际示教的交接位不会使用仿真默认值。开关工具返回的是**轨迹回放完成**，不是抽屉位置已由传感器确认。
+- 仿真写 `calib/drawers.json`；真机只读单独的 `calib/drawers-taught.json`。到货后在拖动示教模式下用 `python -m ddc.drawers add-key r1c2 open --grip 0.03 --backend real` 记录单帧；首尾都必须是 `ready`，返回后才保存成可回放动作。真机助手还需 `--confirm-drawer-start`。如果示教文件含 `pick`，必须在 `calib/poses.json` 示教 `hand_over`；否则助手在连接机械臂前退出。仅开关抽屉不要求示教交接位，真机抽屉模式不会使用仿真默认交接位。开关工具返回的是**轨迹回放完成**，不是抽屉位置已由传感器确认。
 
 ## 真机放行条件
 

@@ -91,11 +91,11 @@ python -m ddc.assistant --backend sim --scene tools --detector vlm --record reco
    - 腕部相机：把板子平放在台面上，把臂摆到能看到板子的位置，然后运行 `python3 -m ddc.calibrate wrist --backend real -n 20`。
    - 验收：残差 < 3 mm / 1°（仿真为 0.6 mm）。结果写入 `calib/handeye.json`。
 4. **示教点位**。用机械臂上的按钮进入拖动示教，把臂拖到位后录制：
-   - 必录：`python3 -m ddc.poses record hand_over --backend real`（交接位，人伸手方便接的地方）
+   - 交接必录：`python3 -m ddc.poses record hand_over --backend real`（人伸手方便接的位置）。`calib/poses.json` 缺少该点时，真机助手和 `poses goto hand_over --backend real` 都会拒绝交接，不使用仿真默认值；带 `--drawers` 且配置了 `pick` 时，助手会在连机械臂前拒绝启动。
    - 工具盒：`record slot_1`、`slot_2` …，格位上方约 3 cm、夹爪朝下
    - 可选：`ready`（待命）、`park`（让开俯拍视野；默认是全零姿态）
    - 可选动作：`record-path wave --seconds 8`，用 `play wave` 回放
-   - 检查：`python3 -m ddc.poses list`，逐个 `goto` 一遍确认安全
+   - 检查：`python3 -m ddc.poses list --backend real`，用 `goto <点位> --backend real` 逐个确认安全
 5. **真机联调（C17）**：先跑 `python3 -m ddc.assistant --backend real --detector color -c "红色的方块在哪？指一下"`（不依赖网络），再换成 VLM 和语音。
 
 ## 4. 环境变量
