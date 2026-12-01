@@ -49,6 +49,20 @@ python3 -m ddc.assistant --backend real --voice --tts
 - 现场太吵、闲聊误触发：改用 `--voice --wake 小臂`，只处理带"小臂"的句子（同音的"小B""小比"等也算）；再不行用 `--ptt`（按回车开始说话，再按回车结束）。
 - 收到指令后先播"好，我看一下"，再去调大模型和机械臂。实测一句指令从说完到回复 7–9 秒（仿真，大模型调用 3 次，每次约 1.5 秒）。
 
+### 详细工具桌面场景（仿真）
+
+默认桌面仍是原来的四色基本体。只有显式传 `--scene tools` 才加载 2026-11-27 视频里的黄柄尖嘴钳、蓝柄斜口剪钳、红／黑电工胶带、白轴焊锡丝、镊子和绿边洞洞板；估计尺寸、误差和现场优先测量项见[尺寸表](sim-dimensions.md)。
+
+```bash
+python -m ddc.assistant --backend sim --scene tools --detector vlm --record recordings/tools.mp4 \
+  -c "找一下黄色尖嘴钳、红色胶带和焊锡丝分别在哪" \
+  -c "指一下红色胶带" \
+  -c "拿起黄色尖嘴钳递给我" \
+  -c "拿起焊锡丝卷递给我"
+```
+
+工具仍走 `Skills.pick` 的原有安全路径：从正上方夹短边，检测宽度超过 80 mm 直接拒绝；不为录像改工作区、宽度、速度或夹持判据。`scripts/tool_physics_check.py --json <path>` 可把视觉识别之外的几何／接触结果逐件导出。
+
 ## 2. 每一步失败后的降级
 
 | 故障 | 现象 | 降级（按顺序试） |
@@ -67,6 +81,8 @@ python3 -m ddc.assistant --backend real --voice --tts
 | 全部不行 | — | 播放仿真录像 `recordings/agent/run.mp4`，配合讲解 |
 
 ## 3. 现场上手顺序（12-05，对应计划 C15–C17）
+
+比赛箱 `r1c1` 的仿真依据：[原把手拉距与前板推关](drawers.md#比赛箱-r1c1上沿斜片把手与仿真夹法su-110--su-112)、[可移除拉片空载开关](drawers.md#su-117可移除拉片仅-r1c1-仿真)、[RGB-D 定位拉片与带方块推关](drawers.md#su-119用-rgb-d-对齐拉片绕开交接区再推关)。只有最后一项验证了新几何下该格的方块整链；不代表底排其余两格或真机通过。
 
 1. **验设备（C15）**：`python3 -m ddc.selfcheck`。全部 PASS 后再往下走；它只读，不会让机械臂上使能。
    - 确认两台相机的序列号，按序列号设 `DDC_OVERHEAD_SERIAL`、`DDC_WRIST_SERIAL`

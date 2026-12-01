@@ -22,9 +22,10 @@ ARM_JOINTS = [f"joint{i}" for i in range(1, 7)]
 
 
 class SimWorld:
-    def __init__(self, cfg: SceneConfig | None = None):
+    def __init__(self, cfg: SceneConfig | None = None, *, spec: mujoco.MjSpec | None = None,
+                 gripper_width: float = robot.GRIPPER_MAX_WIDTH):
         self.cfg = cfg or SceneConfig()
-        self.model = build_model(self.cfg)
+        self.model = build_model(self.cfg) if spec is None else spec.compile()
         self.data = mujoco.MjData(self.model)
         self._step_hooks: list[Callable[[], None]] = []
         self.arm = SimArm(self)
@@ -32,7 +33,7 @@ class SimWorld:
             GEMINI_335.name: SimCamera(self, GEMINI_335),
             GEMINI_305.name: SimCamera(self, GEMINI_305),
         }
-        self.arm.reset(robot.READY_JOINTS)
+        self.arm.reset(robot.READY_JOINTS, gripper_width)
 
     @property
     def time(self) -> float:

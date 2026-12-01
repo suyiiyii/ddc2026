@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>工具抓取 · 3D 仿真回放</title>
+<style>
+  :root { color-scheme:dark; font:15px/1.55 system-ui,sans-serif; color:#edf5f7; background:#111b24; }
+  * { box-sizing:border-box; }
+  body { margin:0; }
+  main { max-width:1320px; margin:auto; padding:24px; }
+  header,.bar,.controls,.timeline { display:flex; align-items:center; flex-wrap:wrap; gap:10px 16px; }
+  header { justify-content:space-between; margin-bottom:14px; }
+  h1 { font-size:clamp(22px,4vw,32px); line-height:1.2; margin:0; }
+  p { margin:4px 0; }
+  .muted { color:#b9c9d2; }
+  .badge { color:#ffdaa7; border:1px solid #806440; border-radius:6px; padding:3px 9px; }
+  .panel { border:1px solid #3b505d; border-radius:12px; background:#192833; overflow:hidden; }
+  .bar,.footer { padding:12px 16px; }
+  .bar { justify-content:space-between; }
+  label { display:inline-flex; align-items:center; gap:6px; }
+  button,select { color:inherit; font:inherit; background:#253b49; border:1px solid #718591; border-radius:6px; padding:4px 9px; }
+  button,select,input { cursor:pointer; }
+  [hidden] { display:none; }
+  :disabled { cursor:default; opacity:.55; }
+  input { accent-color:#78ded4; }
+  #view { height:clamp(320px,57vh,650px); position:relative; background:#263b49; }
+  canvas { display:block; width:100%; height:100%; touch-action:none; cursor:grab; }
+  canvas:active { cursor:grabbing; }
+  #status { position:absolute; top:12px; left:14px; pointer-events:none; }
+  #stage.with-camera { display:grid; grid-template-columns:minmax(0,1.6fr) minmax(250px,1fr); }
+  #perception { margin:auto; width:100%; padding:12px; }
+  #perception .image { position:relative; }
+  #sensor, #boxes { display:block; width:100%; }
+  #boxes { position:absolute; inset:0; height:100%; pointer-events:none; }
+  #perception figcaption { font-size:14px; }
+  @media(max-width:760px) { #stage.with-camera { display:block; } #perception { max-width:480px; } }
+  .timeline { display:flex; margin:10px 0; }
+  #frame { flex:1; min-width:90px; }
+  #readout { color:#a7eee3; font-variant-numeric:tabular-nums; }
+  #result[data-success="true"] { color:#a7eee3; }
+  #result[data-success="false"] { color:#ffd09c; }
+  #metrics { display:flex; flex-wrap:wrap; gap:4px 14px; margin:4px 0; font-variant-numeric:tabular-nums; }
+  #metrics div { display:flex; gap:5px; }
+  #metrics dd { margin:0; }
+  details { margin-top:12px; }
+  code,pre { overflow-wrap:anywhere; white-space:pre-wrap; }
+  @media(max-width:620px) { main { padding:12px; } .bar,.footer { padding:10px; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>工具抓取 · 3D 仿真回放</h1><p class="muted">DDC 2026 · 桌面与抽屉试验</p></div>
+    <span class="badge">仅仿真 · 非真机验收</span>
+  </header>
+  <section class="panel" aria-label="工具试验和回放控制">
+    <div class="bar">
+      <div class="controls">
+        <label>场景 <select id="scenario" disabled></select></label>
+        <label>工具 <select id="tool" disabled></select></label>
+        <label>试验 <select id="trial" disabled></select></label>
+      </div>
+      <div class="controls">
+        <button id="overview" disabled>全景</button><button id="detail" disabled>工具近景</button>
+        <label id="cabinet-control" hidden><input id="cabinet" type="checkbox" checked>显示柜体与抽屉</label>
+      </div>
+    </div>
+    <div id="stage">
+    <div id="view">
+      <canvas id="canvas" aria-label="可旋转与缩放的 3D 仿真场景"></canvas>
+      <div id="status" role="status">正在加载内嵌仿真数据…</div>
+    </div>
+    <figure id="perception" hidden>
+      <div class="image"><img id="sensor" width="640" style="height:auto" alt="抓取决策使用的俯视 RGB 原图">
+        <svg id="boxes" viewBox="0 0 640 480" aria-label="检测框"></svg></div>
+      <figcaption>决策时的相机画面（不随回放更新） · 青色为选中框，橙色为其他检测。<span id="decision"></span></figcaption>
+    </figure></div>
+    <div class="footer">
+      <div class="controls">
+        <button id="play" disabled>播放</button><button id="end" disabled>跳到终点</button>
+        <output id="readout" for="frame"></output>
+      </div>
+      <label class="timeline" for="frame">仿真时间轴 <input id="frame" type="range" min="0" max="0" value="0" disabled></label>
+      <p id="result"></p><dl id="metrics" class="muted"></dl>
+      <p class="muted">拖动旋转 · 滚轮缩放。回放使用 MuJoCo 记录的姿态；机械臂外形为简化显示，夹爪手指与载荷使用原模型几何。</p>
+    </div>
+  </section>
+  <details class="muted"><summary>定位回放与模型许可</summary>
+    <p>可在文件名后加 <code>?tool=pen&amp;scenario=table&amp;at=last</code> 定位回放；也可用 <code>trial</code> 指定试验序号，<code>at</code> 选择首帧（<code>first</code>）、终点（<code>last</code>）或已录制的阶段代号（如 <code>pinch</code>）。</p>
+    <p>杂物桌面：<code>?clip=0&amp;at=hold</code> 按导出顺序（从 0 起）选试验；也可用 <code>?level=…&amp;target=…&amp;trial=种子&amp;frame=帧号</code>。回放默认暂停。</p>
+    <pre><!-- MODEL LICENSE --></pre>
+  </details>
+</main>
+<script id="archive" type="application/octet-stream"><!-- ARCHIVE --></script>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const scenarioText = {table:'桌面', drawer:'抽屉'};
+const phases = {
+  initial:'初始姿态', settle:'静置', approach:'接近', engage:'就位', pull:'拉开', release:'松开',
+  open_end:'开程结束', pregrasp:'抓取准备', descend:'下探', pinch:'夹紧', lift:'抬升', extract:'越前板撤出', hold:'保持',
+  handover:'交接', deliver:'交付', retreat:'撤离', close:'关抽屉', close_end:'关程结束', failure:'中止', finished:'完成',
+};
+const failures = {
+  fit:'尺寸不适配', grasp:'抓取失败', slip:'滑脱', collision:'碰撞', width:'夹持宽度不适配',
+  reach:'不可达', open:'开抽屉失败', handover:'交接失败', unstable:'不稳定', close:'关抽屉失败',
+};
+const metrics = {
+  lift_mm:['抬升量',' mm'], hold_s:['保持时间',' s'], handover_error_mm:['交接位置误差',' mm'],
+  max_unexpected_mm:['非预期穿入峰值',' mm'], pulled_mm:['抽屉拉出',' mm'], closed_mm:['关程余量',' mm'],
+  max_force_n:['执行器力峰值',' N'], max_command_width_mm:['最大指令开度',' mm'],
+};
+const bytes = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
+const floats = text => new Float32Array(bytes(text).buffer);
+const indices = text => new Uint32Array(bytes(text).buffer);
+const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+
+function primitive(kind, [a,b,c]) {
+  if (kind === 'plane') return [[-a,-b,0,a,-b,0,a,b,0,-a,b,0],[0,1,2,0,2,3]];
+  if (kind === 'box') return [
+    [-a,-b,-c,a,-b,-c,a,b,-c,-a,b,-c,-a,-b,c,a,-b,c,a,b,c,-a,b,c],
+    [0,2,1,0,3,2,4,5,6,4,6,7,0,1,5,0,5,4,1,2,6,1,6,5,2,3,7,2,7,6,3,0,4,3,4,7],
+  ];
+  const verts = [], faces = [], sides = 20;
+  const profile = [];
+  let ry = a;
+  if (kind === 'cylinder') {
+    profile.push([0,-b], [1,-b], [1,b], [0,b]);
+  } else if (kind === 'capsule') {
+    for (const sign of [-1,1]) for (let i=0; i<=6; i++) {
+      const angle = (i / 6 + (sign < 0 ? -1 : 0)) * Math.PI / 2;
+      profile.push([Math.cos(angle), sign*b + a*Math.sin(angle)]);
+    }
+  } else {
+    if (kind === 'ellipsoid') ry = b;
+    for (let i=0; i<=12; i++) {
+      const angle = (i / 12 - 0.5) * Math.PI;
+      profile.push([Math.cos(angle), (kind === 'ellipsoid' ? c : a) * Math.sin(angle)]);
+    }
+  }
+  for (const [r,z] of profile) for (let j=0; j<sides; j++) {
+    const angle = j * 2*Math.PI / sides;
+    verts.push(a*r*Math.cos(angle), ry*r*Math.sin(angle), z);
+  }
+  for (let i=0; i+1<profile.length; i++) for (let j=0; j<sides; j++) {
+    const x = i*sides+j, y = i*sides+(j+1)%sides;
+    faces.push(x, y, y+sides, x, y+sides, x+sides);
+  }
+  return [verts, faces];
+}
+
+function renderer(canvas, atlas) {
+  const gl = canvas.getContext('webgl2', {antialias:true, alpha:false});
+  if (!gl) throw new Error('当前浏览器未启用 WebGL 2，仍可查看试验结论和时间轴。');
+  const vertex = `#version 300 es
+  layout(location=0) in vec3 point;
+  uniform vec3 bodyPos, geomPos, eye, right, up, forward;
+  uniform vec4 bodyRot, geomRot;
+  uniform vec2 zoom;
+  out vec3 world;
+  vec3 rotate(vec4 q, vec3 p) { return p + 2.0 * cross(q.yzw, cross(q.yzw,p) + q.x*p); }
+  void main() {
+    world = bodyPos + rotate(bodyRot, geomPos + rotate(geomRot, point));
+    vec3 d = world - eye;
+    float z = dot(forward,d);
+    // Near = 0.005 m, far = 8 m. MuJoCo and the viewer are both Z-up.
+    gl_Position = vec4(zoom*vec2(dot(right,d),dot(up,d)), 1.001251*z-0.010006, z);
+  }`;
+  const fragment = `#version 300 es
+  precision highp float;
+  uniform vec4 color;
+  in vec3 world;
+  out vec4 pixel;
+  void main() {
+    vec3 n = normalize(cross(dFdx(world),dFdy(world)));
+    float lambert = max(0.0, dot(n, normalize(vec3(-0.8,0.4,1.5))));
+    pixel = vec4(color.rgb * (0.55 + 0.45*lambert), color.a);
+  }`;
+  function shader(type, source) {
+    const code = gl.createShader(type);
+    gl.shaderSource(code, source);
+    gl.compileShader(code);
+    if (!gl.getShaderParameter(code, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(code));
+    return code;
+  }
+  const program = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER,vertex],[gl.FRAGMENT_SHADER,fragment]]) {
+    const code = shader(type,source);
+    gl.attachShader(program,code);
+    gl.deleteShader(code);
+  }
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program);
+  const names = ['bodyPos','bodyRot','geomPos','geomRot','color','eye','right','up','forward','zoom'];
+  const loc = Object.fromEntries(names.map(name => [name,gl.getUniformLocation(program,name)]));
+  gl.enable(gl.DEPTH_TEST);
+  gl.enable(gl.CULL_FACE);
+  // With the camera looking down positive clip Z in this projection, the right/up axes give CCW fronts.
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.clearColor(.106,.169,.216,1);
+  const buffers = new Map();
+  function buffer(geom) {
+    const key = geom.kind === 'mesh' ? `mesh:${geom.mesh}` : `${geom.kind}:${geom.size}`;
+    if (buffers.has(key)) return buffers.get(key);
+    const [verts, faces] = geom.kind === 'mesh'
+      ? [floats(atlas[geom.mesh][0]), indices(atlas[geom.mesh][1])]
+      : primitive(geom.kind, geom.size).map((arr,i) => i ? new Uint32Array(arr) : new Float32Array(arr));
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER,verts,gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0,3,gl.FLOAT,false,0,0);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,gl.createBuffer());
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,faces,gl.STATIC_DRAW);
+    const result = {vao,count:faces.length};
+    buffers.set(key,result);
+    return result;
+  }
+  let scene = [];
+  function load(clip) {
+    scene = clip.bodies.flatMap((body,i) => body.geoms.map(geom => {
+      const rgba = geom.rgba.map(v => v / 255);
+      if (geom.group === 'arm' && geom.kind === 'mesh') {
+        rgba.splice(0,3,...(geom.name.startsWith('gripper') ? [.38,.48,.55] : [.56,.64,.70]));
+      }
+      return {...geom, i, buffer:buffer(geom), color:rgba, local:new Float32Array(geom.pose)};
+    }));
+  }
+  function draw(poses, camera, cabinetVisible) {
+    const ratio = Math.min(devicePixelRatio,2);
+    const width = Math.max(1,Math.round(canvas.clientWidth*ratio));
+    const height = Math.max(1,Math.round(canvas.clientHeight*ratio));
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    gl.viewport(0,0,width,height);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const {az,elv,distance,target} = camera;
+    const s = Math.sin(az), c = Math.cos(az), v = Math.sin(elv), h = Math.cos(elv);
+    const forward = [-h*c,-h*s,-v];
+    gl.uniform3f(loc.eye,target[0]-distance*forward[0],target[1]-distance*forward[1],target[2]-distance*forward[2]);
+    gl.uniform3f(loc.right,-s,c,0);
+    gl.uniform3f(loc.up,-v*c,-v*s,h);
+    gl.uniform3fv(loc.forward,forward);
+    const zoom = 1 / Math.tan(18 * Math.PI/180);
+    gl.uniform2f(loc.zoom,zoom*height/width,zoom);
+    function paint(obj, body) {
+      gl.uniform3fv(loc.bodyPos,body,0,3);
+      gl.uniform4fv(loc.bodyRot,body,3,4);
+      gl.uniform3fv(loc.geomPos,obj.local,0,3);
+      gl.uniform4fv(loc.geomRot,obj.local,3,4);
+      gl.uniform4fv(loc.color,obj.color);
+      gl.bindVertexArray(obj.buffer.vao);
+      gl.drawElements(gl.TRIANGLES,obj.buffer.count,gl.UNSIGNED_INT,0);
+    }
+    const translucent = [];
+    for (const obj of scene) {
+      if (!cabinetVisible && (obj.group === 'cabinet' || obj.group === 'drawer')) continue;
+      const body = poses[obj.i];
+      if (obj.color[3] === 1) paint(obj,body);
+      else {
+        // The translucent drawer bodies slide without rotating. Draw their exterior faces back to front.
+        const [x,y,z] = obj.local;
+        const depth = (body[0]+x)*forward[0] + (body[1]+y)*forward[1] + (body[2]+z)*forward[2];
+        translucent.push({obj,body,depth});
+      }
+    }
+    gl.enable(gl.BLEND);
+    gl.depthMask(false);
+    translucent.sort((a,b) => b.depth-a.depth);
+    for (const {obj,body} of translucent) paint(obj,body);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+  }
+  return {load,draw};
+}
+
+function showCamera(clip) {
+  const hasCamera = Boolean(clip.camera_png);
+  el('perception').hidden = !hasCamera;
+  el('stage').classList.toggle('with-camera',hasCamera);
+  if (!hasCamera) return Promise.resolve();
+  const img = el('sensor'), overlay = el('boxes');
+  img.src = `data:image/png;base64,${clip.camera_png}`;
+  overlay.replaceChildren();
+  function svg(tag,attrs) {
+    const node = document.createElementNS(overlay.namespaceURI,tag);
+    for (const [key,value] of Object.entries(attrs)) node.setAttribute(key,value);
+    overlay.append(node);
+    return node;
+  }
+  const detections = clip.detections;
+  for (const d of detections) {
+    const [x1,y1,x2,y2] = d.bbox, color = d.selected ? '#48ffe1' : '#ffae4d';
+    svg('rect',{x:x1,y:y1,width:x2-x1,height:y2-y1,fill:'none',stroke:color,'stroke-width':d.selected ? 4 : 2});
+    const text = svg('text',{x:clamp(x1,2,510),y:clamp(y1-4,17,478),fill:color,stroke:'#142028',
+      'stroke-width':3,'paint-order':'stroke','font-family':'sans-serif','font-size':15});
+    text.textContent = Number.isFinite(d.score) ? `${d.label} ${Math.round(100*d.score)}%` : d.label;
+  }
+  el('decision').textContent = detections.length ? ` 共 ${detections.length} 个检测。` : ' 未检测到物体。';
+  return img.decode();
+}
+
+async function main() {
+  const stream = new Blob([bytes(el('archive').textContent)]).stream().pipeThrough(new DecompressionStream('gzip'));
+  const {clips,meshes} = await new Response(stream).json();
+  if (!clips.length) throw new Error('没有可回放的试验。');
+  const canvas = el('canvas'), status = el('status'), slider = el('frame');
+  const scenario = el('scenario'), tool = el('tool'), trial = el('trial');
+  const cabinet = el('cabinet'), play = el('play');
+  const overview = el('overview'), detail = el('detail'), end = el('end');
+  let view;
+  try {
+    view = renderer(canvas,meshes);
+    status.textContent = '';
+  } catch (err) {
+    status.textContent = err.message;
+    console.error(err);
+  }
+  let clip, motion, poses, stride, index, payload, animation = 0, closeUp = false;
+  const camera = {az:0,elv:0,distance:1,target:[0,0,0]};
+  function render() {
+    if (!clip || !view) return;
+    if (closeUp) camera.target = poses[payload];
+    view.draw(poses,camera,cabinet.checked);
+  }
+  function cameraView(near) {
+    closeUp = near;
+    const drawer = clip.scenario === 'drawer';
+    camera.az = drawer ? 2.27 : 1.03;
+    camera.elv = near ? .88 : .69;
+    camera.distance = near ? .36 : 1.46;
+    camera.target = drawer ? [.28,.02,.15] : [.20,0,.13];
+    render();
+  }
+  function stop() {
+    cancelAnimationFrame(animation);
+    animation = 0;
+    play.textContent = '播放';
+  }
+  function show(frame) {
+    index = frame;
+    slider.value = frame;
+    for (let i=0; i<clip.moving.length; i++) {
+      const offset = frame*stride+i*7;
+      poses[clip.moving[i]] = motion.subarray(offset,offset+7);
+    }
+    const [time,phase] = clip.frames[frame];
+    const text = `${time.toFixed(2)} / ${clip.frames.at(-1)[0].toFixed(2)} 秒 · ${phases[phase] ?? phase}`
+      + (clip.frames.length === 1 ? ' · 单帧（未记录运动）' : '');
+    el('readout').textContent = text;
+    slider.setAttribute('aria-valuetext',text);
+    render();
+  }
+  function start() {
+    if (animation) return stop();
+    if (index === clip.frames.length-1) show(0);
+    const startAt = performance.now()-1000*clip.frames[index][0];
+    function tick(now) {
+      let next = index;
+      while (next+1 < clip.frames.length && 1000*clip.frames[next+1][0] <= now-startAt) next++;
+      if (next !== index) show(next);
+      if (index === clip.frames.length-1) stop();
+      else animation = requestAnimationFrame(tick);
+    }
+    play.textContent = '暂停';
+    animation = requestAnimationFrame(tick);
+  }
+  function opts(select, entries, initial) {
+    select.replaceChildren(...entries.map(([value,label]) => new Option(label,value)));
+    if (entries.some(([value]) => String(value) === initial)) select.value = initial;
+  }
+  function load(requestedFrame) {
+    stop();
+    clip = clips.find(c => c.scenario === scenario.value && c.tool === tool.value && String(c.trial) === trial.value);
+    document.documentElement.dataset.replayReady = 'false';
+    const loaded = clip;
+    const imageReady = showCamera(clip);
+    motion = clip.motion_scales
+      ? Float32Array.from(new Int16Array(bytes(clip.motion).buffer),(v,i) => v*clip.motion_scales[i%7])
+      : floats(clip.motion);
+    stride = clip.moving.length*7;
+    poses = clip.bodies.map(b => new Float32Array(b.pose));
+    payload = clip.bodies.findIndex(b => b.geoms.some(g => g.group === 'payload'));
+    view?.load(clip);
+    el('cabinet-control').hidden = clip.scenario !== 'drawer';
+    slider.max = clip.frames.length-1;
+    slider.disabled = play.disabled = end.disabled = clip.frames.length === 1;
+    overview.disabled = detail.disabled = !view;
+    const result = el('result');
+    result.dataset.success = clip.success;
+    const failure = failures[clip.failure_code] ?? clip.failure_code;
+    const verdict = clip.success ? '通过' : failure ? `未通过（${failure}）` : '未通过';
+    const sceneLabel = clip.camera_png ? `${clip.scenario} · seed ${clip.trial}` : `${scenarioText[clip.scenario]}第 ${clip.trial} 次`;
+    result.textContent = `${clip.tool_name} · ${sceneLabel}：${verdict}`
+      + `${clip.reason ? ` — ${clip.reason}` : ''} · MuJoCo ${clip.mujoco}`;
+    const dl = el('metrics');
+    dl.replaceChildren();
+    for (const [key,value] of Object.entries(clip.metrics ?? {})) {
+      if (value == null || typeof value === 'object') continue;
+      const [name,unit] = metrics[key] ?? [key,''];
+      const item = document.createElement('div');
+      const dt = document.createElement('dt'), dd = document.createElement('dd');
+      dt.textContent = `${name}：`;
+      dd.textContent = (typeof value === 'number' ? Number(value.toFixed(3)) : value) + unit;
+      item.append(dt,dd);
+      dl.append(item);
+    }
+    const requested = requestedFrame === 'last' ? clip.frames.length-1
+      : /^\d+$/.test(requestedFrame) ? Math.min(Number(requestedFrame),clip.frames.length-1)
+      : clip.frames.findIndex(([,phase]) => phase === requestedFrame);
+    show(Math.max(0,requested));
+    cameraView(false);
+    imageReady.then(() => {
+      if (loaded === clip) document.documentElement.dataset.replayReady = view ? 'true' : 'no-webgl';
+    }).catch(err => { if (loaded === clip) status.textContent = `无法加载相机画面：${err.message}`; });
+  }
+  function chooseTrial(trialNumber, at) {
+    opts(trial,clips.filter(c => c.scenario === scenario.value && c.tool === tool.value)
+      .sort((a,b) => a.trial-b.trial).map(c => [c.trial,c.camera_png ? `seed ${c.trial}` : `第 ${c.trial} 次`]),trialNumber);
+    load(at);
+  }
+  function chooseTool(toolName, trialNumber, at) {
+    opts(tool,[...new Map(clips.filter(c => c.scenario === scenario.value).map(c => [c.tool,c.tool_name]))],toolName);
+    chooseTrial(trialNumber,at);
+  }
+  const query = new URLSearchParams(location.search);
+  const selected = query.has('clip') ? clips[Number(query.get('clip'))] : null;
+  opts(scenario,[...new Set(clips.map(c => c.scenario))].map(s => [s,scenarioText[s] ?? s]),
+    selected?.scenario ?? query.get('level') ?? query.get('scenario'));
+  chooseTool(selected?.tool ?? query.get('target') ?? query.get('tool'),
+    selected ? String(selected.trial) : query.get('trial'),query.get('frame') ?? query.get('at'));
+  if (clip.camera_png) document.querySelector('header .muted').textContent = 'DDC 2026 · 杂物桌面视觉抓取';
+  scenario.disabled = tool.disabled = trial.disabled = false;
+  scenario.addEventListener('change',() => chooseTool(tool.value));
+  tool.addEventListener('change',() => chooseTrial());
+  trial.addEventListener('change',() => load());
+  cabinet.addEventListener('change',render);
+  play.addEventListener('click',start);
+  overview.addEventListener('click',() => cameraView(false));
+  detail.addEventListener('click',() => cameraView(true));
+  end.addEventListener('click',() => { stop(); show(clip.frames.length-1); });
+  slider.addEventListener('input',() => { stop(); show(slider.valueAsNumber); });
+  let drag;
+  canvas.addEventListener('pointerdown',e => {
+    if (drag || e.button !== 0) return;
+    canvas.setPointerCapture(e.pointerId);
+    drag = {id:e.pointerId,x:e.clientX,y:e.clientY};
+  });
+  canvas.addEventListener('pointermove',e => {
+    if (e.pointerId !== drag?.id) return;
+    camera.az -= (e.clientX-drag.x)*.008;
+    camera.elv = clamp(camera.elv+(e.clientY-drag.y)*.008,-1.47,1.47);
+    drag.x = e.clientX;
+    drag.y = e.clientY;
+    render();
+  });
+  canvas.addEventListener('lostpointercapture',e => { if (e.pointerId === drag?.id) drag = null; });
+  canvas.addEventListener('wheel',e => {
+    e.preventDefault();
+    const pixels = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? canvas.clientHeight : 1);
+    camera.distance = clamp(camera.distance*Math.exp(.001*pixels),.075,4);
+    render();
+  },{passive:false});
+  new ResizeObserver(render).observe(canvas);
+}
+
+main().catch(err => {
+  el('status').textContent = `无法加载回放：${err.message}`;
+  console.error(err);
+});
+</script>
+</body>
+</html>

@@ -1,8 +1,9 @@
 """Run the workbench assistant.
 
-    python -m ddc.assistant --backend sim -c "红色方块在哪？指给我看" -c "把它递给我"   # scripted
-    python -m ddc.assistant --backend sim --text                                       # type commands
-    python -m ddc.assistant --backend real --voice --tts                                # always listening
+    python -m ddc.assistant --backend sim -c "红色方块在哪？指给我看" -c "把它递给我"
+    python -m ddc.assistant --backend sim --scene tools --detector vlm -c "找黄色尖嘴钳"
+    python -m ddc.assistant --backend sim --text
+    python -m ddc.assistant --backend real --voice --tts
     python -m ddc.assistant --backend real --voice --wake 小臂 --tts                     # only "小臂 ..." sentences
     python -m ddc.assistant --backend real --ptt --tts                                  # push-to-talk
 
@@ -176,6 +177,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", choices=["sim", "real"], default="sim")
     ap.add_argument("--detector", choices=["vlm", "color"], default="vlm")
+    ap.add_argument("--scene", choices=["default", "tools"], default="default", help="sim tabletop: default blocks or detailed 2026-11-27 tools")
     ap.add_argument("-c", "--command", action="append", default=[], help="utterance to run (repeatable)")
     ap.add_argument("-w", "--wav", action="append", default=[], type=Path, help="16 kHz mono WAV to transcribe as a command")
     mode = ap.add_mutually_exclusive_group()
@@ -198,7 +200,7 @@ def main(argv=None) -> int:
         if "hand_over" not in arm_poses and any("pick" in actions for actions in drawer_routines.values()):
             raise SystemExit(f"real drawer pick requires a taught hand_over pose in {poses.DEFAULT_PATH}")
 
-    rig = open_rig(args.backend, drawers=args.drawers)
+    rig = open_rig(args.backend, drawers=args.drawers, scene=args.scene)
     recorder = listener = None
     try:
         if args.record and rig.world is not None:
