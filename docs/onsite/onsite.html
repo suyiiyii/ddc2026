@@ -167,6 +167,7 @@ footer{border-top:1px solid var(--line);margin-top:30px;padding:14px 16px;color:
 <li>按 <code>onsite/pdf/pull_tab_template_a4.pdf</code> 裁、折、贴拉片：座面贴在<strong>前板中部</strong>（水平居中线），座面上缘距前板顶约 23 mm、下缘距前板底约 1 mm（对应仿真 1–17 mm 区段）；竖鳍朝外，鳍面竖直、法线朝左右，紫色面朝两侧。</li>
 <li>胶带压实 30 s，手拉竖鳍 3 次确认不脱。</li>
 </ol>
+<p><strong>材料以 <code>packing.md</code> 为准</strong>：竖鳍和悬臂用 3 mm 灰板；300 g 卡纸一层只有 0.3–0.4 mm，PDF 第 1 页写的「叠 2–3 层」到不了 3 mm——<strong>PDF 上的材料说明以本清单（本条 + <code>packing.md</code>）为准</strong>，座面可以用 300 g 卡纸。</p>
 <p><strong>通过标准</strong>：竖鳍左右各 20 mm 内无遮挡；手拉不脱；拉片不与上一格抽屉下沿干涉（目视 1 mm 以上间隙）。
 <strong>失败</strong>：粘不牢 → 换更宽的胶带或加扎带；位置偏 → 撕下重贴，<strong>不要</strong>靠夹爪去补偿（SU-117：横向成功区只有 0…+2 mm）。
 <strong>出处</strong>：<code>docs/drawers.md</code>「SU-117：可移除拉片」；SU-112 方案 B（斜片侧边 10–12 mm 小码 + 短编号）；打印说明见三份 PDF 的第 1 页。</p>
@@ -188,17 +189,44 @@ python3 -m ddc.selfcheck --only calib
 python3 -m ddc.poses record hand_over --backend real     # 交接位必录，缺它真机拒绝交接
 python3 -m ddc.poses list --backend real
 </code></pre>
-<p><code>add-key</code> <strong>一次只记一帧</strong>：每次调用读当前关节，第一次必须站在 <code>ready</code>，之后每摆一个工作帧调一次，最后回到 <code>ready</code> 再调一次，才会打印 <code>saved N keyframes (ready → ready)</code> 并写进 <code>calib/drawers-taught.json</code>；中途停下只会打印 <code>staged … finish at ready to save</code>，不会保存。</p>
-<pre><code class="language-bash"># 以 r1c1 open 为例：站在 ready 调一次 → 拖到夹住竖鳍的工作帧调一次 → 拉到位的帧调一次 → 回 ready 再调一次
-python3 -m ddc.drawers add-key r1c1 open  --grip 0.03 --backend real
-python3 -m ddc.drawers add-key r1c1 close --grip 0.03 --backend real
-# 取物帧同样录：ready → 格上方 → 下探夹取 → 抬起 → ready
-python3 -m ddc.drawers add-key r1c1 pick  --grip 0.03 --backend real
+<p><code>add-key</code> <strong>一次只记一帧</strong>：每次调用读当前关节和这一帧的夹爪宽度 <code>--grip</code>（米），第一次必须站在 <code>ready</code>，之后每摆一个工作帧调一次，最后回到 <code>ready</code> 再调一次，才会打印 <code>saved N keyframes (ready → ready)</code> 并写进 <code>calib/drawers-taught.json</code>；中途只会打印 <code>staged … finish at ready to save</code>。</p>
+<p><strong><code>--grip</code> 是每帧各自的夹爪宽度，全程写同一个值就等于夹爪一直不动</strong>（回放时只有相邻两帧宽度不同才会动夹爪，<code>src/ddc/drawers.py</code> 的 <code>play_keys</code>）。规则：</p>
+<ul>
+<li>接近、撤离帧写<strong>张开值</strong>；</li>
+<li>到了夹取位，在同一姿态再调一次、写 <code>--grip 0</code> 合爪；</li>
+<li>回放顺序就是记录顺序。</li>
+</ul>
+<p><strong><code>r1c1 open</code> 的帧顺序</strong>（张开值取 0.018，对应仿真 <code>drawer_plan.py</code> 的接近宽度；拉片竖鳍只有 3 mm 厚）：</p>
+<pre><code class="language-bash"># 1) ready（首帧必须在 ready）
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+# 2) 拖到夹住竖鳍的姿态
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+# 3) 同一姿态再调一次，合爪
+python3 -m ddc.drawers add-key r1c1 open --grip 0     --backend real
+# 4) 拖到抽屉拉开到位的姿态
+python3 -m ddc.drawers add-key r1c1 open --grip 0     --backend real
+# 5) 同一姿态松开（撤离前必须先松）
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+# 6) 回 ready 再调一次：这一帧才会保存
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+</code></pre>
+<p><code>close</code> 同理（首帧仍在 <code>ready</code>，接近时张开 0.018，到推点位合到 0，推出后松开，最后回 <code>ready</code>）。</p>
+<p><strong><code>pick</code> 的前提</strong>：录之前抽屉要先拉开（<code>run r1c1 open --confirm-start</code>），方块放在每次一样的示教位置（<code>src/ddc/drawers.py</code> 的 <code>DrawerSkills.pick</code> 假设物品在固定点）。顺序：<code>open</code> → <code>pick</code> → <code>close</code>，不要按「open → close → pick」录。方块 30 mm，张开值用 0.06（= 方块宽 + 0.03）。</p>
+<pre><code class="language-bash">python3 -m ddc.drawers add-key r1c1 pick --grip 0.06 --backend real   # ready
+python3 -m ddc.drawers add-key r1c1 pick --grip 0.06 --backend real   # 格上方
+python3 -m ddc.drawers add-key r1c1 pick --grip 0.06 --backend real   # 下探到夹取位
+python3 -m ddc.drawers add-key r1c1 pick --grip 0    --backend real   # 同一姿态合爪
+python3 -m ddc.drawers add-key r1c1 pick --grip 0    --backend real   # 抬起
+python3 -m ddc.drawers add-key r1c1 pick --grip 0    --backend real   # 回 ready，保存
+</code></pre>
+<p><strong>最后一帧必须用 <code>goto ready</code> 回位</strong>：<code>READY_TOLERANCE</code> 只有 0.015 rad，手拖回去基本对不上。退出拖动示教模式 → <code>python3 -m ddc.poses goto ready --backend real</code> → 再调一次 <code>add-key</code>（带上该动作最后一帧的 <code>--grip</code>）。</p>
+<p><strong>中断怎么办</strong>：staged 帧存在 <code>calib/drawers-taught.staging.json</code>，下一次 <code>add-key</code> 会<strong>接着往后面追加</strong>，旧残帧不会自动丢。中断后先清掉再重录：</p>
+<pre><code class="language-bash">python3 -m ddc.drawers clear r1c1 open --backend real   # 同时清正式文件和 staging
 </code></pre>
 <p>可以 <code>python3 -m ddc.poses goto hand_over --backend real</code> 逐个确认交接位可达，但<strong>跑完它会停在交接位、不在 <code>ready</code></strong>；下一步回放前必须先回 <code>ready</code>（第 8 步开头那条）。</p>
-<p><strong>通过标准</strong>：<code>calib/poses.json</code> 有 <code>ready</code> 和 <code>hand_over</code>；<code>calib/drawers-taught.json</code> 里 <code>r1c1</code> 有 <code>open</code>、<code>close</code>、<code>pick</code> 三组，每组首尾都接近 <code>ready</code>。
-<strong>失败</strong>：<code>the first keyframe must be at the taught ready pose</code> → 先 <code>goto ready</code> 或手动回位再开始；录了一半点中断，重新从 <code>ready</code> 开始录该动作（旧的 staged 帧不会自动保存）；<code>hand_over</code> 录不上 → 真机助手和 <code>poses goto hand_over</code> 都会拒绝，重录，不要用仿真默认值。
-<strong>出处</strong>：<code>docs/demo.md</code> 第 3 节第 4 步；<code>src/ddc/drawers.py</code> 的 <code>add-key</code> 分派；<code>docs/drawers.md</code>「软件入口」（真机只读 <code>calib/drawers-taught.json</code>）。</p>
+<p><strong>通过标准</strong>：<code>calib/poses.json</code> 有 <code>ready</code> 和 <code>hand_over</code>；<code>calib/drawers-taught.json</code> 里 <code>r1c1</code> 有 <code>open</code>、<code>close</code>、<code>pick</code> 三组，每组首尾都接近 <code>ready</code>，且每组里至少有一帧 <code>--grip 0</code>（合爪）。
+<strong>失败</strong>：<code>the first keyframe must be at the taught ready pose</code> → 先 <code>goto ready</code> 再开始；录到一半断了 → 先 <code>drawers clear r1c1 &lt;动作&gt; --backend real</code>，再从 <code>ready</code> 重录；<code>hand_over</code> 录不上 → 真机助手和 <code>poses goto hand_over</code> 都会拒绝，重录，不要用仿真默认值。
+<strong>出处</strong>：<code>docs/demo.md</code> 第 3 节第 4 步；<code>src/ddc/drawers.py</code> 的 <code>add-key</code> / <code>clear</code> / <code>play_keys</code>；<code>src/ddc/sim/drawer_plan.py</code> 的拉片张开/夹住宽度。</p>
 <h2>8. <code>r1c1</code> 空载、低速</h2>
 <p><code>open</code>/<code>close</code> 是两个独立动作，分两次跑：</p>
 <pre><code class="language-bash">python3 -m ddc.drawers run r1c1 open  --backend real --confirm-start
@@ -210,16 +238,25 @@ python3 -m ddc.drawers run r1c1 close --backend real --confirm-start
 <strong>出处</strong>：<code>docs/drawers.md</code>「软件入口」「真机放行条件」第 2 条。</p>
 <h2>9. <code>r1c1</code> 取物轨迹与带件整链</h2>
 <p>先单独验 <code>pick</code> 轨迹（缺 <code>pick</code> 时 <code>drawers run r1c1 pick</code> 会直接报 <code>missing keyframes for pick</code>，助手里的 <code>DrawerSkills.pick</code> 也会返回失败、不再夹取），再跑整链。</p>
-<pre><code class="language-bash"># 1) 单独回放取物轨迹（抽屉要先按上面 open 打开）
+<pre><code class="language-bash"># 1) 单独回放取物轨迹（抽屉要先按第 8 步 open 打开）
 python3 -m ddc.drawers run r1c1 pick --backend real --confirm-start
-# 2) 登记清单（put 只写清单文件，不会凭空生成方块）
+
+# 2) 复位：用手接住方块放回示教位置 → 关抽屉 → 确认三格闭合、夹爪是空的、臂在 ready
+python3 -m ddc.drawers run r1c1 close --backend real --confirm-start
+
+# 3) 清清单再登记（同一格重复 put 后 pick 要求该格正好一件，会直接失败）
+python3 -m ddc.drawers list
+python3 -m ddc.drawers where 红色方块
+python3 -m ddc.drawers take r1c1 红色方块     # 有重复登记时先清掉
 python3 -m ddc.drawers put r1c1 红色方块
-# 3) 整链：开 → 取 → 交接 → 关
+
+# 4) 整链：开 → 取 → 交接 → 关
 python3 -m ddc.assistant --backend real --drawers --confirm-drawer-start --detector color --text
 # 输入：把红色方块拿出来放到交接区
 </code></pre>
+<p>第 2 步不能省：单独回放 <code>pick</code> 之后臂回到 <code>ready</code> 但<strong>手里夹着方块、抽屉还开着</strong>；而第 4 步的助手按「三格闭合、夹爪空」启动（<code>--confirm-drawer-start</code> 就是这个前提），不复位的话 <code>open</code> 会先把方块掉在 ready 位置，再按关着的轨迹去够拉片，臂会撞抽屉。</p>
 <p><strong>通过标准</strong>：<code>pick</code> 回放后方块真的离开抽屉并被夹住（手拉住确认，<code>gripper_width() &gt; 3 mm</code> 才算夹住）；整链里方块越过前壁、落到交接区、抽屉关回到底。
-<strong>失败</strong>：夹不稳 → 只演示空载开关；交接点不合适 → 回第 7 步重录 <code>hand_over</code> 再来；关程碰方块 → 见 SU-119 的「抬高 35 mm 外侧入口」，本单不复制参数，按现场重示教；<code>pick</code> 回放报缺帧 → 回第 7 步补录。
+<strong>失败</strong>：夹不稳 → 只演示空载开关；交接点不合适 → 回第 7 步重录 <code>hand_over</code> 再来；关程碰方块 → 见 SU-119 的「抬高 35 mm 外侧入口」，本单不复制参数，按现场重示教；<code>pick</code> 回放报缺帧 → 回第 7 步补录；整链报清单不符 → 先 <code>drawers where</code> / <code>take</code> 清干净再 <code>put</code> 一次。
 <strong>出处</strong>：<code>docs/drawers.md</code>「SU-119」「软件入口」；<code>src/ddc/drawers.py</code> 的 <code>pick</code> 与 <code>run</code> 分派。</p>
 <h2>10. <code>r1c2</code>、<code>r1c3</code></h2>
 <p>重复第 5（贴标/贴片）、7（示教 ready 之外的 open/close/pick）、8（空载）、9（带件）四步，每格独立示教，不复用 <code>r1c1</code> 轨迹。
@@ -609,9 +646,9 @@ python3 -m ddc.assistant --backend real --voice --tts
 </tr>
 <tr>
 <td>☐</td>
-<td><code>onsite/measure.md</code> 打印件（含 30 mm 校验块）</td>
+<td><code>onsite/measure.md</code> 打印件</td>
 <td>2 份</td>
-<td>量尺记录、可写</td>
+<td>量尺记录、可写（本页不带校验块，30 mm 块在 <code>aruco_tags_a4.pdf</code> 第 2/3 页）</td>
 <td>本目录</td>
 </tr>
 <tr>
@@ -640,16 +677,23 @@ python3 -m ddc.assistant --backend real --voice --tts
 <tbody>
 <tr>
 <td>☐</td>
+<td>3 mm 灰板（A4）</td>
+<td>2 张</td>
+<td>竖鳍与悬臂本体（300 g 卡纸一层只有 0.3–0.4 mm，叠 3 层也到不了 3 mm）</td>
+<td>SU-117 尺寸 + 本单实测</td>
+</tr>
+<tr>
+<td>☐</td>
 <td>300 g 硬卡纸（A4）</td>
-<td>4 张</td>
-<td>拉片本体：座面/悬臂一层，竖鳍 2–3 层叠到 3 mm</td>
-<td>SU-117「材料建议：硬卡纸」</td>
+<td>2 张</td>
+<td>座面、衬垫（不再用叠层凑 3 mm）</td>
+<td>同上</td>
 </tr>
 <tr>
 <td>☐</td>
 <td>双面胶（可撕型）+ 透明胶</td>
 <td>各 1 卷</td>
-<td>座面粘前板、竖鳍叠层、可撕便于返工</td>
+<td>座面粘前板、竖鳍粘接、可撕便于返工</td>
 <td>SU-117 同上（可撕胶带）</td>
 </tr>
 <tr>
@@ -900,7 +944,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <ol>
 <li>三份 PDF 打印件在包里，并且<strong>打印时就已量过 30 mm</strong>（没量就现在量）。</li>
 <li>手机能离线打开 <code>onsite.html</code>（飞行模式试一次）。</li>
-<li>U 盘里有：代码 tag 的完整仓库、<code>recordings/</code> 备份视频、模型与权重。</li>
+<li>U 盘里有：代码 tag 的完整仓库、<code>backup/</code> 备份视频、模型与权重。</li>
 </ol></section><section id="print"><a class="back" href="#top">↑ 回到顶部</a><div class="card"><b>charuco_board_a4.pdf</b><div class="meta">2 页：说明 + 1:1 板面（150 × 210 mm，格边 30 mm）</div><p style="margin:6px 0 0">python3 -m ddc.calibrate board 的输出原样放置；打印后量一格 30.0 mm</p></div><div class="card"><b>aruco_tags_a4.pdf</b><div class="meta">3 页：说明 + 12 mm 版 12 枚 + 10 mm 版 12 枚</div><p style="margin:6px 0 0">字典 DICT_5X5_100，id 88–99；每枚旁印 r1c1·a 之类短编号</p></div><div class="card"><b>pull_tab_template_a4.pdf</b><div class="meta">3 页：说明 + 裁剪件与侧视 + 前板贴位图</div><p style="margin:6px 0 0">座面 28×16、悬臂 24×50、竖鳍 14×20×3；裁剪后先量再贴</p></div><p>打印设置：A4、单面、<b>缩放 100%（实际大小）</b>；不要选「适应页面」。每份 PDF 第 1 页都有 30 mm 方块和 100 mm 校验条，打印后先量再用。</p><p>三份 PDF 在仓库 <code>docs/onsite/pdf/</code> 下；手机离线看本页，打印件随身带。</p></section>
 </main>
 <footer>ddc2026 · docs/onsite/onsite.html · 内容与 docs/onsite/*.md 同源；尺寸均为视频估计值，现场先量再上真机。</footer>

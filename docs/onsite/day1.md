@@ -95,6 +95,8 @@ python3 -m ddc.selfcheck --only board,imports,can,arm,cameras,audio
 3. 按 `onsite/pdf/pull_tab_template_a4.pdf` 裁、折、贴拉片：座面贴在**前板中部**（水平居中线），座面上缘距前板顶约 23 mm、下缘距前板底约 1 mm（对应仿真 1–17 mm 区段）；竖鳍朝外，鳍面竖直、法线朝左右，紫色面朝两侧。
 4. 胶带压实 30 s，手拉竖鳍 3 次确认不脱。
 
+**材料以 `packing.md` 为准**：竖鳍和悬臂用 3 mm 灰板；300 g 卡纸一层只有 0.3–0.4 mm，PDF 第 1 页写的「叠 2–3 层」到不了 3 mm——**PDF 上的材料说明以本清单（本条 + `packing.md`）为准**，座面可以用 300 g 卡纸。
+
 **通过标准**：竖鳍左右各 20 mm 内无遮挡；手拉不脱；拉片不与上一格抽屉下沿干涉（目视 1 mm 以上间隙）。
 **失败**：粘不牢 → 换更宽的胶带或加扎带；位置偏 → 撕下重贴，**不要**靠夹爪去补偿（SU-117：横向成功区只有 0…+2 mm）。
 **出处**：`docs/drawers.md`「SU-117：可移除拉片」；SU-112 方案 B（斜片侧边 10–12 mm 小码 + 短编号）；打印说明见三份 PDF 的第 1 页。
@@ -126,21 +128,57 @@ python3 -m ddc.poses record hand_over --backend real     # 交接位必录，缺
 python3 -m ddc.poses list --backend real
 ```
 
-`add-key` **一次只记一帧**：每次调用读当前关节，第一次必须站在 `ready`，之后每摆一个工作帧调一次，最后回到 `ready` 再调一次，才会打印 `saved N keyframes (ready → ready)` 并写进 `calib/drawers-taught.json`；中途停下只会打印 `staged … finish at ready to save`，不会保存。
+`add-key` **一次只记一帧**：每次调用读当前关节和这一帧的夹爪宽度 `--grip`（米），第一次必须站在 `ready`，之后每摆一个工作帧调一次，最后回到 `ready` 再调一次，才会打印 `saved N keyframes (ready → ready)` 并写进 `calib/drawers-taught.json`；中途只会打印 `staged … finish at ready to save`。
+
+**`--grip` 是每帧各自的夹爪宽度，全程写同一个值就等于夹爪一直不动**（回放时只有相邻两帧宽度不同才会动夹爪，`src/ddc/drawers.py` 的 `play_keys`）。规则：
+
+- 接近、撤离帧写**张开值**；
+- 到了夹取位，在同一姿态再调一次、写 `--grip 0` 合爪；
+- 回放顺序就是记录顺序。
+
+**`r1c1 open` 的帧顺序**（张开值取 0.018，对应仿真 `drawer_plan.py` 的接近宽度；拉片竖鳍只有 3 mm 厚）：
 
 ```bash
-# 以 r1c1 open 为例：站在 ready 调一次 → 拖到夹住竖鳍的工作帧调一次 → 拉到位的帧调一次 → 回 ready 再调一次
-python3 -m ddc.drawers add-key r1c1 open  --grip 0.03 --backend real
-python3 -m ddc.drawers add-key r1c1 close --grip 0.03 --backend real
-# 取物帧同样录：ready → 格上方 → 下探夹取 → 抬起 → ready
-python3 -m ddc.drawers add-key r1c1 pick  --grip 0.03 --backend real
+# 1) ready（首帧必须在 ready）
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+# 2) 拖到夹住竖鳍的姿态
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+# 3) 同一姿态再调一次，合爪
+python3 -m ddc.drawers add-key r1c1 open --grip 0     --backend real
+# 4) 拖到抽屉拉开到位的姿态
+python3 -m ddc.drawers add-key r1c1 open --grip 0     --backend real
+# 5) 同一姿态松开（撤离前必须先松）
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+# 6) 回 ready 再调一次：这一帧才会保存
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+```
+
+`close` 同理（首帧仍在 `ready`，接近时张开 0.018，到推点位合到 0，推出后松开，最后回 `ready`）。
+
+**`pick` 的前提**：录之前抽屉要先拉开（`run r1c1 open --confirm-start`），方块放在每次一样的示教位置（`src/ddc/drawers.py` 的 `DrawerSkills.pick` 假设物品在固定点）。顺序：`open` → `pick` → `close`，不要按「open → close → pick」录。方块 30 mm，张开值用 0.06（= 方块宽 + 0.03）。
+
+```bash
+python3 -m ddc.drawers add-key r1c1 pick --grip 0.06 --backend real   # ready
+python3 -m ddc.drawers add-key r1c1 pick --grip 0.06 --backend real   # 格上方
+python3 -m ddc.drawers add-key r1c1 pick --grip 0.06 --backend real   # 下探到夹取位
+python3 -m ddc.drawers add-key r1c1 pick --grip 0    --backend real   # 同一姿态合爪
+python3 -m ddc.drawers add-key r1c1 pick --grip 0    --backend real   # 抬起
+python3 -m ddc.drawers add-key r1c1 pick --grip 0    --backend real   # 回 ready，保存
+```
+
+**最后一帧必须用 `goto ready` 回位**：`READY_TOLERANCE` 只有 0.015 rad，手拖回去基本对不上。退出拖动示教模式 → `python3 -m ddc.poses goto ready --backend real` → 再调一次 `add-key`（带上该动作最后一帧的 `--grip`）。
+
+**中断怎么办**：staged 帧存在 `calib/drawers-taught.staging.json`，下一次 `add-key` 会**接着往后面追加**，旧残帧不会自动丢。中断后先清掉再重录：
+
+```bash
+python3 -m ddc.drawers clear r1c1 open --backend real   # 同时清正式文件和 staging
 ```
 
 可以 `python3 -m ddc.poses goto hand_over --backend real` 逐个确认交接位可达，但**跑完它会停在交接位、不在 `ready`**；下一步回放前必须先回 `ready`（第 8 步开头那条）。
 
-**通过标准**：`calib/poses.json` 有 `ready` 和 `hand_over`；`calib/drawers-taught.json` 里 `r1c1` 有 `open`、`close`、`pick` 三组，每组首尾都接近 `ready`。
-**失败**：`the first keyframe must be at the taught ready pose` → 先 `goto ready` 或手动回位再开始；录了一半点中断，重新从 `ready` 开始录该动作（旧的 staged 帧不会自动保存）；`hand_over` 录不上 → 真机助手和 `poses goto hand_over` 都会拒绝，重录，不要用仿真默认值。
-**出处**：`docs/demo.md` 第 3 节第 4 步；`src/ddc/drawers.py` 的 `add-key` 分派；`docs/drawers.md`「软件入口」（真机只读 `calib/drawers-taught.json`）。
+**通过标准**：`calib/poses.json` 有 `ready` 和 `hand_over`；`calib/drawers-taught.json` 里 `r1c1` 有 `open`、`close`、`pick` 三组，每组首尾都接近 `ready`，且每组里至少有一帧 `--grip 0`（合爪）。
+**失败**：`the first keyframe must be at the taught ready pose` → 先 `goto ready` 再开始；录到一半断了 → 先 `drawers clear r1c1 <动作> --backend real`，再从 `ready` 重录；`hand_over` 录不上 → 真机助手和 `poses goto hand_over` 都会拒绝，重录，不要用仿真默认值。
+**出处**：`docs/demo.md` 第 3 节第 4 步；`src/ddc/drawers.py` 的 `add-key` / `clear` / `play_keys`；`src/ddc/sim/drawer_plan.py` 的拉片张开/夹住宽度。
 
 ## 8. `r1c1` 空载、低速
 
@@ -161,17 +199,27 @@ python3 -m ddc.drawers run r1c1 close --backend real --confirm-start
 先单独验 `pick` 轨迹（缺 `pick` 时 `drawers run r1c1 pick` 会直接报 `missing keyframes for pick`，助手里的 `DrawerSkills.pick` 也会返回失败、不再夹取），再跑整链。
 
 ```bash
-# 1) 单独回放取物轨迹（抽屉要先按上面 open 打开）
+# 1) 单独回放取物轨迹（抽屉要先按第 8 步 open 打开）
 python3 -m ddc.drawers run r1c1 pick --backend real --confirm-start
-# 2) 登记清单（put 只写清单文件，不会凭空生成方块）
+
+# 2) 复位：用手接住方块放回示教位置 → 关抽屉 → 确认三格闭合、夹爪是空的、臂在 ready
+python3 -m ddc.drawers run r1c1 close --backend real --confirm-start
+
+# 3) 清清单再登记（同一格重复 put 后 pick 要求该格正好一件，会直接失败）
+python3 -m ddc.drawers list
+python3 -m ddc.drawers where 红色方块
+python3 -m ddc.drawers take r1c1 红色方块     # 有重复登记时先清掉
 python3 -m ddc.drawers put r1c1 红色方块
-# 3) 整链：开 → 取 → 交接 → 关
+
+# 4) 整链：开 → 取 → 交接 → 关
 python3 -m ddc.assistant --backend real --drawers --confirm-drawer-start --detector color --text
 # 输入：把红色方块拿出来放到交接区
 ```
 
+第 2 步不能省：单独回放 `pick` 之后臂回到 `ready` 但**手里夹着方块、抽屉还开着**；而第 4 步的助手按「三格闭合、夹爪空」启动（`--confirm-drawer-start` 就是这个前提），不复位的话 `open` 会先把方块掉在 ready 位置，再按关着的轨迹去够拉片，臂会撞抽屉。
+
 **通过标准**：`pick` 回放后方块真的离开抽屉并被夹住（手拉住确认，`gripper_width() > 3 mm` 才算夹住）；整链里方块越过前壁、落到交接区、抽屉关回到底。
-**失败**：夹不稳 → 只演示空载开关；交接点不合适 → 回第 7 步重录 `hand_over` 再来；关程碰方块 → 见 SU-119 的「抬高 35 mm 外侧入口」，本单不复制参数，按现场重示教；`pick` 回放报缺帧 → 回第 7 步补录。
+**失败**：夹不稳 → 只演示空载开关；交接点不合适 → 回第 7 步重录 `hand_over` 再来；关程碰方块 → 见 SU-119 的「抬高 35 mm 外侧入口」，本单不复制参数，按现场重示教；`pick` 回放报缺帧 → 回第 7 步补录；整链报清单不符 → 先 `drawers where` / `take` 清干净再 `put` 一次。
 **出处**：`docs/drawers.md`「SU-119」「软件入口」；`src/ddc/drawers.py` 的 `pick` 与 `run` 分派。
 
 ## 10. `r1c2`、`r1c3`
