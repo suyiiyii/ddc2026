@@ -1,4 +1,10 @@
-vendor/
+/vendor/*
+!/vendor/alldayrec/
+# the fork's server must never bring its secrets or databases in (alldayrec keeps .env and live.db beside the code)
+/vendor/alldayrec/**/.env
+/vendor/alldayrec/**/*.db
+/vendor/alldayrec/**/*.db-*
+/vendor/alldayrec/**/*.ses
 .venv/
 __pycache__/
 *.pyc
