@@ -78,11 +78,11 @@ python -m ddc.assistant --backend sim --scene tools --detector vlm --record reco
 | 标定偏了（指偏 > 1 cm） | 夹爪悬停点明显偏离物体 | 重新标定（第 3 节第 3 步），约 5 分钟 |
 | 机械臂报错或乱动 | — | 说"停下"或按 Ctrl+C，或按急停按钮；说"恢复"继续。还不行就重新上电，再跑 `selfcheck` |
 | CAN 不通 | selfcheck 里 `can` 或 `arm` 一项 FAIL | `sudo bash vendor/pyAgxArm/pyAgxArm/scripts/linux/can_activate.sh can0 1000000`（需要 ethtool 和 can-utils），再检查 USB-CAN 线和 24V 电源 |
-| 全部不行 | — | 播放仿真录像 `recordings/agent/run.mp4`，配合讲解 |
+| 全部不行 | — | 播放现场离线仿真备份 `drawer-bottom-manual.mp4`，或用 `drawer-bottom-manual.html` 交互回放。两者均为同场三格；中格开、取及交接由机械臂完成，标注的关合段是模拟人工推关。历史录像 `recordings/agent/run.mp4` 为旧场景。 |
 
 ## 3. 现场上手顺序（12-05，对应计划 C15–C17）
 
-比赛箱 `r1c1` 的仿真依据：[原把手拉距与前板推关](drawers.md#比赛箱-r1c1上沿斜片把手与仿真夹法su-110--su-112)、[可移除拉片空载开关](drawers.md#su-117可移除拉片仅-r1c1-仿真)、[RGB-D 定位拉片与带方块推关](drawers.md#su-119用-rgb-d-对齐拉片绕开交接区再推关)。只有最后一项验证了新几何下该格的方块整链；不代表底排其余两格或真机通过。
+比赛箱现有 [SU-355 底排仿真与选点表](drawers.md#底排三格连续整链su-355)：名义 54° 下 r1c1、r1c3 分别通过，r1c2 默认机械臂推关有碰撞，三格备份用模拟人工关中格。仿真位姿不能给真机直接回放；当天必须逐格重教、低速验证后再用。
 
 1. **验设备（C15）**：`python3 -m ddc.selfcheck`。全部 PASS 后再往下走；它只读，不会让机械臂上使能。
    - 确认两台相机的序列号，按序列号设 `DDC_OVERHEAD_SERIAL`、`DDC_WRIST_SERIAL`

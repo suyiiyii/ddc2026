@@ -86,6 +86,62 @@ export PYTHONPATH=src
 
 桌面工具及 r1c1 带工具的夹取试验另见 [SU-121 桌面工具评估](tool-grasp-evaluation.md)；此处的 30 mm 方块结果不外推到工具。
 
+## 底排三格连续整链（SU-355）
+
+用比赛箱名义几何（闭合前板距底座 380 mm、斜片相对竖直前板 54°）。三个抽屉各装一片紫色可移除拉片，固定 RGB-D 相机按格定位，夹爪夹拉片竖鳍，不夹原斜片。每格各放一个 30 mm 方块：左红、中蓝、右黄。单格试验各自从新场景开始；连续试验共用同一个 MuJoCo 状态，已交接的方块不移走、不重置；前三格以外不执行动作。
+
+```bash
+export MUJOCO_GL=egl EGL_PLATFORM=surfaceless OPENBLAS_NUM_THREADS=1 LP_NUM_THREADS=2
+uv run python scripts/drawer_physics_check.py --bottom-tabs --json "$OUT/single.json"
+uv run python scripts/drawer_physics_check.py --bottom-tabs --continuous --json "$OUT/continuous.json"
+for angle in 39 54 69; do
+  uv run python scripts/drawer_physics_check.py --bottom-tabs --push-only --angle-deg "$angle" \
+    --json "$OUT/push-$angle.json"
+done
+PYTHONPATH=src "$VENV/bin/python" -B scripts/export_drawer_web.py bottom "$OUT" \
+  "$JS/node_modules" assets/sim/piper_x/LICENSE
+```
+
+坡度试验每次在新场景将一个空抽屉置于 100 mm 开度，随后由 MuJoCo 实际回放推关。这样开程无逆解不会遮蔽关程的结论；独立推关通过也不等于该坡度的整链通过。
+
+`OUT` 指向已建好的产物目录。最后一条命令还需上文列出的导出工具和 FFmpeg（`libx264`）；它从同一次连续回放生成 `drawer-bottom.mp4`、`drawer-bottom.html` 和 `replay-physics.json`，不把逐格独立回放剪接成连续通过。网页可单独打开，支持自由旋转、播放、拖动时间轴和跳到指定格；MP4 以两倍仿真速度播放，叠加仿真时间、格号、阶段和毫米读数。
+传 `--partial` 时只导出实际连续通过的前几格，文件名为 `drawer-partial.*`，不替作三格备份录像。
+
+如中格推关预检失败，用下列降级版。`--manual-r1c2` 保留机械臂开抽屉、取物和交接；机械臂空手回待命位后，MuJoCo 对中格滑轨施加外力表示人工推关，不重置场景、不使用机械臂推关，也不推算真实人手或操作力。加 `--middle-only` 可独立录制中格，输出 `drawer-r1c2-manual.*`；不加则输出同场连续的 `drawer-bottom-manual.*`。MP4 和网页都标注人工关段。
+
+```bash
+uv run python scripts/drawer_physics_check.py r1c2 --bottom-tabs --manual-r1c2 \
+  --json "$OUT/single-manual.json"
+uv run python scripts/drawer_physics_check.py --bottom-tabs --continuous --manual-r1c2 \
+  --json "$OUT/continuous-manual.json"
+PYTHONPATH=src "$VENV/bin/python" -B scripts/export_drawer_web.py bottom "$OUT" \
+  "$JS/node_modules" assets/sim/piper_x/LICENSE --manual-r1c2
+```
+
+`仿真参考，不能直接给真机回放.json` 为现场示教参考表，不是 `calib/` 的示教输入。按格列出待命、拉片夹取、方块夹取和交接位；仅机器人推关通过的格列推关夹爪位及对应的前板推点。关节角为六轴弧度，夹爪中心坐标为底座系 XYZ 毫米，旋转矩阵的列是夹爪坐标轴在底座系中的方向。**仿真参考，不能直接给真机回放。** 实物坡度、尺寸、摩擦、固定方式和净空待现场实量，真机仍须另做示教与低速验收。
+
+名义 54°，MuJoCo 3.17.0 单格复验：`r1c1`、`r1c3` 通过机械臂开、取、交接、关。`r1c2` 开程俯角为 45°；默认推关预检仍发现腕部会撞 `r2c1` 原斜片，全自动连续试验在中格停止。降级版单格和同场三格均跑通；三格结果如下（mm）：
+
+| 格子 | 拉出 | 方块越前墙最小净空 | 交接 XY 误差 | 关后余量 | 最大非预期穿入 | 关合方式 |
+|---|---:|---:|---:|---:|---:|---|
+| r1c1 | 97.81 | 12.38 | 8.94 | 0.97 | 0.044 | 机械臂 |
+| r1c2 | 97.77 | 10.73 | 8.65 | <0.01 | 0 | 人工（仿真） |
+| r1c3 | 98.02 | 13.58 | 8.78 | 0.10 | 0.056 | 机械臂 |
+
+仓库的 [示教参考表](仿真参考，不能直接给真机回放.json) 取自这次同场回放。最大非预期穿入低于原 1 mm 门槛，不代表全程零接触。
+
+### 现场量角后的推点选择（仿真参考）
+
+角度相对**竖直前板**测量。Y 偏移从该格中线量（以机械臂底座 +Y 为正），Z 偏移从前板底边量。这里只验证 39°、54°、69° 三档、空载和名义尺寸，不在三档之间插值或直接用作真机示教轨迹。
+
+| 实测坡度 | r1c1 | r1c2 | r1c3 |
+|---|---|---|---|
+| 39° | 不用：夹爪路线碰本格斜片 | 不用：夹爪路线碰本格斜片 | 不用：夹爪路线碰本格斜片 |
+| 54° | 参考 Y +49 mm、Z +12 mm；关后 0.94 mm | 不用：腕部碰上一排左格斜片 | 参考 Y −49 mm、Z +12 mm；关后 0.08 mm |
+| 69° | 不用：虽只余 0.94 mm，仍擦本格原斜片 | 不用：腕部碰上一排左格斜片 | 同 54° 推点，改走更外、更低的过渡点（底座 X 180、Z 75 mm）；关后 0.08 mm |
+
+右格改到远离邻格的一侧推前板，偏航／滚转改为 +60°／−15°，保留 50° 俯角和固定张口。69° 的低外侧过渡先让开上一排；不改滑轨、摩擦、碰撞体、力或验收门槛。表中“不用”或未实测坡度，先停止该格，量净空并另行低速重教，不沿用邻格、邻档或历史点位。
+
 ## 旧箱基线（仅保留作历史参考）
 
 **主演示：底排三格 `r1c1 → r1c2 → r1c3`。可选加分：第二排右格 `r2c3`，在底排三格完成后才考虑。** 第 1 行是最下面一行，第 1 列是从机械臂看过去的左边。箱子居中，箱口离底座中心 400 mm；每格只放一件轻、冷态、易夹物体。仿真用 30 mm 方块，底排开后方块位于箱口向机械臂方向约 70 mm 的示教点。参见[现场演示脚本](demo.md#1-主演示底排三格约-3-分钟)。

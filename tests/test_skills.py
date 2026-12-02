@@ -9,10 +9,11 @@ from ddc.skills import Skills
 
 
 @pytest.fixture
-def skills(world):
+def skills(world, tmp_path):
     world.settle(0.3)
     cam = world.cameras["overhead"]
-    return Skills(world.arm, cam, cam.true_pose(), ColorDetector(), wrist=world.cameras["wrist"], poses=poses.load("/nonexistent"))
+    return Skills(world.arm, cam, cam.true_pose(), ColorDetector(), wrist=world.cameras["wrist"],
+                  poses=poses.load(tmp_path / "poses.json"))
 
 
 OBJECTS = [("red_block", "red"), ("green_block", "green"), ("yellow_block", "yellow"), ("blue_cylinder", "blue")]

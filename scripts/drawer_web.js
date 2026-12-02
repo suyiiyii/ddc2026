@@ -14,6 +14,7 @@ const phases = {
   approach: '接近', engage: '尝试就位', pull: '尝试拉出', release: '卸载／退回',
   open_end: '开程结束', pick: '取物', handover: '交接', retreat: '交接后撤离／外侧接近',
   close: '推前板关程', close_end: '关程结束',
+  manual_close: '人工关抽屉（仿真）', manual_close_end: '人工关合结束（仿真）',
 };
 
 const mm = (m, digits = 0) => (1000 * m).toFixed(digits);
@@ -101,12 +102,14 @@ async function main() {
       const root = model.root = await loadModel(model.glb);
       delete model.glb;
       model.parts = Object.fromEntries(['cabinet', 'drawer', 'table'].map(name => [name, root.getObjectByName(name)]));
-      const handle = model.parts.drawer.getObjectByName('r1c1_handle');
-      handle.material.color.setHex(0x56b3ae);
-      handle.material.opacity = 0.64;
-      handle.material.depthWrite = false;
-      handle.add(new THREE.LineSegments(new THREE.EdgesGeometry(handle.geometry),
-        new THREE.LineBasicMaterial({ color: 0x389b99 })));
+      for (const id of Object.keys(model.cells ?? { r1c1: null })) {
+        const handle = model.parts.drawer.getObjectByName(`${id}_handle`);
+        handle.material.color.setHex(0x56b3ae);
+        handle.material.opacity = 0.64;
+        handle.material.depthWrite = false;
+        handle.add(new THREE.LineSegments(new THREE.EdgesGeometry(handle.geometry),
+          new THREE.LineBasicMaterial({ color: 0x389b99 })));
+      }
     } else {
       const { root, parts: sharedParts } = models.new;
       Object.assign(model, { root, parts: sharedParts });
@@ -139,8 +142,9 @@ async function main() {
   }
   function show(index) {
     slider.value = index;
-    const [time, phase, travel, drawerOffset, poses] = model.frames[index];
-    model.parts.drawer.position.fromArray(drawerOffset);
+    const [time, phase, travel, drawerOffset, poses, cell] = model.frames[index];
+    if (model.cells) model.sliders.forEach((drawer, i) => { drawer.position.x = drawerOffset[i]; });
+    else model.parts.drawer.position.fromArray(drawerOffset);
     model.moving.forEach((mesh, i) => {
       mesh.position.fromArray(poses[i]);
       mesh.quaternion.fromArray(poses[i], 3).normalize();
@@ -149,7 +153,7 @@ async function main() {
     const action = name === 'engage' && (model.opening === 'pinch' || model.opening === 'tab')
       ? '夹紧' : phases[name];
     const gaps = index === model.retreat ? model.retreat_clearance : null;
-    const text = `${time.toFixed(2)} s · ${action} · 滑轨位移 ${travel.toFixed(2)} mm`
+    const text = `${time.toFixed(2)} s · ${cell ? `${cell} · ` : ''}${action} · 滑轨位移 ${travel.toFixed(2)} mm`
       + (gaps ? ` · 撤离最小净空：方块 ${gaps.cube.mm.toFixed(2)} / 斜片 ${gaps.handle.mm.toFixed(2)} / 上一排 ${gaps.upper_row.mm.toFixed(2)} mm` : '');
     el('readout').textContent = text;
     slider.setAttribute('aria-valuetext', text);
@@ -179,6 +183,26 @@ async function main() {
     frame.add(guide);
     setVisibility();
     slider.max = model.frames.length - 1;
+    const jumps = el('cell-jumps');
+    jumps.replaceChildren();
+    jumps.hidden = !model.cells;
+    el('pinch').hidden = Boolean(model.cells);
+    if (model.cells) {
+      model.sliders = (model.drawer_ids ?? Object.keys(model.cells)).map(id => model.parts.drawer.getObjectByName(id));
+      for (const [id, { start }] of Object.entries(model.cells)) {
+        const button = document.createElement('button');
+        button.textContent = id;
+        button.addEventListener('click', () => jump(start));
+        jumps.append(button);
+      }
+      el('peak').hidden = el('retreat').hidden = true;
+      el('end').textContent = '回放终点';
+      el('result').textContent = `MuJoCo ${model.mujoco} · ${model.revision} · 拉出 / 关后余量：`
+        + Object.entries(model.cells).map(([id, { travel, residual, manual }]) =>
+          ` ${id}${manual ? '（人工关）' : ''} ${travel.toFixed(2)} / ${residual.toFixed(2)} mm`).join('；');
+      show(0);
+      return;
+    }
     el('pinch').disabled = model.pinch == null;
     el('pinch').textContent = { hook: '浅勾接触', tab: '拉片接触' }[model.opening] ?? '跳到夹紧';
     el('peak').hidden = model.peak == null;
@@ -208,11 +232,13 @@ async function main() {
       render();
       return;
     }
-    const [x, y, z] = model.target;
-    const currentX = x + model.frames[slider.valueAsNumber][3][0];
+    const [, , , drawerOffset, , cell = 'r1c1'] = model.frames[slider.valueAsNumber];
     const tabCloseUp = model.opening === 'tab';
-    orbit.target.set(currentX, z + 0.023, -y);
-    if (tabCloseUp) model.parts.drawer.getObjectByName('r1c1_tab_fin').getWorldPosition(orbit.target);
+    if (tabCloseUp) model.parts.drawer.getObjectByName(`${cell}_tab_fin`).getWorldPosition(orbit.target);
+    else {
+      const [x, y, z] = model.target;
+      orbit.target.set(x + drawerOffset[0], z + 0.023, -y);
+    }
     // The preset cameras use world axes; detail follows the moving tab.
     // View the protruding fin from outside the wrist's swept volume, not through the gripper.
     const offset = tabCloseUp ? new THREE.Vector3(-0.095, 0.08, -0.18)

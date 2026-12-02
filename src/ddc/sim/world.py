@@ -43,6 +43,9 @@ class SimWorld:
         """Called after every physics step (e.g. to sync an interactive viewer)."""
         self._step_hooks.append(fn)
 
+    def remove_step_hook(self, fn: Callable[[], None]) -> None:
+        self._step_hooks.remove(fn)
+
     def step(self, n: int = 1) -> None:
         for _ in range(n):
             mujoco.mj_step(self.model, self.data)

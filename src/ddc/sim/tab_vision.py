@@ -1,4 +1,4 @@
-"""Locate the r1c1 removable purple fin from one aligned, calibrated RGB-D frame."""
+"""Locate one drawer's removable purple fin from an aligned, calibrated RGB-D frame."""
 
 from __future__ import annotations
 
@@ -10,15 +10,16 @@ from ..geometry import transform_points
 from ..interfaces import RGBDFrame
 
 
-def locate_fin(frame: RGBDFrame, base_from_camera: np.ndarray, box: DrawerBox) -> np.ndarray | None:
+def locate_fin(frame: RGBDFrame, base_from_camera: np.ndarray, box: DrawerBox, did: str) -> np.ndarray | None:
     """Use the visible +Y face and top edge; the known fin is 3 mm thick and 20 mm tall."""
     hsv = cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2HSV)
     purple = cv2.inRange(hsv, (135, 75, 45), (169, 255, 255))
     v, u = np.nonzero((purple != 0) & (frame.depth_m > 0))
     points = transform_points(base_from_camera, frame.intrinsics.deproject(u, v, frame.depth_m[v, u]))
-    origin = np.array([box.x_front, box.center_y(1), box.bottom_z(1)])
+    row, col = box.parse(did)
+    origin = np.array([box.x_front, box.center_y(col), box.bottom_z(row)])
     relative = points - origin
-    # The fin is in front of the cabinet. Limit detection to r1c1, without using its actual offset.
+    # Search only the requested cell's nominal lane, without using its actual tab offset.
     region = np.all((relative >= [-.051, -.012, .004]) & (relative <= [-.035, .012, .042]), axis=1)
     points = points[region]
     if len(points) < 60:
