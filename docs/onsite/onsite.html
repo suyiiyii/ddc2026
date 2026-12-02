@@ -208,7 +208,7 @@ python3 -m ddc.poses list --backend real
 <p><strong><code>r1c1 open</code> 的帧顺序</strong>（张开值 0.018 = 仿真 <code>OPEN_W</code>）。帧与帧之间是关节插值，末端走弧线不是直线，所以接近/撤离必须补过渡帧、拉出段必须补中间帧；照仿真每 1 cm 一帧是 11 帧拉出，现场至少每 1–2 cm 一帧：</p>
 <pre><code class="language-bash"># 1) ready（首帧必须在 ready）
 python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
-# 2–5) 接近过渡：先退到外侧 0.15 m、抬到约 250 mm，再下到前板外侧、对准竖鳍（4 帧都张开）
+# 2–5) 接近过渡：先到臂前方约 0.15 m、高约 0.25 m 的位置，再下到前板外侧、对准竖鳍（4 帧都张开）
 python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
 python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
 python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
@@ -221,13 +221,13 @@ python3 -m ddc.drawers add-key r1c1 open --grip 0     --backend real
 python3 -m ddc.drawers add-key r1c1 open --grip 0     --backend real   # 共 11 帧，每 1–2 cm 一次
 # 19) 拉到位的同一姿态松开
 python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
-# 20–24) 撤离过渡：先后退约 1 cm，再外移、抬高到外侧 0.15 m
+# 20–24) 撤离过渡：先后退约 1 cm，再抬高到约 0.25 m、退到臂前方约 0.15 m 的位置
 python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real   # 重复 5 次
 # 25) 离柜子足够远以后，用 goto ready 回位，再调一次保存
 python3 -m ddc.poses goto ready --backend real
 python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
 </code></pre>
-<p><strong>为什么不能从 <code>ready</code> 直接去前板</strong>：关节插值下肘部会甩进上一格（<code>src/ddc/sim/drawer_plan.py</code> 的接近段注释），所以接近和撤离都有「外侧高位 → 前板外侧 → 对准」的过渡帧；撤离同样先退再抬，不能原地起。</p>
+<p><strong>为什么不能从 <code>ready</code> 直接去前板</strong>：关节插值下肘部会甩进上一格（<code>src/ddc/sim/drawer_plan.py</code> 的接近段注释），所以接近和撤离都有「臂前方高位 → 前板外侧 → 对准」的过渡帧；撤离同样先退再抬，不能原地起。</p>
 <p><strong><code>r1c1 close</code> 全程不合爪</strong>（固定张口 0.018 = 仿真 <code>PUSH_WIDTH</code>；<code>docs/drawers.md</code> 也写「18 mm 固定张口，单指侧面沿 +X 推，再外撤并抬回」）。从柜体外侧高位进出，不要从前板正面直插：</p>
 <pre><code class="language-bash"># 1) ready
 python3 -m ddc.drawers add-key r1c1 close --grip 0.018 --backend real
@@ -242,7 +242,8 @@ python3 -m ddc.drawers add-key r1c1 close --grip 0.018 --backend real   # 共 4 
 python3 -m ddc.poses goto ready --backend real
 python3 -m ddc.drawers add-key r1c1 close --grip 0.018 --backend real
 </code></pre>
-<p><code>pick</code> 的夹爪仍按第 9 步那样张开 → 合紧 → 抬起 → 松开；<code>close</code> 例外，它靠固定张口推前板，<strong>任何一帧都不要写成 0</strong>。</p>
+<p><strong>close 里的「外侧」是推点外侧的通道</strong>：先到前板拉出量位置、再向 y 偏约 +35 mm 的一侧（<code>src/ddc/sim/drawer_plan.py:331</code> 的 <code>lateral</code>），用来避开交接区。它和 open 里的「臂前方约 0.15 m」不是同一个方向，不要按 open 的朝向摆。</p>
+<p><code>pick</code> 的夹爪仍按第 9 步那样张开 → 合紧 → 抬起 → <strong>夹着回 <code>ready</code>（到 <code>hand_over</code> 交接时才松）</strong>；<code>close</code> 例外，它靠固定张口推前板，<strong>任何一帧都不要写成 0</strong>。</p>
 <p><strong><code>pick</code> 的前提</strong>：录的时候抽屉必须是<strong>开着</strong>的，方块在每次一样的示教位置（<code>src/ddc/drawers.py</code> 的 <code>DrawerSkills.pick</code> 假设物品在固定点）。运行中的 <code>open</code> 还没验收，<strong>不要为了录 pick 先去回放刚录的 open</strong>；用手把抽屉拉开即可，或者把 pick 的示教挪到第 8 步 open 验收通过之后再做。顺序：<code>open</code> → <code>pick</code> → <code>close</code>。方块 30 mm，张开值用 0.06（= 方块宽 + 0.03）。</p>
 <pre><code class="language-bash">python3 -m ddc.drawers add-key r1c1 pick --grip 0.06 --backend real   # ready
 python3 -m ddc.drawers add-key r1c1 pick --grip 0.06 --backend real   # 格上方
@@ -263,7 +264,7 @@ python3 -m ddc.drawers add-key r1c1 pick --grip 0    --backend real   # 回 read
 </ul>
 <p>可以 <code>python3 -m ddc.poses goto hand_over --backend real</code> 逐个确认交接位可达，但<strong>跑完它会停在交接位、不在 <code>ready</code></strong>；下一步回放前必须先回 <code>ready</code>：<code>python3 -m ddc.poses goto ready --backend real</code>（§8 开头那条是开抽屉，不是回 ready）。</p>
 <p><strong>通过标准</strong>：<code>calib/poses.json</code> 有 <code>ready</code> 和 <code>hand_over</code>；<code>calib/drawers-taught.json</code> 里 <code>r1c1</code> 有 <code>open</code>、<code>close</code>、<code>pick</code> 三组，每组首尾都接近 <code>ready</code>；<code>open</code> 和 <code>pick</code> 至少各有一帧 <code>--grip 0</code>（合爪），<code>close</code> 全程是 0.018（张开）。
-<strong>失败</strong>：<code>the first keyframe must be at the taught ready pose</code> → 先 <code>goto ready</code> 再开始；录到一半断了 → 先 <code>drawers clear r1c1 &lt;动作&gt; --backend real</code>，再从 <code>ready</code> 重录；<code>hand_over</code> 录不上 → 真机助手和 <code>poses goto hand_over</code> 都会拒绝，重录，不要用仿真默认值。
+<strong>失败</strong>：<code>the first keyframe must be at the taught ready pose</code> → 先 <code>goto ready</code> 再开始；录到一半断了 → 见上面「中断怎么办」；<code>hand_over</code> 录不上 → 真机助手和 <code>poses goto hand_over</code> 都会拒绝，重录，不要用仿真默认值。
 <strong>出处</strong>：<code>docs/demo.md</code> 第 3 节第 4 步；<code>src/ddc/drawers.py</code> 的 <code>add-key</code> / <code>clear</code> / <code>play_keys</code>；<code>src/ddc/sim/drawer_plan.py</code> 的拉片张开/夹住宽度。</p>
 <h2>8. <code>r1c1</code> 空载、低速</h2>
 <p><code>open</code>/<code>close</code> 是两个独立动作，分两次跑：</p>
@@ -293,7 +294,7 @@ python3 -m ddc.drawers put r1c1 红色方块
 python3 -m ddc.assistant --backend real --drawers --confirm-drawer-start --detector color --text
 # 输入：把红色方块拿出来放到交接区
 </code></pre>
-<p>这条轨迹里的夹爪动作是示教时<strong>逐帧</strong>定的（接近张开 → 同一姿态合紧 → 抬起 → 松开），回放不会自己决定夹多宽；<code>gripper_width() &gt; 3 mm</code> 只在已经下达过合爪命令之后才有判别力，不能拿固定张口当「夹住了」。</p>
+<p>这条轨迹里的夹爪动作是示教时<strong>逐帧</strong>定的（接近张开 → 同一姿态合紧 → 抬起 → 夹着回 <code>ready</code>，到 <code>hand_over</code> 交接时才松），回放不会自己决定夹多宽；<code>gripper_width() &gt; 3 mm</code> 只在已经下达过合爪命令之后才有判别力，不能拿固定张口当「夹住了」。</p>
 <p>第 2 步不能省：单独回放 <code>pick</code> 之后臂回到 <code>ready</code> 但<strong>手里夹着方块、抽屉还开着</strong>；而第 4 步的助手按「三格闭合、夹爪空」启动（<code>--confirm-drawer-start</code> 就是这个前提），不复位的话 <code>open</code> 会先把方块掉在 ready 位置，再按关着的轨迹去够拉片，臂会撞抽屉。</p>
 <p><strong>通过标准</strong>：<code>pick</code> 回放后方块真的离开抽屉并被夹住（手拉住确认，<code>gripper_width() &gt; 3 mm</code> 才算夹住）；整链里方块越过前壁、落到交接区、抽屉关回到底。
 <strong>失败</strong>：夹不稳 → 只演示空载开关；交接点不合适 → 回第 7 步重录 <code>hand_over</code> 再来；关程碰方块 → 见 SU-119 的「抬高 35 mm 外侧入口」，本单不复制参数，按现场重示教；<code>pick</code> 回放报缺帧 → 回第 7 步补录；整链报清单不符 → 先反复 <code>take</code> 到 <code>where</code> 返回 <code>not in inventory</code>，再 <code>put</code> 一次；注意同一格里放着别的东西、或别格有同名物，<code>pick</code> 同样会失败。
@@ -635,7 +636,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>同页：竖鳍</td>
 <td>14.0 × 20.0 mm</td>
 <td>＿＿＿＿</td>
-<td>只能用 3 mm 厚材料（2–3 层 300 g 卡纸或 3 mm 硬纸板）</td>
+<td>只能用 3 mm 灰板（叠卡纸到不了 3 mm）</td>
 </tr>
 </tbody>
 </table>

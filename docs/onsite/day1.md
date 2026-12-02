@@ -66,7 +66,7 @@ python3 -m ddc.selfcheck --only board,imports,can,arm,cameras,audio
 | `imports` FAIL | 按提示装缺的包；`pyorbbecsdk2` 需按 `scripts/install_rdk.sh` 用 `--no-deps` 装 |
 | `can` FAIL，提示 interface down | 用板端 SDK 里的脚本（**不在仓库里**，`vendor/` 不进 git）：先 `python3 -c 'import pyAgxArm,os;print(os.path.dirname(pyAgxArm.__file__))'` 找到路径，再 `sudo bash <该路径>/scripts/linux/can_activate.sh can0 1000000`；前提是板端已装 pyAgxArm（离线包 `vendor/` 或官方 SDK），并装了 `ethtool`、`can-utils`，且 `gs_usb` 模块在（`selfcheck` 的 `board` 项会查）。SDK 没装就先装离线包再来 |
 | `arm` FAIL | 查 24 V 电源与航插，重新上电；仍失败记下 firmware profile 与 fps，找松灵技术支持 |
-| `cameras` FAIL | 换 USB 3 口、查 `lsusb | grep 2bc5`、确认 udev 规则；两台相机都在时先设序列号再测 |
+| `cameras` FAIL | 换 USB 3 口、查 `lsusb \| grep 2bc5`、确认 udev 规则；两台相机都在时先设序列号再测 |
 | `audio` FAIL | `arecord -l` 看有没有声卡；没有就用 `--text`，不影响机械臂 |
 
 **同时记下**：`selfcheck` 打印的两台相机序列号 → `DDC_OVERHEAD_SERIAL`、`DDC_WRIST_SERIAL`；声卡编号 → `DDC_AUDIO_IN`、`DDC_AUDIO_OUT`；写进 `~/ddc.env` 后执行 `chmod 600 ~/ddc.env`。
@@ -158,7 +158,7 @@ python3 -m ddc.poses list --backend real
 ```bash
 # 1) ready（首帧必须在 ready）
 python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
-# 2–5) 接近过渡：先退到外侧 0.15 m、抬到约 250 mm，再下到前板外侧、对准竖鳍（4 帧都张开）
+# 2–5) 接近过渡：先到臂前方约 0.15 m、高约 0.25 m 的位置，再下到前板外侧、对准竖鳍（4 帧都张开）
 python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
 python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
 python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
@@ -171,14 +171,14 @@ python3 -m ddc.drawers add-key r1c1 open --grip 0     --backend real
 python3 -m ddc.drawers add-key r1c1 open --grip 0     --backend real   # 共 11 帧，每 1–2 cm 一次
 # 19) 拉到位的同一姿态松开
 python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
-# 20–24) 撤离过渡：先后退约 1 cm，再外移、抬高到外侧 0.15 m
+# 20–24) 撤离过渡：先后退约 1 cm，再抬高到约 0.25 m、退到臂前方约 0.15 m 的位置
 python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real   # 重复 5 次
 # 25) 离柜子足够远以后，用 goto ready 回位，再调一次保存
 python3 -m ddc.poses goto ready --backend real
 python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
 ```
 
-**为什么不能从 `ready` 直接去前板**：关节插值下肘部会甩进上一格（`src/ddc/sim/drawer_plan.py` 的接近段注释），所以接近和撤离都有「外侧高位 → 前板外侧 → 对准」的过渡帧；撤离同样先退再抬，不能原地起。
+**为什么不能从 `ready` 直接去前板**：关节插值下肘部会甩进上一格（`src/ddc/sim/drawer_plan.py` 的接近段注释），所以接近和撤离都有「臂前方高位 → 前板外侧 → 对准」的过渡帧；撤离同样先退再抬，不能原地起。
 
 **`r1c1 close` 全程不合爪**（固定张口 0.018 = 仿真 `PUSH_WIDTH`；`docs/drawers.md` 也写「18 mm 固定张口，单指侧面沿 +X 推，再外撤并抬回」）。从柜体外侧高位进出，不要从前板正面直插：
 
@@ -197,7 +197,9 @@ python3 -m ddc.poses goto ready --backend real
 python3 -m ddc.drawers add-key r1c1 close --grip 0.018 --backend real
 ```
 
-`pick` 的夹爪仍按第 9 步那样张开 → 合紧 → 抬起 → 松开；`close` 例外，它靠固定张口推前板，**任何一帧都不要写成 0**。
+**close 里的「外侧」是推点外侧的通道**：先到前板拉出量位置、再向 y 偏约 +35 mm 的一侧（`src/ddc/sim/drawer_plan.py:331` 的 `lateral`），用来避开交接区。它和 open 里的「臂前方约 0.15 m」不是同一个方向，不要按 open 的朝向摆。
+
+`pick` 的夹爪仍按第 9 步那样张开 → 合紧 → 抬起 → **夹着回 `ready`（到 `hand_over` 交接时才松）**；`close` 例外，它靠固定张口推前板，**任何一帧都不要写成 0**。
 
 **`pick` 的前提**：录的时候抽屉必须是**开着**的，方块在每次一样的示教位置（`src/ddc/drawers.py` 的 `DrawerSkills.pick` 假设物品在固定点）。运行中的 `open` 还没验收，**不要为了录 pick 先去回放刚录的 open**；用手把抽屉拉开即可，或者把 pick 的示教挪到第 8 步 open 验收通过之后再做。顺序：`open` → `pick` → `close`。方块 30 mm，张开值用 0.06（= 方块宽 + 0.03）。
 
@@ -225,7 +227,7 @@ python3 -m ddc.drawers clear r1c1 open --backend real
 可以 `python3 -m ddc.poses goto hand_over --backend real` 逐个确认交接位可达，但**跑完它会停在交接位、不在 `ready`**；下一步回放前必须先回 `ready`：`python3 -m ddc.poses goto ready --backend real`（§8 开头那条是开抽屉，不是回 ready）。
 
 **通过标准**：`calib/poses.json` 有 `ready` 和 `hand_over`；`calib/drawers-taught.json` 里 `r1c1` 有 `open`、`close`、`pick` 三组，每组首尾都接近 `ready`；`open` 和 `pick` 至少各有一帧 `--grip 0`（合爪），`close` 全程是 0.018（张开）。
-**失败**：`the first keyframe must be at the taught ready pose` → 先 `goto ready` 再开始；录到一半断了 → 先 `drawers clear r1c1 <动作> --backend real`，再从 `ready` 重录；`hand_over` 录不上 → 真机助手和 `poses goto hand_over` 都会拒绝，重录，不要用仿真默认值。
+**失败**：`the first keyframe must be at the taught ready pose` → 先 `goto ready` 再开始；录到一半断了 → 见上面「中断怎么办」；`hand_over` 录不上 → 真机助手和 `poses goto hand_over` 都会拒绝，重录，不要用仿真默认值。
 **出处**：`docs/demo.md` 第 3 节第 4 步；`src/ddc/drawers.py` 的 `add-key` / `clear` / `play_keys`；`src/ddc/sim/drawer_plan.py` 的拉片张开/夹住宽度。
 
 ## 8. `r1c1` 空载、低速
@@ -265,7 +267,7 @@ python3 -m ddc.assistant --backend real --drawers --confirm-drawer-start --detec
 # 输入：把红色方块拿出来放到交接区
 ```
 
-这条轨迹里的夹爪动作是示教时**逐帧**定的（接近张开 → 同一姿态合紧 → 抬起 → 松开），回放不会自己决定夹多宽；`gripper_width() > 3 mm` 只在已经下达过合爪命令之后才有判别力，不能拿固定张口当「夹住了」。
+这条轨迹里的夹爪动作是示教时**逐帧**定的（接近张开 → 同一姿态合紧 → 抬起 → 夹着回 `ready`，到 `hand_over` 交接时才松），回放不会自己决定夹多宽；`gripper_width() > 3 mm` 只在已经下达过合爪命令之后才有判别力，不能拿固定张口当「夹住了」。
 
 第 2 步不能省：单独回放 `pick` 之后臂回到 `ready` 但**手里夹着方块、抽屉还开着**；而第 4 步的助手按「三格闭合、夹爪空」启动（`--confirm-drawer-start` 就是这个前提），不复位的话 `open` 会先把方块掉在 ready 位置，再按关着的轨迹去够拉片，臂会撞抽屉。
 
