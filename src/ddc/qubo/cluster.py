@@ -167,6 +167,7 @@ def solve(W, cannot=(), K: int | None = None, solver: str = "classical", seed: i
     n = len(W)
     if not np.allclose(W, W.T):
         raise ValueError("W 必须对称：W[i,j] 和 W[j,i] 是同一对的收益")  # the QUBO and exact read the upper triangle, polish rows
+    W = (W + W.T) / 2  # within the tolerance: one set of weights for the QUBO, exact and polish alike
     cannot = [tuple(p) for p in cannot]
     if K is not None and K < 1:
         raise ValueError(f"K 至少是 1，不是 {K}")

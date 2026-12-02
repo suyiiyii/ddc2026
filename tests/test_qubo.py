@@ -179,12 +179,17 @@ def test_metis_bools_and_floats_that_are_bits_are_taken(monkeypatch):
 
 
 def test_hung_metis_does_not_hold_the_exit():
-    code = ("import threading, numpy as np\nfrom ddc import qubo\n"
-            "qubo.metis = lambda Q, t: threading.Event().wait()\n"
-            "for _ in range(3): print(qubo.solve(np.eye(3), 'metis', timeout=0.1)['fallback_reason'])\n")
+    code = ("import threading, numpy as np\nfrom ddc import qubo\ncalls = []\n"
+            "qubo.metis = lambda Q, t: calls.append(1) or threading.Event().wait()\n"
+            "for _ in range(3): print(qubo.solve(np.eye(3), 'metis', timeout=0.1)['fallback_reason'])\n"
+            "print('starts', len(calls))\n")
     t = time.perf_counter()
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
-    assert out.returncode == 0 and out.stdout.count("超时") == 3, out.stderr
+    assert out.returncode == 0, out.stderr
+    first, second, third, starts = out.stdout.splitlines()
+    assert first == "metis 超时（>0.1s）"
+    assert second == third == "metis 另一个调用尚未结束，这次没有调用"
+    assert starts == "starts 1"
     assert time.perf_counter() - t < 20
 
 
@@ -213,12 +218,39 @@ def test_at_most_one_metis_call_in_flight(monkeypatch):
 
     monkeypatch.setattr(qubo, "metis", slow)
     Q = rand_q(3, 11)
-    assert "超时" in qubo.solve(Q, "metis", timeout=0.05)["fallback_reason"]
-    assert "还没结束" in qubo.solve(Q, "metis", timeout=0.05)["fallback_reason"] and len(calls) == 1
-    gate.set()
-    qubo._inflight.join()
+    try:
+        assert "超时" in qubo.solve(Q, "metis", timeout=0.05)["fallback_reason"]
+        assert qubo.solve(Q, "metis", timeout=0.05)["fallback_reason"] == "metis 另一个调用尚未结束，这次没有调用"
+        assert len(calls) == 1
+    finally:
+        gate.set()
+        qubo._inflight.join(5)
+    assert not qubo._inflight.is_alive()
     monkeypatch.setattr(qubo, "metis", lambda Q, t: qubo.brute(Q))
     assert qubo.solve(Q, "metis")["solver_used"] == "metis"  # a late answer is dropped, the next call goes ahead
+
+
+def test_an_answer_that_lands_after_the_deadline_is_late(monkeypatch):
+    """The worker ends between join() returning and the verdict: still a timeout (is_alive() there took it)."""
+    import threading
+    gate = threading.Event()
+
+    class Racy(threading.Thread):
+        def join(self, timeout=None):
+            super().join(timeout)
+            if timeout is not None:  # call_metis's wait: let the worker finish now, past the deadline
+                gate.set()
+                super().join(5)
+
+    monkeypatch.setattr(qubo, "metis", lambda Q, t: gate.wait() and np.ones(len(Q)))
+    monkeypatch.setattr(qubo.threading, "Thread", Racy)
+    try:
+        r = qubo.solve(np.array([[-1.0]]), "metis", timeout=0.02)
+    finally:
+        gate.set()
+        qubo._inflight.join(5)
+    assert not qubo._inflight.is_alive()
+    assert r["solver_used"] == "classical" and r["fallback_reason"] == "metis 超时（>0.02s）"
 
 
 # --- should fix: K can cut the best grouping off, and the tables show both
@@ -270,6 +302,15 @@ def test_cli_tables_show_the_solver_on_every_qubo_line(capsys):
 def test_tally_counts_hits_on_raw_scores():
     r = {"QUBO ARI": 1, "基线 ARI": 1, "求解器": "classical", "_qubo": 1.0001, "_ek": 1.0004, "_eall": 1.0004}
     assert "达到同 K 穷举最优 0/1 次" in cp.tally([r])
+
+
+def test_nearly_symmetric_w_is_made_symmetric_first():
+    M = np.array([[0, -4, 0, 4], [2, 0, -2, -3], [2, 0, 0, -4], [3, 4, -1, 0]])
+    W = 1e-9 * M  # within np.allclose: accepted
+    S = (W + W.T) / 2
+    r = cc.solve(W, K=2)
+    assert r["score"] == pytest.approx(cc.score(cc.exact(S, [], 2), S), abs=1e-15)  # was 2e-9 best, -3e-9 handed back
+    assert r["labels"] == cc.solve(S, K=2)["labels"]
 
 
 def test_asymmetric_w_is_refused():

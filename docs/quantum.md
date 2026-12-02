@@ -158,7 +158,7 @@
 4. 实现 `src/ddc/qubo/__init__.py` 里的 `metis(Q, timeout)`：
    - 返回长度为 n 的 0/1 数组。如果接口是 Ising 形式，在这里换算 `x = (1 + s) / 2`，不改上层。上层会先检查原始返回值的形状、是否有限、是否只有 0/1，检查通过才转换类型。
    - **整体截止时间**：连接、提交、轮询、读取加起来不能超过 `timeout`。到点就放弃（接口支持的话取消远端任务），然后抛异常。`solve()` 到点就不再等，并且用守护线程调用 metis，挂住的调用不会卡住进程退出；但这个调用本身停不下来。
-   - **同一时间最多一个调用没结束**：上一次超时的调用还在跑时，`solve()` 不会再发起新调用，直接退回经典解，原因写“上一次调用超时后还没结束”。迟到的结果会被丢弃。
+   - **同一时间最多一个调用没结束**：上一次超时的调用还在跑时，`solve()` 不会再发起新调用，直接退回经典解，原因写“另一个调用尚未结束”。结果按单调时钟判断：在截止时间之后才返回的，一律算超时并丢弃。
    - **异常里不要放 URL、请求头和密钥**：`solve()` 不会拼接异常信息，“未接入”用固定文案，其他异常只记录类名。但异常信息还可能出现在 traceback 和日志里。
 5. 先用小例子验证：`uv run python -c "from ddc import qubo; import numpy as np; print(qubo.solve(np.triu(np.random.default_rng(0).normal(size=(8,8))), 'metis'))"`，看 `solver_used` 是不是 `metis`、`fallback_reason` 是不是空。总耗时 = 先跑的经典解 + Metis。
 6. 跑全表：`uv run python -m ddc.qubo.compare --solver metis`。备注列会写明每一行实际用了哪个求解器，没用 Metis 的写明原因。

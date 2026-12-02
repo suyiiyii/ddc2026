@@ -117,13 +117,15 @@ def call_metis(Q: np.ndarray, timeout: float):
     exit (a ThreadPoolExecutor's worker would hold the exit until it returns). Raises TimeoutError, or MetisBusy while
     an earlier call has not ended (its late answer is dropped)."""
     global _inflight
+    deadline = time.monotonic() + timeout
     out = {}
 
     def run():
         try:
-            out["x"] = metis(Q, timeout)
+            r = ("x", metis(Q, timeout))
         except BaseException as e:  # handed to the caller's thread
-            out["e"] = e
+            r = ("e", e)
+        out["r"] = (time.monotonic(), r)  # one atomic write: when it ended, with what
 
     with _lock:
         if _inflight is not None and _inflight.is_alive():
@@ -131,11 +133,13 @@ def call_metis(Q: np.ndarray, timeout: float):
         t = _inflight = threading.Thread(target=run, name="metis", daemon=True)
         t.start()
     t.join(timeout)
-    if t.is_alive():
+    done = out.get("r")
+    if done is None or done[0] > deadline:  # ended after the deadline: late, whenever this line runs
         raise TimeoutError
-    if "e" in out:
-        raise out["e"]
-    return out["x"]
+    kind, val = done[1]
+    if kind == "e":
+        raise val
+    return val
 
 
 def solve(Q, solver: str = "classical", *, check=None, repair=None, timeout: float = 60.0, seed: int = 0) -> dict:
@@ -159,7 +163,7 @@ def solve(Q, solver: str = "classical", *, check=None, repair=None, timeout: flo
         except TimeoutError:
             reason = f"metis 超时（>{timeout:g}s）"
         except MetisBusy:
-            reason = "metis 上一次调用超时后还没结束，这次没有调用"
+            reason = "metis 另一个调用尚未结束，这次没有调用"
         except MetisUnavailable:
             reason = "metis 未接入"
         except Exception as e:  # never the message: an adapter's error text can carry the request, headers, the key
