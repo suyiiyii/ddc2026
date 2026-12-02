@@ -12,18 +12,6 @@ from ddc.qubo import cluster as cc
 from ddc.qubo import compare as cp
 
 
-@pytest.fixture(autouse=True, scope="module")
-def collect_around():
-    # shortcut: the full suite segfaulted in test_real_arm's rig (GC in a new thread, test order main..qubo..real_arm,
-    # same with this file at a496508; main alone and this file last both pass): a latent crash outside qubo that the
-    # garbage made here only times. Collecting on the main thread before and after keeps it from landing there; find
-    # the object (python-can / pyAgxArm fake bus) if it shows up again.
-    import gc
-    gc.collect()
-    yield
-    gc.collect()
-
-
 def rand_q(n, seed):
     return np.triu(np.random.default_rng(seed).normal(size=(n, n)))
 
@@ -49,7 +37,7 @@ def test_classical_picks_brute_up_to_the_limit():
 def test_metis_not_wired_falls_back_saying_so():
     Q = rand_q(6, 3)
     r = qubo.solve(Q, "metis")
-    assert r["solver_used"] == "classical" and "未接入" in r["fallback_reason"]
+    assert r["solver_used"] == "classical" and r["fallback_reason"] == "metis 未接入"
     assert r["energy"] == pytest.approx(qubo.energy(Q, qubo.brute(Q)))
     with pytest.raises(ValueError):
         qubo.solve(Q, "dwave")
@@ -60,7 +48,7 @@ def test_metis_not_wired_falls_back_saying_so():
     (lambda Q, t: np.ones(len(Q)), "违反约束"),
     (lambda Q, t: np.zeros(3), "0/1 向量"),
     (lambda Q, t: 1 / 0, "出错"),
-    (lambda Q, t: time.sleep(1), "超时"),
+    (lambda Q, t: time.sleep(0.5), "超时"),
 ])
 def test_metis_answers_that_are_not_used(monkeypatch, fake, why):
     monkeypatch.setattr(qubo, "metis", fake)
@@ -68,6 +56,8 @@ def test_metis_answers_that_are_not_used(monkeypatch, fake, why):
     r = qubo.solve(Q, "metis", check=lambda x: x.sum() < 6, timeout=0.2)
     assert r["solver_used"] == "classical" and why in r["fallback_reason"], r["fallback_reason"]
     assert r["valid"]
+    if qubo._inflight is not None:
+        qubo._inflight.join()  # the timed-out call ends before the next test's Metis call
 
 
 def test_a_good_metis_answer_is_used(monkeypatch):
@@ -198,12 +188,37 @@ def test_hung_metis_does_not_hold_the_exit():
     assert time.perf_counter() - t < 20
 
 
-def test_metis_error_reason_carries_no_request_details(monkeypatch):
+class AdapterError(qubo.MetisUnavailable):
+    pass
+
+
+@pytest.mark.parametrize("kind, reason", [(RuntimeError, "metis 出错：RuntimeError"), (ValueError, "metis 出错：ValueError"),
+                                          (qubo.MetisUnavailable, "metis 未接入"), (AdapterError, "metis 未接入")])
+def test_metis_error_reason_carries_no_exception_text(monkeypatch, kind, reason):
     def boom(Q, t):
-        raise RuntimeError("POST https://metis.example/api?key=SECRET123 Authorization: Bearer SECRET123")
+        raise kind("URL_OR_HEADER_REVIEW_CANARY POST https://metis.example/api?key=SECRET123")
     monkeypatch.setattr(qubo, "metis", boom)
     r = qubo.solve(rand_q(3, 10), "metis")
-    assert r["fallback_reason"] == "metis 出错：RuntimeError"
+    assert r["fallback_reason"] == reason
+
+
+def test_at_most_one_metis_call_in_flight(monkeypatch):
+    import threading
+    gate, calls = threading.Event(), []
+
+    def slow(Q, t):
+        calls.append(1)
+        gate.wait()
+        return np.zeros(len(Q))
+
+    monkeypatch.setattr(qubo, "metis", slow)
+    Q = rand_q(3, 11)
+    assert "超时" in qubo.solve(Q, "metis", timeout=0.05)["fallback_reason"]
+    assert "还没结束" in qubo.solve(Q, "metis", timeout=0.05)["fallback_reason"] and len(calls) == 1
+    gate.set()
+    qubo._inflight.join()
+    monkeypatch.setattr(qubo, "metis", lambda Q, t: qubo.brute(Q))
+    assert qubo.solve(Q, "metis")["solver_used"] == "metis"  # a late answer is dropped, the next call goes ahead
 
 
 # --- should fix: K can cut the best grouping off, and the tables show both
@@ -232,6 +247,58 @@ def test_todos_bridges_are_all_written_and_symmetric():
 
 
 # --- should fix: unbiased seeds, losses listed
+
+
+# --- round 2: every line says which solver answered; hits counted on raw scores; W symmetric; colouring at scale
+
+
+def test_sweep_lines_name_the_solver_and_the_fallback():
+    for rows in cp.sweep("metis", seeds=[0]).values():
+        assert all(r["求解器"] == "classical" and r["退回原因"] == "metis 未接入" for r in rows)
+    for rows in cp.sweep(seeds=[0]).values():
+        assert all(r["求解器"] == "classical" and r["退回原因"] == "-" for r in rows)
+
+
+def test_cli_tables_show_the_solver_on_every_qubo_line(capsys):
+    cp.main(["--solver", "metis", "--seeds", "0"])
+    out = capsys.readouterr().out
+    qubo_lines = [l for l in out.splitlines() if l.startswith("| QUBO") or l.startswith("| 0 |")]
+    assert len(qubo_lines) == 8 and all("metis 未接入" in l and "classical" in l for l in qubo_lines)
+    assert "| 求解器 | 退回原因 |" in out and "固定合成分布上的结果" in out
+
+
+def test_tally_counts_hits_on_raw_scores():
+    r = {"QUBO ARI": 1, "基线 ARI": 1, "求解器": "classical", "_qubo": 1.0001, "_ek": 1.0004, "_eall": 1.0004}
+    assert "达到同 K 穷举最优 0/1 次" in cp.tally([r])
+
+
+def test_asymmetric_w_is_refused():
+    with pytest.raises(ValueError):
+        cc.solve(np.array([[0, -2, 0], [-4, 0, 1], [4, -1, 0]]), K=2)
+
+
+def test_colouring_has_no_recursion_limit_and_splits_pieces():
+    assert cc.color(1000, [], 1) == [0] * 1000
+    cannot = [p for b in range(0, 996, 4) for p in ((b, b + 1), (b + 1, b + 2), (b + 2, b + 3), (b + 3, b))]
+    cannot += [(996, 997), (997, 998), (996, 998)]
+    t = time.perf_counter()
+    assert cc.color(1000, cannot, 2) is None
+    with pytest.raises(qubo.Infeasible):
+        cc.solve(np.zeros((1000, 1000)), cannot, 2)
+    lab = cc.color(1000, cannot, 3)
+    assert lab and max(lab) < 3 and cc.violations(lab, cannot) == 0
+    assert time.perf_counter() - t < 10
+
+
+def test_colouring_matches_enumeration():
+    rng = np.random.default_rng(12)
+    for _ in range(300):
+        n, K = int(rng.integers(1, 7)), int(rng.integers(1, 4))
+        cannot = [(i, j) for i in range(n) for j in range(i + 1, n) if rng.random() < .4]
+        feasible = any(not cc.violations(l, cannot) for l in itertools.product(range(K), repeat=n))
+        lab = cc.color(n, cannot, K)
+        assert (lab is not None) == feasible
+        assert lab is None or (cc.violations(lab, cannot) == 0 and max(lab) < K)
 
 
 def test_sweep_lists_losses_too():

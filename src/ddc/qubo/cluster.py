@@ -82,26 +82,38 @@ def neighbours(n: int, cannot) -> list[set]:
 
 
 def color(n: int, cannot, K: int) -> list[int] | None:
-    """Some grouping into at most K groups with no cannot pair together, by backtracking (most constrained first), or
-    None when there is none."""
+    """Some grouping into at most K groups with no cannot pair together, or None when there is none. Each connected
+    piece of the cannot graph on its own (an item with no cannot pair: group 0), visited breadth-first from its most
+    constrained item, by backtracking on an explicit stack: no recursion limit; exponential only in a piece that is
+    both large and hard to colour (conversations give small pieces)."""
     adj = neighbours(n, cannot)
-    order = sorted(range(n), key=lambda i: -len(adj[i]))
-    lab = [None] * n
-
-    def go(t: int) -> bool:
-        if t == n:
-            return True
-        i, top = order[t], max((l for l in lab if l is not None), default=-1)
-        used = {lab[j] for j in adj[i]}
-        for g in range(min(K, top + 2)):  # a new group only once: the rest are the same grouping renumbered
-            if g not in used:
-                lab[i] = g
-                if go(t + 1):
-                    return True
-        lab[i] = None
-        return False
-
-    return lab if go(0) else None
+    lab = [0 if not adj[i] else None for i in range(n)]
+    for root in sorted(range(n), key=lambda i: -len(adj[i])):
+        if lab[root] is not None:
+            continue
+        order, seen = [root], {root}
+        for i in order:
+            for j in sorted(adj[i] - seen, key=lambda j: -len(adj[j])):
+                seen.add(j)
+                order.append(j)
+        nxt, top, t = [0] * len(order), [-1] * (len(order) + 1), 0
+        while 0 <= t < len(order):
+            i = order[t]
+            used = {lab[j] for j in adj[i]}
+            g = nxt[t]
+            while g < min(K, top[t] + 2) and g in used:  # a new group only once: the rest renumber the same grouping
+                g += 1
+            if g < min(K, top[t] + 2):
+                lab[i], nxt[t], top[t + 1] = g, g + 1, max(top[t], g)
+                t += 1
+                if t < len(order):
+                    nxt[t] = 0
+            else:
+                lab[i] = None
+                t -= 1
+        if t < 0:
+            return None
+    return lab
 
 
 def polish(labels, W, cannot, K: int) -> list[int]:
@@ -153,6 +165,8 @@ def solve(W, cannot=(), K: int | None = None, solver: str = "classical", seed: i
     An empty W gives an empty grouping; a K the cannot pairs do not fit in raises qubo.Infeasible."""
     W = np.asarray(W, float).reshape(len(W), len(W))
     n = len(W)
+    if not np.allclose(W, W.T):
+        raise ValueError("W 必须对称：W[i,j] 和 W[j,i] 是同一对的收益")  # the QUBO and exact read the upper triangle, polish rows
     cannot = [tuple(p) for p in cannot]
     if K is not None and K < 1:
         raise ValueError(f"K 至少是 1，不是 {K}")

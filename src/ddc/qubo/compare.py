@@ -2,8 +2,8 @@
 connected components of a model's same-todo pairs) against the best grouping by exhaustive search and the QUBO solved
 classically. python -m ddc.qubo.compare [--solver metis] prints the markdown tables of docs/quantum.md.
 """
+import argparse
 import importlib.util
-import sys
 import time
 from pathlib import Path
 
@@ -76,7 +76,7 @@ def chain():
 def row(name, labels, truth, W, cannot, n_vars, secs, note=""):
     return {"方法": name, "ARI": round(cc.ari(labels, truth), 3), "目标值": round(cc.score(labels, W), 3),
             "违反约束": cc.violations(labels, cannot), "组数": len(set(labels)), "变量数": n_vars,
-            "耗时ms": round(secs * 1000, 1), "备注": note}
+            "耗时ms": round(secs * 1000, 1), "备注": note, "_score": cc.score(labels, W)}  # _: kept, not printed
 
 
 def apart_case():
@@ -91,9 +91,10 @@ def apart_case():
 
 def qubo_row(W, cannot, truth, K, solver):
     r = cc.solve(W, cannot, K, solver)
-    note = f"K={K}, {r['solver_used']}" + (f", 退回：{r['fallback_reason']}" if r["fallback_reason"] else "")
+    note = f"K={K}" + (f", 退回：{r['fallback_reason']}" if r["fallback_reason"] else "")
     note += f", 修复{r['repaired']}" if r["repaired"] else ""
-    return row("QUBO", r["labels"], truth, W, cannot, r["n_vars"], r["seconds"], note)
+    return row(f"QUBO（{r['solver_used']}）", r["labels"], truth, W, cannot, r["n_vars"], r["seconds"], note) | {
+        "_solver_used": r["solver_used"], "_fallback_reason": r["fallback_reason"]}
 
 
 def exact_rows(W, cannot, truth, K):
@@ -154,7 +155,8 @@ SEEDS = range(10)  # fixed before looking at any result; every seed is listed, w
 
 
 def sweep(solver="classical", seeds=SEEDS) -> dict:
-    """Nothing built to trip anyone: voices(seed) and todos(seed, chains=0) for every seed, one line each."""
+    """Nothing built to trip anyone: voices(seed) and todos(seed, chains=0) for every seed, one line each. Each line
+    says which solver answered and why Metis did not, so a classical line is never read as Metis's."""
     out = {}
     for name, data, case in (("声纹（voices，4 人 5 段对话，link 0.5）", voices, lambda d: speakers_case(*d, 0.5, solver)),
                              ("待办（todos，只有噪声，不注入误判）", lambda s: todos(s, chains=0),
@@ -166,33 +168,44 @@ def sweep(solver="classical", seeds=SEEDS) -> dict:
             rows.append({"seed": seed, "条数": len(d[-1]), "基线 ARI": base["ARI"], "QUBO ARI": q["ARI"],
                          "基线目标值": base["目标值"], "QUBO 目标值": q["目标值"], "穷举(同K)": ek["目标值"],
                          "穷举(不限K)": eall["目标值"], "变量数": q["变量数"], "QUBO 耗时ms": q["耗时ms"],
-                         "QUBO 违反约束": q["违反约束"]})
+                         "QUBO 违反约束": q["违反约束"], "求解器": q["_solver_used"],
+                         "退回原因": q["_fallback_reason"] or "-",
+                         "_qubo": q["_score"], "_ek": ek["_score"], "_eall": eall["_score"]})
         out[name] = rows
     return out
 
 
 def tally(rows) -> str:
     ari = [(r["QUBO ARI"] > r["基线 ARI"]) - (r["QUBO ARI"] < r["基线 ARI"]) for r in rows]
-    hit = sum(abs(r["QUBO 目标值"] - r["穷举(同K)"]) < 1e-9 for r in rows)
-    cut = sum(r["穷举(同K)"] < r["穷举(不限K)"] - 1e-9 for r in rows)
-    return (f"ARI 对基线：QUBO 好 {ari.count(1)} 次、平 {ari.count(0)} 次、差 {ari.count(-1)} 次；"
+    hit = sum(abs(r["_qubo"] - r["_ek"]) < 1e-9 for r in rows)  # raw scores: 1.0001 and 1.0004 both print 1.0
+    cut = sum(r["_ek"] < r["_eall"] - 1e-9 for r in rows)
+    used = sorted({r["求解器"] for r in rows})
+    return (f"求解器：{'、'.join(used)}；ARI 对基线：QUBO 好 {ari.count(1)} 次、平 {ari.count(0)} 次、差 {ari.count(-1)} 次；"
             f"QUBO 达到同 K 穷举最优 {hit}/{len(rows)} 次；K 截掉了更优分组 {cut}/{len(rows)} 次。")
 
 
 def markdown(res: dict) -> str:
     lines = []
     for name, rows in res.items():
-        cols = list(rows[0])
+        cols = [c for c in rows[0] if not c.startswith("_")]
         lines += [f"### {name}", "", "| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
         lines += ["| " + " | ".join(str(r[c]) for c in cols) + " |" for r in rows]
         lines.append("")
     return "\n".join(lines)
 
 
-if __name__ == "__main__":
-    solver = "metis" if "--solver" in sys.argv and sys.argv[-1] == "metis" else "classical"
-    print("## 构造的例子\n\n" + markdown(cases(solver)))
-    sw = sweep(solver)
-    print(f"## 不刻意构造：固定种子 {SEEDS.start}–{SEEDS.stop - 1}，全部列出\n")
-    for name, rows in sw.items():
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="python -m ddc.qubo.compare", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--solver", choices=("classical", "metis"), default="classical")
+    ap.add_argument("--seeds", default=f"{SEEDS.start}-{SEEDS.stop - 1}", help="固定种子：0-9 或 1,4,6")
+    a = ap.parse_args(argv)
+    lo, _, hi = a.seeds.partition("-")
+    seeds = range(int(lo), int(hi) + 1) if hi else [int(x) for x in a.seeds.split(",")]
+    print("## 构造的例子\n\n" + markdown(cases(a.solver)))
+    print(f"## 固定合成分布上的结果：种子 {a.seeds}，全部列出\n")
+    for name, rows in sweep(a.solver, seeds).items():
         print(markdown({name: rows}) + tally(rows) + "\n")
+
+
+if __name__ == "__main__":
+    main()

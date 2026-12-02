@@ -16,7 +16,11 @@ CHUNK = 1 << 16
 
 
 class MetisUnavailable(RuntimeError):
-    """Raised by the stub; its message is ours, so it is safe to show."""
+    """Raised by the stub. solve() shows its own fixed text for it, never the message."""
+
+
+class MetisBusy(RuntimeError):
+    """A timed-out Metis call is still running: no second one is started beside it."""
 
 
 class Infeasible(ValueError):
@@ -82,8 +86,14 @@ def classical(Q: np.ndarray, seed: int = 0, check=None) -> np.ndarray:
 
 def metis(Q: np.ndarray, timeout: float) -> np.ndarray:
     """数耀量生 Metis. Not wired yet: the access code comes at the event, with the API doc. Credentials will come from
-    environment variables only (names fixed once the doc is in); never from the repo. The adapter must spend at most
-    `timeout` seconds in all (connect, submit, poll, read): solve() stops waiting then, but cannot stop the call."""
+    environment variables only (names fixed once the doc is in); never from the repo, never in an exception's text
+    (solve() does not show exception messages, but tracebacks and logs might).
+
+    Contract for the real adapter, to be put in place at the event:
+    - one overall deadline: connect, submit, poll and read together end within `timeout` seconds; past it, give up
+      (cancel the remote job if the API can) and raise. solve() stops waiting at `timeout` but cannot stop the call.
+    - at most one call in flight: while a timed-out call is still running, call_metis() starts no other (MetisBusy,
+      solve() falls back), so threads, connections and duplicate submissions do not pile up."""
     raise MetisUnavailable("Metis 未接入：等比赛现场的兑换码和接口文档（见 docs/quantum.md 的接入清单）")
 
 
@@ -98,9 +108,15 @@ def bits_or_none(raw, n: int):
     return y.astype(np.int8) if ok else None
 
 
+_inflight: threading.Thread | None = None
+_lock = threading.Lock()
+
+
 def call_metis(Q: np.ndarray, timeout: float):
     """metis(Q) on a daemon thread, waited for at most timeout: a hung call neither blocks solve() nor the process's
-    exit (a ThreadPoolExecutor's worker would hold the exit until it returns). Raises TimeoutError."""
+    exit (a ThreadPoolExecutor's worker would hold the exit until it returns). Raises TimeoutError, or MetisBusy while
+    an earlier call has not ended (its late answer is dropped)."""
+    global _inflight
     out = {}
 
     def run():
@@ -109,8 +125,11 @@ def call_metis(Q: np.ndarray, timeout: float):
         except BaseException as e:  # handed to the caller's thread
             out["e"] = e
 
-    t = threading.Thread(target=run, name="metis", daemon=True)
-    t.start()
+    with _lock:
+        if _inflight is not None and _inflight.is_alive():
+            raise MetisBusy
+        t = _inflight = threading.Thread(target=run, name="metis", daemon=True)
+        t.start()
     t.join(timeout)
     if t.is_alive():
         raise TimeoutError
@@ -139,9 +158,11 @@ def solve(Q, solver: str = "classical", *, check=None, repair=None, timeout: flo
             y = bits_or_none(call_metis(Q, timeout), len(Q))
         except TimeoutError:
             reason = f"metis 超时（>{timeout:g}s）"
-        except MetisUnavailable as e:
-            reason = f"metis 出错：{e}"
-        except Exception as e:  # the type only: an HTTP error's text can carry the request, headers, the key
+        except MetisBusy:
+            reason = "metis 上一次调用超时后还没结束，这次没有调用"
+        except MetisUnavailable:
+            reason = "metis 未接入"
+        except Exception as e:  # never the message: an adapter's error text can carry the request, headers, the key
             reason = f"metis 出错：{type(e).__name__}"
         else:
             if y is None:
