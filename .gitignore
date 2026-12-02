@@ -1,4 +1,5 @@
-vendor/
+/vendor/*
+!/vendor/alldayrec/
 .venv/
 __pycache__/
 *.pyc
