@@ -7,13 +7,19 @@
 - 一次只放行一格：`r1c1` 空载通过 → `r1c1` 带方块通过 → `r1c2` → `r1c3` →（可选）`r2c3`。任何一步没通过，就不进入下一步，也不让观众伸手进工作区。
 - 仿真里的点位、拉出量、补推量都不复制到真机（`docs/drawers.md`「真机放行条件」第 2 条）。
 - 不确定就停：说「停下」、Ctrl+C 或按急停按钮；故障后人工确认抽屉/夹爪状态、复位到 `ready` 再重启（`docs/demo.md` 第 1 节末）。
-- 所有仿真数字都是估计值，不是实测；实测结果填 `measure.md`。
+- 所有仿真数字都是估计值，不是实测；实测结果填 `measure.md`。**实测不满足就停下这个动作并上报，不用估值放行、也不为了凑仿真值改限位或安全参数。**
 
-## 0. 出发前一晚（12-04）
+## 0. 出发前一晚（12-03）
 
 1. 按 `packing.md` 装箱并逐项打勾。
 2. 手机里存一份 `onsite.html`（离线可读），PDF 打印件放在随身包，不要托运。
-3. 确认代码 tag 已由 ddc lead 打好（`SU-353`/`SU-356` 负责），记下 tag 名写在这里：`____________`。
+3. 记下 ddc lead 打好的代码 tag，写在这里：`____________`；U 盘里放该 tag 的完整仓库。
+4. 在能上网的地方先跑一次 `python3 -m ddc.selfcheck --only imports`（只在有环境的机器上有意义），把缺的 Python 包装进离线包。
+
+**失败怎么办**
+- 打印件打不出来：先用手机看 `onsite.html`，到上海后找酒店/会场打印店按 100% 重打；三份 PDF 里有打印机和尺量说明，不要用「适应页面」凑。
+- U 盘里的仓库不完整：出发前用 `git clone --branch <tag> --depth 1` 重新拷一次，现场没有网络就补不了。
+- 配件缺项（尺、卡尺、卡纸）：在上海就地买；买不到就把对应步骤降级（例如没有卡尺只做目视 + 钢尺），并在记录里写清哪项没量。
 
 ## 1. 领机点交
 
@@ -27,7 +33,7 @@
 | 备用 | RDK X5 8GB（若已获批）、Gemini 305（若已获批） |
 
 **通过标准**：型号与数量对上、外观无磕碰、每个设备的序列号抄到纸上。
-**失败**：缺件或型号不符，找选手服务登记，不要自己拿别的设备的线替代（尤其电源与 USB-CAN）。
+**失败**：缺件或型号不符，找选手服务登记，不要拿别的设备的线替代（尤其电源与 USB-CAN）；缺电源就不上电，当天只做讲解。
 **出处**：ops 出发清单「主链路优先核对」「RDK S100P 行前准备」；`docs/demo.md` 第 3 节第 1 步。
 
 ## 2. 工位布置（先摆，再上电）
@@ -36,31 +42,34 @@
 
 1. 确认桌板厚度、插座数量、排插是否允许使用（未获准就不用排插）。
 2. 底座夹具装到桌板，机械臂底座固定死；相机支架（Gemini 335 俯拍）固定。
-3. 柜子放在底座正前方，柜底与底座安装面同高、柜宽中线对齐底座中线、**闭合前板平面到底座安装面中心 380 mm**。
+3. 柜子放在底座正前方，柜宽中线对齐底座中线、柜底与底座安装面同高。**起始距离用 380 mm**（闭合前板平面到底座安装面中心）——这是仿真放置假设（SU-123），不是实测要求：用钢尺量实际值填 `measure.md` A9，后续一律按实测值做，不为了凑 380 硬推柜子。
 4. 先不上电，用手把每一格抽拉一遍，确认不脱胶、不卡死、行程末端有止挡。
 
-**通过标准**：用力推柜体不横移、不掀起；四角不翘；380 mm 用钢尺量过并记入 `measure.md`。
-**失败**：夹具夹不住或桌板太薄，先换夹具/垫板；柜子无法固定就用扎带或双面胶做临时限位，并在演示前重新量一遍。
-**出处**：`docs/drawers.md`「真机放行条件」第 1 条；SU-123 的仿真假设（380 mm、柜宽中线、柜底同高，均为仿真放置假设，不是实物尺寸）。
+**通过标准**：用力推柜体不横移、不掀起；四角不翘；380 mm 起点的实测值已记录；手拉每格顺滑。
+**失败**：夹具夹不住或桌板太薄，先换夹具/垫板；柜子无法固定就用扎带或双面胶做临时限位，并在演示前重新量一遍。摆好后如果俯拍相机看不全一格、或臂够不到格中心，**停下上报**，不要靠伸长臂/改安全参数去够。
+**出处**：`docs/drawers.md`「真机放行条件」第 1 条；SU-123 的 380 mm 是仿真假设。
 
-## 3. 上电与自检
+## 3. 上电与分项自检
+
+第一步只验设备，**不要**一上来就跑全量自检：`calib` 要等标定文件生成、`llm` 要密钥和网络，干净环境在这两项上必然 FAIL（`selfcheck.py` 的 `check_calibration` / `check_llm`）。
 
 ```bash
-python3 -m ddc.selfcheck            # 只读，不会上使能
-python3 -m ddc.selfcheck --only can,arm
+python3 -m ddc.selfcheck --only board,imports,can,arm,cameras,audio
 ```
 
-**通过标准**：全部 PASS。
+**通过标准**：这六项全部 PASS。`SKIP` 只允许出现在非 Linux 的检查上，板端不应有 SKIP。
 **失败**
 
 | 现象 | 处理 |
 |---|---|
-| `can` FAIL | 重新插 USB-CAN，`sudo bash vendor/pyAgxArm/pyAgxArm/scripts/linux/can_activate.sh can0 1000000`，再测 |
-| `arm` FAIL | 查 24 V 电源与航插，重新上电 |
-| Python 版本 FAIL | 板端必须是 3.10，`vendor/` 里的 wheel 是 cp310 |
+| `imports` FAIL | 按提示装缺的包；`pyorbbecsdk2` 需按 `scripts/install_rdk.sh` 用 `--no-deps` 装 |
+| `can` FAIL，提示 interface down | 用板端 SDK 里的脚本（**不在仓库里**，`vendor/` 不进 git）：先 `python3 -c 'import pyAgxArm,os;print(os.path.dirname(pyAgxArm.__file__))'` 找到路径，再 `sudo bash <该路径>/scripts/linux/can_activate.sh can0 1000000`；前提是板端已装 pyAgxArm（离线包 `vendor/` 或官方 SDK），并装了 `ethtool`、`can-utils`，且 `gs_usb` 模块在（`selfcheck` 的 `board` 项会查）。SDK 没装就先装离线包再来 |
+| `arm` FAIL | 查 24 V 电源与航插，重新上电；仍失败记下 firmware profile 与 fps，找松灵技术支持 |
+| `cameras` FAIL | 换 USB 3 口、查 `lsusb \| grep 2bc5`、确认 udev 规则；两台相机都在时先设序列号再测 |
+| `audio` FAIL | `arecord -l` 看有没有声卡；没有就用 `--text`，不影响机械臂 |
 
-**同时记下**：`selfcheck` 打印的两台相机序列号 → `DDC_OVERHEAD_SERIAL`、`DDC_WRIST_SERIAL`；声卡编号 → `DDC_AUDIO_IN`、`DDC_AUDIO_OUT`；写进 `~/ddc.env`（`chmod 600`）。
-**出处**：`docs/demo.md` 第 3 节第 1 步、第 4 节环境变量表。
+**同时记下**：`selfcheck` 打印的两台相机序列号 → `DDC_OVERHEAD_SERIAL`、`DDC_WRIST_SERIAL`；声卡编号 → `DDC_AUDIO_IN`、`DDC_AUDIO_OUT`；写进 `~/ddc.env` 后执行 `chmod 600 ~/ddc.env`。改完环境变量**重跑一次**上面这条命令，确认序列号生效（两台相机时不设序列号会提示 `set DDC_*_SERIAL`）。
+**出处**：`docs/demo.md` 第 3 节第 1 步、第 4 节环境变量表；`src/ddc/selfcheck.py` 的 `--only` 清单。
 
 ## 4. 实物量尺（贴任何东西之前）
 
@@ -70,19 +79,19 @@ python3 -m ddc.selfcheck --only can,arm
 2. 前板宽 × 高；
 3. 抽屉实际可拉出行程；
 4. 上下相邻格（含上一格下沿）的净空；
-5. 夹爪实际最大开口 + 单格拉动所需最大力。
+5. 夹爪实际开度 + 单格拉动所需最大力。
 
 **通过标准**：每一项都填进 `measure.md` 的「实测」列，并签字/写时间。
-**失败**：量不出来（被固定件挡住）就先松开重新摆，不要用仿真估值代替。
+**失败**：量不出来（被固定件挡住）就先松开重新摆，不要用仿真估值代替；量到的值与估计差很多时，按表里「量完后改什么」处理，不改安全参数。
 **出处**：`docs/sim-dimensions.md` 与 `src/ddc/sim/dimensions.py`（估计值来源）；`docs/drawers.md`「真机放行条件」第 1 条。
 
 ## 5. 贴 ArUco 与拉片（先只做 `r1c1`）
 
 **操作**
 
-1. 拿打印件先核对尺寸：ChArUco 一格量出来必须是 30.0 mm；ArUco 页上有 30 mm 与 100 mm 校验块，尺子量过再用。
-2. 按 `onsite/pdf/aruco_tags_a4.pdf` 贴 `r1c1` 的码（字典 `DICT_5X5_100`，id 见 PDF 表头）；贴在斜片侧边与预留贴标区，不要盖住斜片自由边。
-3. 按 `onsite/pdf/pull_tab_template_a4.pdf` 裁、折、贴拉片：座面贴在**前板中部**（水平居中线），座面上缘距前板顶约 23 mm、下缘距前板底约 1 mm（对应仿真 1–17 mm 区段）；竖鳍朝外，紫色面朝左右。
+1. 拿打印件先核对尺寸：ChArUco 一格量出来必须是 30.0 mm；ArUco 页底部有 30 mm 与 100 mm 校验块，尺子量过再用。
+2. 按 `onsite/pdf/aruco_tags_a4.pdf` 贴 `r1c1` 的码（字典 `DICT_5X5_100`，id 见 PDF 表头）：只贴在前板平面和斜片预留贴标区，**不要贴到紫色竖鳍上**——拉片识别用的是固定相机的紫色掩膜加深度（`src/ddc/sim/tab_vision.py`），不读 ArUco。这些码目前是备用定位，不卡任何现场步骤。
+3. 按 `onsite/pdf/pull_tab_template_a4.pdf` 裁、折、贴拉片：座面贴在**前板中部**（水平居中线），座面上缘距前板顶约 23 mm、下缘距前板底约 1 mm（对应仿真 1–17 mm 区段）；竖鳍朝外，鳍面竖直、法线朝左右，紫色面朝两侧。
 4. 胶带压实 30 s，手拉竖鳍 3 次确认不脱。
 
 **通过标准**：竖鳍左右各 20 mm 内无遮挡；手拉不脱；拉片不与上一格抽屉下沿干涉（目视 1 mm 以上间隙）。
@@ -91,61 +100,82 @@ python3 -m ddc.selfcheck --only can,arm
 
 ## 6. 手眼标定
 
+**先换板**：俯拍（eye-to-hand）时把 ChArUco 板夹在夹爪上，夹长边；腕部（eye-in-hand）时把板平放在台面上（`docs/demo.md` 第 3 节第 3 步）。
+
 ```bash
 python3 -m ddc.calibrate board --out calib/board_a4.png   # 仓库脚本生成，按 100% 打印
+# 板夹在爪上，手动摆到俯拍相机视野中央附近，然后：
 python3 -m ddc.calibrate overhead --backend real -n 20
+# 板平放台面，臂摆在能看全板的位置，然后：
 python3 -m ddc.calibrate wrist    --backend real -n 20
+python3 -m ddc.selfcheck --only calib
 ```
 
-**通过标准**：残差 < 3 mm / 1°，保留样本 ≥ 12/20；生成 `calib/handeye.json`。
-**失败**：板子没进视野 → 移动名义位姿重来；样本不足 → 改用更大的板子距离或加俯角；残差过大 → 检查是否打印缩放（量 30 mm）。
-**出处**：`docs/demo.md` 第 3 节第 3 步。
+**通过标准**：两次都打印 `residual: … mm, … deg`，残差 < 3 mm / 1°、保留样本 ≥ 12/20；`calib/handeye.json` 同时有 `T_base_overhead` 与 `T_flange_wrist`，`--only calib` 打印 PASS。
+**失败**：板子没进视野 → 移动名义位姿重来；样本不足 → 让板子在画面里更大；残差过大 → 先查打印是否缩放（量一格 30 mm）；换板后没重跑对应相机 → 那一项会缺 key，`--only calib` 会报 `missing [...]`。
+**出处**：`docs/demo.md` 第 3 节第 3 步；`src/ddc/calibrate.py`。
 
 ## 7. 示教点位
 
+先录 `ready`：`add-key` 以 `calib/poses.json` 里的 `ready` 作为「回到位」判据（没有就用仿真默认值），现场应该录真实的待命姿态。
+
 ```bash
-# 交接位必录，缺它真机拒绝交接
-python3 -m ddc.poses record hand_over --backend real
 python3 -m ddc.poses record ready --backend real
-# 每格开关关键帧（首尾都必须是 ready）
-python3 -m ddc.drawers add-key r1c1 open  --grip 0.03 --backend real
-python3 -m ddc.drawers add-key r1c1 close --grip 0.03 --backend real
+python3 -m ddc.poses record hand_over --backend real     # 交接位必录，缺它真机拒绝交接
 python3 -m ddc.poses list --backend real
-python3 -m ddc.poses goto hand_over --backend real
 ```
 
-**通过标准**：`calib/poses.json` 有 `hand_over`（和 `ready`）；`calib/drawers-taught.json` 有 `r1c1` 的 open/close；`goto` 逐个走一遍不碰柜体。
-**失败**：`hand_over` 录不上 → 真机助手和 `poses goto hand_over` 都会拒绝，不带 `--drawers` 也一样；重录，不要用仿真默认值。
-**出处**：`docs/demo.md` 第 3 节第 4 步；`docs/drawers.md`「软件入口」（真机只读 `calib/drawers-taught.json`）。
+`add-key` **一次只记一帧**：每次调用读当前关节，第一次必须站在 `ready`，之后每摆一个工作帧调一次，最后回到 `ready` 再调一次，才会打印 `saved N keyframes (ready → ready)` 并写进 `calib/drawers-taught.json`；中途停下只会打印 `staged … finish at ready to save`，不会保存。
+
+```bash
+# 以 r1c1 open 为例：站在 ready 调一次 → 拖到夹住竖鳍的工作帧调一次 → 拉到位的帧调一次 → 回 ready 再调一次
+python3 -m ddc.drawers add-key r1c1 open  --grip 0.03 --backend real
+python3 -m ddc.drawers add-key r1c1 close --grip 0.03 --backend real
+# 取物帧同样录：ready → 格上方 → 下探夹取 → 抬起 → ready
+python3 -m ddc.drawers add-key r1c1 pick  --grip 0.03 --backend real
+```
+
+可以 `python3 -m ddc.poses goto hand_over --backend real` 逐个确认交接位可达，但**跑完它会停在交接位、不在 `ready`**；下一步回放前必须先回 `ready`（第 8 步开头那条）。
+
+**通过标准**：`calib/poses.json` 有 `ready` 和 `hand_over`；`calib/drawers-taught.json` 里 `r1c1` 有 `open`、`close`、`pick` 三组，每组首尾都接近 `ready`。
+**失败**：`the first keyframe must be at the taught ready pose` → 先 `goto ready` 或手动回位再开始；录了一半点中断，重新从 `ready` 开始录该动作（旧的 staged 帧不会自动保存）；`hand_over` 录不上 → 真机助手和 `poses goto hand_over` 都会拒绝，重录，不要用仿真默认值。
+**出处**：`docs/demo.md` 第 3 节第 4 步；`src/ddc/drawers.py` 的 `add-key` 分派；`docs/drawers.md`「软件入口」（真机只读 `calib/drawers-taught.json`）。
 
 ## 8. `r1c1` 空载、低速
 
+`open`/`close` 是两个独立动作，分两次跑：
+
 ```bash
-python3 -m ddc.drawers run r1c1 open --backend real --confirm-start
+python3 -m ddc.drawers run r1c1 open  --backend real --confirm-start
 python3 -m ddc.drawers run r1c1 close --backend real --confirm-start
 ```
 
-**通过标准**：抽屉被拉到止挡附近（目视与手试一致），关合到底、无卡滞、无擦碰、腕部相机不碰前板；拉出量记进 `measure.md`。
-**失败**：卡住或夹空 → 停，人工复位到 `ready`、确认抽屉状态，重示教该格；连续两次失败就跳过这一格，不要转去下一格。
+**每跑一条之前**，人工确认三件事并保持到按回车：臂真的在 `ready`（不是刚 `goto hand_over` 的位置）、夹爪里没有东西、这只抽屉在预期的一端。`--confirm-start` 只是「操作者已确认」，程序不会替你检查；跑完打印的是 `trajectory finished; verify drawer position by hand`，真机没有抽屉位移传感器。
+**通过标准**：抽屉被拉到止挡附近（目视与手试一致），关合到底、无卡滞、无擦碰、腕部相机不碰前板；拉出量记进 `measure.md` A5。
+**失败**：卡住或夹空 → 停，人工复位到 `ready`、确认抽屉状态，重示教该动作；连续两次失败就跳过这一格，不要转去下一格。
 **出处**：`docs/drawers.md`「软件入口」「真机放行条件」第 2 条。
 
-## 9. `r1c1` 带方块整链
+## 9. `r1c1` 取物轨迹与带件整链
 
-先放 30 mm 方块，再跑整链（开 → 取 → 交接 → 关），空载通过才做。
+先单独验 `pick` 轨迹（缺 `pick` 时 `drawers run r1c1 pick` 会直接报 `missing keyframes for pick`，助手里的 `DrawerSkills.pick` 也会返回失败、不再夹取），再跑整链。
 
 ```bash
+# 1) 单独回放取物轨迹（抽屉要先按上面 open 打开）
+python3 -m ddc.drawers run r1c1 pick --backend real --confirm-start
+# 2) 登记清单（put 只写清单文件，不会凭空生成方块）
 python3 -m ddc.drawers put r1c1 红色方块
+# 3) 整链：开 → 取 → 交接 → 关
 python3 -m ddc.assistant --backend real --drawers --confirm-drawer-start --detector color --text
 # 输入：把红色方块拿出来放到交接区
 ```
 
-**通过标准**：方块离开抽屉、越过前壁、落在交接区（手能接到的位置），抽屉关回到底。
-**失败**：夹不稳 → 只演示空载开关；交接点不合适 → 重录 `hand_over` 再来一次；关程碰方块 → 见 SU-119 的「抬高 35 mm 外侧入口」，本单不复制参数，按现场重示教。
-**出处**：`docs/drawers.md`「SU-119」；`docs/demo.md` 第 1 节。
+**通过标准**：`pick` 回放后方块真的离开抽屉并被夹住（手拉住确认，`gripper_width() > 3 mm` 才算夹住）；整链里方块越过前壁、落到交接区、抽屉关回到底。
+**失败**：夹不稳 → 只演示空载开关；交接点不合适 → 回第 7 步重录 `hand_over` 再来；关程碰方块 → 见 SU-119 的「抬高 35 mm 外侧入口」，本单不复制参数，按现场重示教；`pick` 回放报缺帧 → 回第 7 步补录。
+**出处**：`docs/drawers.md`「SU-119」「软件入口」；`src/ddc/drawers.py` 的 `pick` 与 `run` 分派。
 
 ## 10. `r1c2`、`r1c3`
 
-重复第 5（贴标/贴片）、7（示教）、8（空载）、9（带件）四步，每格独立示教，不复用 `r1c1` 轨迹。
+重复第 5（贴标/贴片）、7（示教 ready 之外的 open/close/pick）、8（空载）、9（带件）四步，每格独立示教，不复用 `r1c1` 轨迹。
 **通过标准**：每格空载通过后才带件；三格全部关回。
 **失败**：任一格失败就只用已通过的格子做演示，演示词按格数改。
 **出处**：`docs/drawers.md`「软件入口」「真机放行条件」第 2 条；`docs/demo.md` 第 1 节演示表。
@@ -162,22 +192,30 @@ python3 -m ddc.assistant --backend real --detector color -c "红色的方块在�
 python3 -m ddc.assistant --backend real --voice --tts
 ```
 
-**通过标准**：离线颜色识别路径先通；再开语音，唤醒/降级按 `docs/demo.md` 第 2 节故障表。
-**失败**：ASR 断网 → `--text`；误唤醒 → `--voice --wake 小臂` 或 `--ptt`；全挂 → 播仿真录像讲解。
+**注意：不能承诺断网跑通。** `--detector color` 只把「识别物体」这一步换成本地颜色阈值；`assistant` 启动时仍会 `LLM.from_env()`（`src/ddc/assistant.py`），没有 `DDC_LLM_BASE_URL`／`DDC_LLM_API_KEY`（或 `DDC_VLM_*`）会直接抛 `RuntimeError`，有键但没网时第一句指令就会失败。所以：
+
+- 能跑 assistant 的前提是第 3 步的 env 里配好了大模型，且现场网络通（或走手机热点）。
+- 断网时可用的是 `selfcheck`、`calibrate`、`poses`、`drawers run`（都是本地程序），演示改走「抽屉 CLI + 人工解说」。
+
+**通过标准**：颜色识别路径先通，再开语音；唤醒/降级按 `docs/demo.md` 第 2 节故障表。
+**失败**：ASR 断网 → `--text`；误唤醒 → `--voice --wake 小臂` 或 `--ptt`；大模型连不上 → 换 base_url/模型，或直接不用 assistant，用 `drawers run` 走固定轨迹；全挂 → 播仿真录像讲解。
+**出处**：`docs/demo.md` 第 2 节故障表、第 1 节启动命令；`src/ddc/assistant.py` 的 `build_agent`。
 
 ## 13. 录现场备份视频
 
 三格各录一段完整整链（横屏、能同时看到抽屉和交接区），再加一段「自检 + 标定」过程。存到 U 盘 `backup/`，文件名带格子编号和日期。
-**通过标准**：本机可播放、文件大小非 0、已复制到 U 盘。
+**通过标准**：本机可播放、文件大小非 0、已复制到 U 盘，并且随便挑一段在另一台设备上打开过。
+**失败**：没录上/文件损坏 → 当场重录一段 30 秒的空载开关即可，不用重跑整链；U 盘没空间 → 先删旧录像腾空间，或退到手机录像；实在录不了 → 记下「无现场录像」，演示只能靠讲解和仿真录像。
 **出处**：`docs/demo.md` 第 2 节末（全部不行时播仿真录像）。
 
 ## 14. 12-06 / 12-07 每日开赛前 30 分钟
 
-1. `python3 -m ddc.selfcheck` 全 PASS；
-2. `python3 -m ddc.drawers run r1c1 open/close --backend real --confirm-start` 各一次；
+1. `python3 -m ddc.selfcheck --only board,imports,can,arm,cameras,audio` 全 PASS；
+2. `python3 -m ddc.drawers run r1c1 open --backend real --confirm-start`、`… close …` 各一次；
 3. 确认三格闭合、夹爪空、臂在 `ready`；
 4. 确认备份视频与 U 盘在身上。
 
+**失败**：自检有 FAIL 就先修该项（第 3 步的表）；修不好当天不开放真机演示，只做讲解 + 仿真录像，并在记录里写明原因。
 **出处**：`docs/demo.md` 第 3 节第 1、5 步；`docs/drawers.md`「真机放行条件」第 2 条。
 
 > 本清单中带「仿真假设」「仿真估计」字样的数值都不是实测，现场以 `measure.md` 的实测为准。
