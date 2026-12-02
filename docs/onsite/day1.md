@@ -9,18 +9,18 @@
 - 不确定就停：说「停下」、Ctrl+C 或按急停按钮；故障后人工确认抽屉/夹爪状态、复位到 `ready` 再重启（`docs/demo.md` 第 1 节末）。
 - 所有仿真数字都是估计值，不是实测；实测结果填 `measure.md`。**实测不满足就停下这个动作并上报，不用估值放行、也不为了凑仿真值改限位或安全参数。**
 
-## 0. 出发前一晚（12-03）
+## 0. 出发前一晚（12-03 晚）
 
 1. 按 `packing.md` 装箱并逐项打勾。
 2. 手机里存一份 `onsite.html`（离线可读），PDF 打印件放在随身包，不要托运。
-3. 记下 ddc lead 打好的代码 tag，写在这里：`____________`；U 盘里放该 tag 的完整仓库。
+3. 记下 ddc lead 打好的代码 tag，写在这里：＿＿＿＿＿＿＿＿（tag 名）；U 盘里放该 tag 的完整仓库。
 4. 在能上网的地方先跑一次 `python3 -m ddc.selfcheck --only imports`（只在有环境的机器上有意义），把缺的 Python 包装进离线包。
 
 **失败怎么办**
 
 - 打印件打不出来：先用手机看 `onsite.html`，到上海后找酒店/会场打印店按 100% 重打；三份 PDF 里有打印机和尺量说明，不要用「适应页面」凑。
 - U 盘里的仓库不完整：出发前用 `git clone --branch <tag> --depth 1` 重新拷一次，现场没有网络就补不了。
-- 配件缺项（尺、卡尺、卡纸）：在上海就地买；买不到就把对应步骤降级（例如没有卡尺只做目视 + 钢尺），并在记录里写清哪项没量。
+- 配件缺项（尺、卡尺、灰板）：先登记缺了哪件，停掉依赖它的步骤并上报；就地采购要另外确认，不默认买。降级（例如没有卡尺只做目视 + 钢尺）必须在记录里写清哪项没量。
 
 ## 1. 领机点交
 
@@ -43,10 +43,10 @@
 
 1. 确认桌板厚度、插座数量、排插是否允许使用（未获准就不用排插）。
 2. 底座夹具装到桌板，机械臂底座固定死；相机支架（Gemini 335 俯拍）固定。
-3. 柜子放在底座正前方，柜宽中线对齐底座中线、柜底与底座安装面同高。**起始距离用 380 mm**（闭合前板平面到底座安装面中心）——这是仿真放置假设（SU-123），不是实测要求：用钢尺量实际值填 `measure.md` A9，后续一律按实测值做，不为了凑 380 硬推柜子。
+3. 柜子放在底座正前方，柜宽中线对齐底座中线、柜底与底座安装面同高；距离只按**实物摆位、俯拍视野和臂可达性**确认，摆好后用钢尺量实际值填 `measure.md` A9。（仿真里用的 380 mm 只是估计栏里的一个参考值，不作为操作指令，也不作为通过条件。）
 4. 先不上电，用手把每一格抽拉一遍，确认不脱胶、不卡死、行程末端有止挡。
 
-**通过标准**：用力推柜体不横移、不掀起；四角不翘；380 mm 起点的实测值已记录；手拉每格顺滑。
+**通过标准**：用力推柜体不横移、不掀起；四角不翘；俯拍能看到整格、臂能到格中心；实际距离已量并记录；手拉每格顺滑。
 **失败**：夹具夹不住或桌板太薄，先换夹具/垫板；柜子无法固定就用扎带或双面胶做临时限位，并在演示前重新量一遍。摆好后如果俯拍相机看不全一格、或臂够不到格中心，**停下上报**，不要靠伸长臂/改安全参数去够。
 **出处**：`docs/drawers.md`「真机放行条件」第 1 条；SU-123 的 380 mm 是仿真假设。
 
@@ -58,7 +58,7 @@
 python3 -m ddc.selfcheck --only board,imports,can,arm,cameras,audio
 ```
 
-**通过标准**：这六项全部 PASS。`SKIP` 只允许出现在非 Linux 的检查上，板端不应有 SKIP。
+**通过标准**：`board`、`imports`、`can`、`arm`、`cameras` 必须 PASS；`audio` 允许 SKIP 或 FAIL——没有声卡就全程用 `--text`，不影响机械臂。`SKIP` 只允许出现在非 Linux 的检查上，板端前五项不应有 SKIP。
 **失败**
 
 | 现象 | 处理 |
@@ -66,10 +66,19 @@ python3 -m ddc.selfcheck --only board,imports,can,arm,cameras,audio
 | `imports` FAIL | 按提示装缺的包；`pyorbbecsdk2` 需按 `scripts/install_rdk.sh` 用 `--no-deps` 装 |
 | `can` FAIL，提示 interface down | 用板端 SDK 里的脚本（**不在仓库里**，`vendor/` 不进 git）：先 `python3 -c 'import pyAgxArm,os;print(os.path.dirname(pyAgxArm.__file__))'` 找到路径，再 `sudo bash <该路径>/scripts/linux/can_activate.sh can0 1000000`；前提是板端已装 pyAgxArm（离线包 `vendor/` 或官方 SDK），并装了 `ethtool`、`can-utils`，且 `gs_usb` 模块在（`selfcheck` 的 `board` 项会查）。SDK 没装就先装离线包再来 |
 | `arm` FAIL | 查 24 V 电源与航插，重新上电；仍失败记下 firmware profile 与 fps，找松灵技术支持 |
-| `cameras` FAIL | 换 USB 3 口、查 `lsusb \| grep 2bc5`、确认 udev 规则；两台相机都在时先设序列号再测 |
+| `cameras` FAIL | 换 USB 3 口、查 `lsusb | grep 2bc5`、确认 udev 规则；两台相机都在时先设序列号再测 |
 | `audio` FAIL | `arecord -l` 看有没有声卡；没有就用 `--text`，不影响机械臂 |
 
-**同时记下**：`selfcheck` 打印的两台相机序列号 → `DDC_OVERHEAD_SERIAL`、`DDC_WRIST_SERIAL`；声卡编号 → `DDC_AUDIO_IN`、`DDC_AUDIO_OUT`；写进 `~/ddc.env` 后执行 `chmod 600 ~/ddc.env`。改完环境变量**重跑一次**上面这条命令，确认序列号生效（两台相机时不设序列号会提示 `set DDC_*_SERIAL`）。
+**同时记下**：`selfcheck` 打印的两台相机序列号 → `DDC_OVERHEAD_SERIAL`、`DDC_WRIST_SERIAL`；声卡编号 → `DDC_AUDIO_IN`、`DDC_AUDIO_OUT`；写进 `~/ddc.env` 后执行 `chmod 600 ~/ddc.env`。
+
+写完要在**每个新终端**里加载并导出，否则程序读不到（`selfcheck.py`、`backend.py` 都读进程环境）：
+
+```bash
+set -a; . ~/ddc.env; set +a     # 同 docs/demo.md 第 1 节
+python3 -m ddc.selfcheck --only board,imports,can,arm,cameras,audio
+```
+
+确认这次不再提示 `set DDC_*_SERIAL`（两台相机时尤其要看）。
 **出处**：`docs/demo.md` 第 3 节第 1 步、第 4 节环境变量表；`src/ddc/selfcheck.py` 的 `--only` 清单。
 
 ## 4. 实物量尺（贴任何东西之前）
@@ -97,6 +106,8 @@ python3 -m ddc.selfcheck --only board,imports,can,arm,cameras,audio
 
 **材料以 `packing.md` 为准**：竖鳍和悬臂用 3 mm 灰板；300 g 卡纸一层只有 0.3–0.4 mm，PDF 第 1 页写的「叠 2–3 层」到不了 3 mm——**PDF 上的材料说明以本清单（本条 + `packing.md`）为准**，座面可以用 300 g 卡纸。
 
+**名义高度也以本清单为准**：悬臂占 z = 9–11 mm、竖鳍 z = 11–31 mm（`src/ddc/sim/scene.py` 的拉片几何）。PDF 第 2 页的侧视图只是示意，它把悬臂画在 8–10 mm、鳍画在 10–30 mm，差 1 mm，不要按图去对高度。
+
 **通过标准**：竖鳍左右各 20 mm 内无遮挡；手拉不脱；拉片不与上一格抽屉下沿干涉（目视 1 mm 以上间隙）。
 **失败**：粘不牢 → 换更宽的胶带或加扎带；位置偏 → 撕下重贴，**不要**靠夹爪去补偿（SU-117：横向成功区只有 0…+2 mm）。
 **出处**：`docs/drawers.md`「SU-117：可移除拉片」；SU-112 方案 B（斜片侧边 10–12 mm 小码 + 短编号）；打印说明见三份 PDF 的第 1 页。
@@ -104,6 +115,8 @@ python3 -m ddc.selfcheck --only board,imports,can,arm,cameras,audio
 ## 6. 手眼标定
 
 **先换板**：俯拍（eye-to-hand）时把 ChArUco 板夹在夹爪上，夹长边；腕部（eye-in-hand）时把板平放在台面上（`docs/demo.md` 第 3 节第 3 步）。
+
+**操作前提**：先把臂摆到名义姿态，然后**退出拖动示教**、让臂回到正常使能状态——之后程序会围绕这个名义姿态自动生成并执行 20 个采样姿态（`src/ddc/calibrate.py` 的 `collect`），过程中不要碰臂、不要留在示教模式。
 
 ```bash
 python3 -m ddc.calibrate board --out calib/board_a4.png   # 仓库脚本生成，按 100% 打印
@@ -114,7 +127,9 @@ python3 -m ddc.calibrate wrist    --backend real -n 20
 python3 -m ddc.selfcheck --only calib
 ```
 
-**通过标准**：两次都打印 `residual: … mm, … deg`，残差 < 3 mm / 1°、保留样本 ≥ 12/20；`calib/handeye.json` 同时有 `T_base_overhead` 与 `T_flange_wrist`，`--only calib` 打印 PASS。
+**通过标准**：两次都打印 `residual: … mm, … deg`，保留样本 ≥ 12/20；`calib/handeye.json` 同时有 `T_base_overhead` 与 `T_flange_wrist`，`--only calib` 打印 PASS。
+
+**精度口径有两处写法，按严的记**：`src/ddc/calibrate.py` 的说明是约 **3 mm / 0.5°**，`docs/demo.md` 第 3 节写的是 **< 3 mm / 1°**。现场以 3 mm / 0.5° 为目标；超过 1° 一定不算通过，介在两者之间就记下实测值并复核（重标或换更大的板面距离）。
 **失败**：板子没进视野 → 移动名义位姿重来；样本不足 → 让板子在画面里更大；残差过大 → 先查打印是否缩放（量一格 30 mm）；换板后没重跑对应相机 → 那一项会缺 key，`--only calib` 会报 `missing [...]`。
 **出处**：`docs/demo.md` 第 3 节第 3 步；`src/ddc/calibrate.py`。
 
@@ -168,13 +183,17 @@ python3 -m ddc.drawers add-key r1c1 pick --grip 0    --backend real   # 回 read
 
 **最后一帧必须用 `goto ready` 回位**：`READY_TOLERANCE` 只有 0.015 rad，手拖回去基本对不上。退出拖动示教模式 → `python3 -m ddc.poses goto ready --backend real` → 再调一次 `add-key`（带上该动作最后一帧的 `--grip`）。
 
-**中断怎么办**：staged 帧存在 `calib/drawers-taught.staging.json`，下一次 `add-key` 会**接着往后面追加**，旧残帧不会自动丢。中断后先清掉再重录：
+**中断怎么办**：staged 帧存在 `calib/drawers-taught.staging.json`，下一次 `add-key` 会**接着往后面追加**，旧残帧不会自动丢，直接回 `ready` 再录会把「残帧 + ready」存成正式轨迹。恢复分两种情况：
+
+- **这一格这个动作还没有正式轨迹**（第一次录）：直接清，`clear` 只会删掉 staging 里的残帧。
 
 ```bash
-python3 -m ddc.drawers clear r1c1 open --backend real   # 同时清正式文件和 staging
+python3 -m ddc.drawers clear r1c1 open --backend real
 ```
 
-可以 `python3 -m ddc.poses goto hand_over --backend real` 逐个确认交接位可达，但**跑完它会停在交接位、不在 `ready`**；下一步回放前必须先回 `ready`（第 8 步开头那条）。
+- **已经有正式轨迹、要重录**：`clear` 会**同时删掉正式轨迹和 staging**（`src/ddc/drawers.py` 的 `clear` 分支）。重录本来就要覆盖，所以可以清，但清之前要确认「这一格这个动作可以重录」；如果只想丢残帧、保留现有正式轨迹，就手工编辑 `calib/drawers-taught.staging.json`，删掉该格该动作的键，不要跑 `clear`。
+
+可以 `python3 -m ddc.poses goto hand_over --backend real` 逐个确认交接位可达，但**跑完它会停在交接位、不在 `ready`**；下一步回放前必须先回 `ready`：`python3 -m ddc.poses goto ready --backend real`（§8 开头那条是开抽屉，不是回 ready）。
 
 **通过标准**：`calib/poses.json` 有 `ready` 和 `hand_over`；`calib/drawers-taught.json` 里 `r1c1` 有 `open`、`close`、`pick` 三组，每组首尾都接近 `ready`，且每组里至少有一帧 `--grip 0`（合爪）。
 **失败**：`the first keyframe must be at the taught ready pose` → 先 `goto ready` 再开始；录到一半断了 → 先 `drawers clear r1c1 <动作> --backend real`，再从 `ready` 重录；`hand_over` 录不上 → 真机助手和 `poses goto hand_over` 都会拒绝，重录，不要用仿真默认值。
@@ -216,6 +235,8 @@ python3 -m ddc.assistant --backend real --drawers --confirm-drawer-start --detec
 # 输入：把红色方块拿出来放到交接区
 ```
 
+这条轨迹里的夹爪动作是示教时**逐帧**定的（接近张开 → 同一姿态合紧 → 抬起 → 松开），回放不会自己决定夹多宽；`gripper_width() > 3 mm` 只在已经下达过合爪命令之后才有判别力，不能拿固定张口当「夹住了」。
+
 第 2 步不能省：单独回放 `pick` 之后臂回到 `ready` 但**手里夹着方块、抽屉还开着**；而第 4 步的助手按「三格闭合、夹爪空」启动（`--confirm-drawer-start` 就是这个前提），不复位的话 `open` 会先把方块掉在 ready 位置，再按关着的轨迹去够拉片，臂会撞抽屉。
 
 **通过标准**：`pick` 回放后方块真的离开抽屉并被夹住（手拉住确认，`gripper_width() > 3 mm` 才算夹住）；整链里方块越过前壁、落到交接区、抽屉关回到底。
@@ -244,7 +265,9 @@ python3 -m ddc.assistant --backend real --voice --tts
 **注意：不能承诺断网跑通。** `--detector color` 只把「识别物体」这一步换成本地颜色阈值；`assistant` 启动时仍会 `LLM.from_env()`（`src/ddc/assistant.py`），没有 `DDC_LLM_BASE_URL`／`DDC_LLM_API_KEY`（或 `DDC_VLM_*`）会直接抛 `RuntimeError`，有键但没网时第一句指令就会失败。所以：
 
 - 能跑 assistant 的前提是第 3 步的 env 里配好了大模型，且现场网络通（或走手机热点）。
-- 断网时可用的是 `selfcheck`、`calibrate`、`poses`、`drawers run`（都是本地程序），演示改走「抽屉 CLI + 人工解说」。
+- 断网时可用的是 `selfcheck --only board,imports,can,arm,cameras,audio`（**不含 `llm`**，`llm` 要联网查模型列表）、`calibrate`、`poses`、`drawers run`，演示改走「抽屉 CLI + 人工解说」。
+
+**这两条真机命令是桌面模式**（没有 `--drawers`）：`-c` 和 `--voice` 走的是桌面找/指/拍流程。要跑它们必须**先把柜子移走、重新检查工作区**（`docs/demo.md` 第 1 节「备选：桌面找、指、拍」的前置），不能接在抽屉演示后面直接跑——柜子还在原位时桌面模式的臂会撞到它。
 
 **通过标准**：颜色识别路径先通，再开语音；唤醒/降级按 `docs/demo.md` 第 2 节故障表。
 **失败**：ASR 断网 → `--text`；误唤醒 → `--voice --wake 小臂` 或 `--ptt`；大模型连不上 → 换 base_url/模型，或直接不用 assistant，用 `drawers run` 走固定轨迹；全挂 → 播仿真录像讲解。
@@ -254,17 +277,17 @@ python3 -m ddc.assistant --backend real --voice --tts
 
 三格各录一段完整整链（横屏、能同时看到抽屉和交接区），再加一段「自检 + 标定」过程。存到 U 盘 `backup/`，文件名带格子编号和日期。
 **通过标准**：本机可播放、文件大小非 0、已复制到 U 盘，并且随便挑一段在另一台设备上打开过。
-**失败**：没录上/文件损坏 → 当场重录一段 30 秒的空载开关即可，不用重跑整链；U 盘没空间 → 先删旧录像腾空间，或退到手机录像；实在录不了 → 记下「无现场录像」，演示只能靠讲解和仿真录像。
+**失败**：没录上/文件损坏 → 当场重录一段 30 秒的空载开关即可，不用重跑整链；U 盘没空间 → 换一个存储介质（另一只 U 盘、手机或笔记本本地盘）；需要删除已有文件时另外确认，不默认删；实在录不了 → 记下「无现场录像」，演示只能靠讲解和仿真录像。
 **出处**：`docs/demo.md` 第 2 节末（全部不行时播仿真录像）。
 
 ## 14. 12-06 / 12-07 每日开赛前 30 分钟
 
-1. `python3 -m ddc.selfcheck --only board,imports,can,arm,cameras,audio` 全 PASS；
-2. `python3 -m ddc.drawers run r1c1 open --backend real --confirm-start`、`… close …` 各一次；
-3. 确认三格闭合、夹爪空、臂在 `ready`；
+1. 加载环境并自检：`set -a; . ~/ddc.env; set +a` → `python3 -m ddc.selfcheck --only board,imports,can,arm,cameras,audio`（`board`/`imports`/`can`/`arm`/`cameras` 必须 PASS，`audio` 允许 SKIP/FAIL）；
+2. **先确认起始状态**：三格全部闭合、夹爪里没有东西、臂在 `ready`、手边能立刻急停；
+3. 再各跑一次 `python3 -m ddc.drawers run r1c1 open --backend real --confirm-start` 和 `… close …`，每条之前重复第 2 步的三项确认；
 4. 确认备份视频与 U 盘在身上。
 
-**失败**：自检有 FAIL 就先修该项（第 3 步的表）；修不好当天不开放真机演示，只做讲解 + 仿真录像，并在记录里写明原因。
+**失败**：自检有 FAIL → 先修该项（第 3 步的表）；起始状态对不上 → 先人工复位，复位不了当天不开放真机；开合失败 → 停，人工确认抽屉位置和夹爪状态，连续两次失败当天不跑该格。任何一项修不好就只做讲解 + 仿真录像，并在记录里写明原因。
 **出处**：`docs/demo.md` 第 3 节第 1、5 步；`docs/drawers.md`「真机放行条件」第 2 条。
 
 > 本清单中带「仿真假设」「仿真估计」字样的数值都不是实测，现场以 `measure.md` 的实测为准。
