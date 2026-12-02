@@ -6,7 +6,9 @@ best grouping maximises score = sum of W[i, j] over the pairs in one group. As a
 
     E(x) = - sum_{i<j} W_ij sum_k x_ik x_jk  +  C sum_{(i,j) in cannot} sum_k x_ik x_jk  +  P sum_i (sum_k x_ik - 1)^2
 
-so a valid x (each item in exactly one group, no cannot pair together) has E = -score - P*n (offset).
+so a valid x (each item in exactly one group, no cannot pair together) has E = -score - P*n (offset). Only valid
+answers are ever handed back or compared (see penalties): an empty W is an empty grouping; a K that the cannot pairs
+do not fit in raises qubo.Infeasible.
 """
 import numpy as np
 
@@ -14,10 +16,12 @@ from ddc import qubo
 
 
 def penalties(W: np.ndarray, cannot) -> tuple[float, float]:
-    """(C, P), each just over the most any item can gain in one group (its positive W): from a state that breaks a
-    cannot pair or has an item in two groups or none, moving that item to an empty group (or dropping its second one)
-    then always lowers E, so the minimum is valid as long as K leaves a group empty. Any larger only raises the walls
-    the annealer has to climb (measured: 2-3x the gain sum froze it into near-random groups)."""
+    """(C, P), each just over the most any item can gain in one group (its positive W). That makes the QUBO minimum
+    valid when K leaves a group empty (moving the offending item there always lowers E), not otherwise: with every
+    group taken, dropping an item from all of them can cost less than any valid arrangement (3 items that all repel,
+    K=2). Penalties that cover that (the sum of |W|) froze the annealer into near-random groups (measured: x2, x3, x10
+    took the score of voices seed=1 from 3.596 to 3.359 / 2.833 / 1.086). So the minimum is only a candidate: solve()
+    keeps valid answers only (brute force: the lowest valid state; annealing: repaired, then polished)."""
     n = len(W)
     off = np.asarray(W, float) - np.diag(np.diag(W))
     w = float(np.max(np.maximum(off, 0).sum(1))) if n else 0.0
@@ -63,38 +67,120 @@ def valid(x, n: int, K: int, cannot) -> bool:
     return bool((X.sum(1) == 1).all()) and not violations(list(X.argmax(1)), cannot)
 
 
-def decode(x, W, cannot, K: int) -> tuple[list[int], int]:
-    """(labels, repaired): an item in exactly one group stays; one in none or several goes to the allowed group (of
-    its set ones, else any) it gains most in, else a group of its own. Repairs keep the output a grouping, always."""
+def encode(labels, K: int) -> np.ndarray:
+    x = np.zeros((len(labels), K), np.int8)
+    x[np.arange(len(labels)), labels] = 1
+    return x.ravel()
+
+
+def neighbours(n: int, cannot) -> list[set]:
+    adj = [set() for _ in range(n)]
+    for i, j in cannot:
+        adj[i].add(j)
+        adj[j].add(i)
+    return adj
+
+
+def color(n: int, cannot, K: int) -> list[int] | None:
+    """Some grouping into at most K groups with no cannot pair together, by backtracking (most constrained first), or
+    None when there is none."""
+    adj = neighbours(n, cannot)
+    order = sorted(range(n), key=lambda i: -len(adj[i]))
+    lab = [None] * n
+
+    def go(t: int) -> bool:
+        if t == n:
+            return True
+        i, top = order[t], max((l for l in lab if l is not None), default=-1)
+        used = {lab[j] for j in adj[i]}
+        for g in range(min(K, top + 2)):  # a new group only once: the rest are the same grouping renumbered
+            if g not in used:
+                lab[i] = g
+                if go(t + 1):
+                    return True
+        lab[i] = None
+        return False
+
+    return lab if go(0) else None
+
+
+def polish(labels, W, cannot, K: int) -> list[int]:
+    """Local search: move one item at a time to the allowed group (any of the K, empty ones too) where it gains most,
+    while that raises the score."""
+    W = np.asarray(W, float)
+    n, adj, lab = len(W), neighbours(len(W), cannot), np.array(labels)
+    for _ in range(100 * n):  # each move raises the score, so it ends; the cap only bounds the time
+        best = (1e-12, None, None)
+        for i in range(n):
+            g = np.bincount(lab, weights=W[i], minlength=K)
+            g[lab[i]] -= W[i, i]
+            g[[lab[j] for j in adj[i]]] = -np.inf
+            if (k := int(g.argmax())) != lab[i] and g[k] - g[lab[i]] > best[0]:
+                best = (g[k] - g[lab[i]], i, k)
+        if best[1] is None:
+            break
+        lab[best[1]] = best[2]
+    return lab.tolist()
+
+
+def repair(x, W, cannot, K: int) -> tuple[list[int], int]:
+    """(labels within K and the cannot pairs, items fixed) from any x: an item in exactly one group and clear of its
+    cannot partners stays; the rest go, most constrained first, to the allowed group they gain most in. If one has
+    none left, the grouping starts over from color(). Then polish(). Raises qubo.Infeasible if K cannot hold them."""
+    W = np.asarray(W, float)
     n = len(W)
     X = np.asarray(x).reshape(n, K)
-    bad = {tuple(sorted(p)) for p in cannot}
+    adj = neighbours(n, cannot)
     lab = [int(r.argmax()) if r.sum() == 1 else None for r in X]
-    fix = [i for i in range(n) if lab[i] is None]
+    for i, j in sorted(tuple(sorted(p)) for p in cannot):
+        if lab[i] is not None and lab[i] == lab[j]:
+            lab[j] = None
+    fix = sorted((i for i in range(n) if lab[i] is None), key=lambda i: -len(adj[i]))
     for i in fix:
-        opts = [k for k in (np.flatnonzero(X[i]) if X[i].any() else range(K))
-                if not any(lab[j] == k and tuple(sorted((i, j))) in bad for j in range(n))]
+        opts = [k for k in range(K) if k not in {lab[j] for j in adj[i]}]
+        if not opts:
+            if (lab := color(n, cannot, K)) is None:
+                raise qubo.Infeasible(f"K={K} 组放不下：不能同组的约束需要更多组")
+            break
         gain = {k: sum(W[i][j] for j in range(n) if lab[j] == k) for k in opts}
-        lab[i] = max(gain, key=gain.get) if gain else K + i
-    return canon(lab), len(fix)
+        lab[i] = max(gain, key=gain.get)
+    return polish(lab, W, cannot, K), len(fix)
 
 
 def solve(W, cannot=(), K: int | None = None, solver: str = "classical", seed: int = 0, timeout: float = 60.0) -> dict:
-    """Group the items of W through the QUBO; labels, score and violations are worked out here from the decoded
-    grouping, whichever solver answered."""
-    W = np.asarray(W, float)
+    """Group the items of W through the QUBO into at most K groups (default: one per item). The answer is always a
+    valid grouping: labels within K, no cannot pair together, and x / energy / valid are those of these labels.
+    An empty W gives an empty grouping; a K the cannot pairs do not fit in raises qubo.Infeasible."""
+    W = np.asarray(W, float).reshape(len(W), len(W))
     n = len(W)
-    K = n if K is None else min(K, n)
     cannot = [tuple(p) for p in cannot]
+    if K is not None and K < 1:
+        raise ValueError(f"K 至少是 1，不是 {K}")
+    K = n if K is None else min(K, n)
+    if n == 0:
+        return {"x": np.zeros(0, np.int8), "energy": 0.0, "valid": True, "solver_used": "classical",
+                "fallback_reason": None if solver == "classical" else "空输入，没有调用 metis", "n_vars": 0,
+                "seconds": 0.0, "labels": [], "score": 0.0, "violations": 0, "repaired": 0, "K": 0, "offset": 0.0}
+    if color(n, cannot, K) is None:
+        raise qubo.Infeasible(f"K={K} 组放不下：不能同组的约束需要更多组")
     Q, offset = build(W, cannot, K)
-    res = qubo.solve(Q, solver, check=lambda x: valid(x, n, K, cannot), timeout=timeout, seed=seed)
-    labels, repaired = decode(res["x"], W, cannot, K)
-    return res | {"labels": labels, "score": score(labels, W), "violations": violations(labels, cannot),
-                  "repaired": repaired, "K": K, "offset": offset}
+    fixed = {"n": 0}
+
+    def fix(x):
+        labels, fixed["n"] = repair(x, W, cannot, K)
+        return encode(labels, K)
+
+    res = qubo.solve(Q, solver, check=lambda x: valid(x, n, K, cannot), repair=fix, timeout=timeout, seed=seed)
+    labels = canon(res["x"].reshape(n, K).argmax(1).tolist())
+    x = encode(labels, K)  # the same grouping, numbered as labels are; every group number costs the same
+    assert valid(x, n, K, cannot)
+    return res | {"x": x, "energy": qubo.energy(Q, x), "labels": labels, "score": score(labels, W), "violations": violations(labels, cannot),
+                  "repaired": fixed["n"] if res["solver_used"] == "classical" else 0, "K": K, "offset": offset}
 
 
-def exact(W, cannot=()) -> list[int]:
-    """The best grouping by search over every set partition (branch and bound); for n up to about 12."""
+def exact(W, cannot=(), K: int | None = None) -> list[int] | None:
+    """The best grouping into at most K groups (None: any number) by search over every set partition (branch and
+    bound); for n up to about 12. None when the cannot pairs do not fit in K."""
     W = np.asarray(W, float)
     n = len(W)
     bad = {tuple(sorted(p)) for p in cannot}
@@ -109,14 +195,14 @@ def exact(W, cannot=()) -> list[int]:
         if i == n:
             best[:] = [cur, lab.copy()]
             return
-        for g in range(groups + 1):
+        for g in range(min(groups + 1, K or n)):
             if any(lab[j] == g and (j, i) in bad for j in range(i)):
                 continue
             lab[i] = g
             go(i + 1, max(groups, g + 1), cur + sum(W[j, i] for j in range(i) if lab[j] == g))
 
     go(0, 0, 0.0)
-    return best[1]
+    return best[1] if n else []
 
 
 def components(P, at: float = 0.5) -> list[int]:

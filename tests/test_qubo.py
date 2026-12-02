@@ -1,5 +1,8 @@
 import itertools
+import subprocess
+import sys
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -7,6 +10,18 @@ import pytest
 from ddc import qubo
 from ddc.qubo import cluster as cc
 from ddc.qubo import compare as cp
+
+
+@pytest.fixture(autouse=True, scope="module")
+def collect_around():
+    # shortcut: the full suite segfaulted in test_real_arm's rig (GC in a new thread, test order main..qubo..real_arm,
+    # same with this file at a496508; main alone and this file last both pass): a latent crash outside qubo that the
+    # garbage made here only times. Collecting on the main thread before and after keeps it from landing there; find
+    # the object (python-can / pyAgxArm fake bus) if it shows up again.
+    import gc
+    gc.collect()
+    yield
+    gc.collect()
 
 
 def rand_q(n, seed):
@@ -43,7 +58,7 @@ def test_metis_not_wired_falls_back_saying_so():
 @pytest.mark.parametrize("fake, why", [
     (lambda Q, t: 1 - qubo.brute(Q), "比经典解差"),
     (lambda Q, t: np.ones(len(Q)), "违反约束"),
-    (lambda Q, t: np.zeros(3), "形状"),
+    (lambda Q, t: np.zeros(3), "0/1 向量"),
     (lambda Q, t: 1 / 0, "出错"),
     (lambda Q, t: time.sleep(1), "超时"),
 ])
@@ -86,12 +101,183 @@ def test_exact_matches_enumeration():
     assert cc.score(cc.exact(W, cannot), W) == pytest.approx(best)
 
 
-def test_decode_always_gives_a_grouping_within_the_rules():
+def test_repair_always_gives_a_grouping_within_the_rules():
     W = np.full((4, 4), 0.3)
     cannot = [(0, 1), (2, 3)]
     for x in (np.zeros(12), np.ones(12)):
-        lab, fixed = cc.decode(x, W, cannot, 3)
-        assert fixed == 4 and cc.violations(lab, cannot) == 0 and len(lab) == 4
+        lab, fixed = cc.repair(x, W, cannot, 3)
+        assert fixed == 4 and cc.violations(lab, cannot) == 0 and len(lab) == 4 and max(lab) < 3
+
+
+# --- review SU-455, must fix 1: never a grouping that breaks a cannot pair or has more than K groups
+
+
+def sym(upper, n):
+    W = np.zeros((n, n))
+    W[np.triu_indices(n, 1)] = upper
+    return W + W.T
+
+
+def check_answer(r, W, cannot, K):
+    n = len(W)
+    assert r["valid"] and r["violations"] == 0 and max(r["labels"]) < K
+    assert (r["x"] == cc.encode(r["labels"], K)).all()  # x, energy and valid are the labels'
+    Q, offset = cc.build(W, cannot, K)
+    assert r["energy"] == pytest.approx(qubo.energy(Q, r["x"])) == pytest.approx(-r["score"] - offset)
+    assert r["score"] == pytest.approx(cc.score(cc.exact(W, cannot, K), W))
+
+
+def test_review_case_tight_k_gives_the_best_valid_grouping():
+    W, cannot = sym([.4, -.3, .05, -.5, .05, .25], 4), [(0, 1), (1, 2)]
+    check_answer(cc.solve(W, cannot, 2), W, cannot, 2)  # was [0,0,1,1], valid False
+
+
+def test_all_repelling_items_in_too_few_groups_still_valid():
+    W = sym([-.5] * 3, 3)  # dropping an item from every group used to beat any valid grouping
+    check_answer(cc.solve(W, [], 2), W, [], 2)
+
+
+def test_annealed_answers_are_valid_too():
+    rng = np.random.default_rng(8)
+    for seed in range(5):
+        W = sym(rng.normal(size=28), 8)
+        cannot = [(0, 1), (2, 3), (1, 5)]
+        r = cc.solve(W, cannot, 3, seed=seed)
+        assert r["n_vars"] > qubo.BRUTE_MAX
+        assert r["valid"] and r["violations"] == 0 and max(r["labels"]) < 3
+        assert (r["x"] == cc.encode(r["labels"], 3)).all()
+
+
+def test_repair_stays_within_k():
+    lab, _ = cc.repair(np.array([1, 0, 0, 1, 0, 0]), np.zeros((3, 3)), [(0, 2), (1, 2)], 2)  # used to make 3 groups
+    assert max(lab) < 2 and cc.violations(lab, [(0, 2), (1, 2)]) == 0
+
+
+def test_k_the_cannot_pairs_do_not_fit_in_raises():
+    with pytest.raises(qubo.Infeasible):
+        cc.solve(np.zeros((3, 3)), [(0, 1), (1, 2), (0, 2)], 2)
+    with pytest.raises(qubo.Infeasible):
+        qubo.solve(rand_q(4, 9), check=lambda x: False)
+
+
+def test_a_valid_metis_answer_is_not_judged_against_an_invalid_one(monkeypatch):
+    W, cannot = sym([.4, -.3, .05, -.5, .05, .25], 4), [(0, 1), (1, 2)]
+    monkeypatch.setattr(qubo, "metis", lambda Q, t: cc.encode(cc.exact(W, cannot, 2), 2))
+    r = cc.solve(W, cannot, 2, "metis")
+    assert r["solver_used"] == "metis" and r["fallback_reason"] is None
+    check_answer(r, W, cannot, 2)
+
+
+# --- must fix 2: Metis's answer is checked as it came, before any conversion
+
+
+@pytest.mark.parametrize("Q, raw", [([[1.0]], [256.0]), ([[1.0]], [np.nan]), ([[-1.0]], [1.49]), ([[1.0]], ["0"]),
+                                     ([[1.0]], None), ([[1.0]], [[0]]), ([[1.0]], [np.inf])])
+def test_metis_values_that_are_not_bits_fall_back(monkeypatch, Q, raw):
+    monkeypatch.setattr(qubo, "metis", lambda Q, t: raw)
+    r = qubo.solve(np.array(Q), "metis")
+    assert r["solver_used"] == "classical" and "0/1 向量" in r["fallback_reason"]
+
+
+def test_metis_bools_and_floats_that_are_bits_are_taken(monkeypatch):
+    for raw in ([True], [1.0]):
+        monkeypatch.setattr(qubo, "metis", lambda Q, t: raw)
+        assert qubo.solve(np.array([[-1.0]]), "metis")["solver_used"] == "metis"
+
+
+# --- should fix: a hung Metis call holds neither solve() nor the process; errors do not leak the request
+
+
+def test_hung_metis_does_not_hold_the_exit():
+    code = ("import threading, numpy as np\nfrom ddc import qubo\n"
+            "qubo.metis = lambda Q, t: threading.Event().wait()\n"
+            "for _ in range(3): print(qubo.solve(np.eye(3), 'metis', timeout=0.1)['fallback_reason'])\n")
+    t = time.perf_counter()
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0 and out.stdout.count("超时") == 3, out.stderr
+    assert time.perf_counter() - t < 20
+
+
+def test_metis_error_reason_carries_no_request_details(monkeypatch):
+    def boom(Q, t):
+        raise RuntimeError("POST https://metis.example/api?key=SECRET123 Authorization: Bearer SECRET123")
+    monkeypatch.setattr(qubo, "metis", boom)
+    r = qubo.solve(rand_q(3, 10), "metis")
+    assert r["fallback_reason"] == "metis 出错：RuntimeError"
+
+
+# --- should fix: K can cut the best grouping off, and the tables show both
+
+
+def test_k_cut_is_reported():
+    P = np.full((5, 5), .10)
+    P[0, :] = P[:, 0] = .60
+    np.fill_diagonal(P, 1)
+    comp, ek, eall, q = cp.todos_case(P, [0, 1, 2, 3, 4])
+    assert comp["组数"] == 1 and "K=3" in ek["方法"] and "不限 K" in eall["方法"]
+    assert ek["目标值"] == pytest.approx(-0.2) and eall["目标值"] == pytest.approx(0.1) and eall["组数"] == 4
+    assert q["目标值"] == pytest.approx(ek["目标值"])
+
+
+# --- should fix: the todo generator writes every bridge it says it does
+
+
+def test_todos_bridges_are_all_written_and_symmetric():
+    for seed in range(5):
+        P, truth = cp.todos(seed, chains=3, spread=0)
+        assert (P == P.T).all()
+        cross = [(i, j) for i in range(len(P)) for j in range(i + 1, len(P)) if truth[i] != truth[j]]
+        assert sum(P[i, j] == .75 for i, j in cross) == 3
+        assert not (cp.todos(seed, chains=0, spread=0)[0] == .75).any()
+
+
+# --- should fix: unbiased seeds, losses listed
+
+
+def test_sweep_lists_losses_too():
+    sw = cp.sweep(seeds=[6])
+    (voice,), (todo,) = sw.values()
+    assert voice["QUBO ARI"] < voice["基线 ARI"]  # seed 6: QUBO scores higher, yet groups worse than greedy
+    assert voice["QUBO 目标值"] >= voice["基线目标值"] and "差 1 次" in cp.tally([voice])
+    assert voice["QUBO 违反约束"] == todo["QUBO 违反约束"] == 0
+
+
+# --- should fix: a manual apart pin, as each side reads it
+
+
+def test_apart_pin_greedy_checks_only_the_leader_qubo_keeps_it():
+    vs, V, truth, link, apart = cp.apart_case()
+    greedy, _, _, q = cp.speakers_case(vs, V, truth, link, apart=apart)
+    assert greedy["违反约束"] == 1 and greedy["组数"] == 1
+    assert q["违反约束"] == 0 and q["ARI"] == 1
+
+
+# --- small ones
+
+
+def test_empty_input_is_an_empty_grouping():
+    r = cc.solve(np.zeros((0, 0)))
+    assert r["labels"] == [] and r["score"] == 0 and r["valid"]
+    assert "空输入" in cc.solve([], solver="metis")["fallback_reason"]
+    assert cc.exact(np.zeros((0, 0))) == []
+    with pytest.raises(ValueError):
+        cc.solve(np.zeros((2, 2)), K=0)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.skipif(not (ROOT / ".git").exists(), reason="not a git checkout")
+def test_fork_secrets_and_databases_stay_out_of_git():
+    for path in ("server/.env", "server/live.db", "server/data/live.db", "server/alldayrec/.env", "server/x.db-wal"):
+        assert subprocess.run(["git", "check-ignore", "-q", f"vendor/alldayrec/{path}"], cwd=ROOT).returncode == 0, path
+    assert subprocess.run(["git", "check-ignore", "-q", "vendor/alldayrec/server/alldayrec/speakers.py"], cwd=ROOT).returncode == 1
+
+
+def test_docs_penalty_matches_the_code():
+    C, P = cc.penalties(np.array([[0, .5], [.5, 0]]), [])
+    assert C == P == pytest.approx(.5 * 1.1 + .01)
+    assert "1.1 + 0.01" in (ROOT / "docs/quantum.md").read_text()
 
 
 def test_ari():
@@ -100,26 +286,26 @@ def test_ari():
 
 
 def test_trap_greedy_errs_qubo_does_not():
-    greedy, best, q = cp.speakers_case(*cp.trap())
+    greedy, best, _, q = cp.speakers_case(*cp.trap())
     assert greedy["ARI"] < 1 and greedy["目标值"] < best["目标值"]
     assert q["ARI"] == best["ARI"] == 1 and q["目标值"] == best["目标值"] and q["违反约束"] == 0
 
 
 def test_synthetic_voices_qubo_reaches_the_best_and_keeps_conversations_apart():
     vs, V, truth = cp.voices(1)
-    greedy, best, q = cp.speakers_case(vs, V, truth, 0.5)
+    greedy, best, _, q = cp.speakers_case(vs, V, truth, 0.5)
     assert q["目标值"] == pytest.approx(best["目标值"]) and q["违反约束"] == 0
     assert q["ARI"] >= greedy["ARI"]
 
 
 def test_chain_components_merge_all_qubo_splits():
-    comp, best, q = cp.todos_case(*cp.chain())
+    comp, best, _, q = cp.todos_case(*cp.chain())
     assert comp["组数"] == 1 and comp["ARI"] == 0
     assert q["ARI"] == best["ARI"] == 1
 
 
 def test_synthetic_todos_qubo_beats_components():
-    comp, best, q = cp.todos_case(*cp.todos(1))
+    comp, best, _, q = cp.todos_case(*cp.todos(1))
     assert q["目标值"] == pytest.approx(best["目标值"]) and q["ARI"] > comp["ARI"]
 
 
