@@ -23,6 +23,7 @@ import numpy as np
 
 from ddc import poses, robot
 from ddc.drawers import (
+    READY_TOLERANCE,
     SIM_CLOSED_MAX, SIM_OPEN_MIN_RATIO, SIM_OPEN_OVERRUN_MAX, DrawerBox, DrawerSkills, Inventory, play_keys,
 )
 from ddc.perception import ColorDetector
@@ -127,7 +128,8 @@ def _trace_motion(world: SimWorld, did: str, body_name: str | None) -> tuple[dic
                        if model.body(model.geom_bodyid[g]).name.startswith("drawer_r2c")]
         targets = {"cube": [cube], "handle": [original], "upper_row": upper_geoms}
         clearances = report["wrist_retreat_clearance"] = {}
-    allowed_surfaces = {"pick": body_name, "handover": body_name, "close": panel, "retreat": None}
+    allowed_surfaces = {"pick": body_name, "handover": body_name, "close": panel, "retreat": None,
+                        "manual_close": None}
 
     def observe(phase):
         nonlocal steps, previous, label_clearance
@@ -138,7 +140,7 @@ def _trace_motion(world: SimWorld, did: str, body_name: str | None) -> tuple[dic
                 gap = 1000 * min(mujoco.mj_geomDistance(model, data, wrist, g, .60, None) for g in geoms)
                 if name not in clearances or gap < clearances[name]["mm"]:
                     clearances[name] = {"mm": gap, "time_s": world.time}
-        if phase not in ("pick", "handover", "retreat", "close"):
+        if phase not in ("pick", "handover", "retreat", "close", "manual_close"):
             report["peak_pull_mm"] = max(report["peak_pull_mm"], float(data.qpos[drawer_q]) * 1000)
         width = float(data.qpos[arm._finger_q] - data.qpos[arm._finger_mirror_q]) * 1000
         grasping = set()
@@ -265,7 +267,7 @@ def r1c1_tab_offset(args):
 def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, trace_grasp: bool = False,
                  opening=None, force_n=None, capture=None, open_close_only: bool = False,
                  locate_tab: bool = False, shared: SimWorld | None = None, payload=None,
-                 handover_joints=None) -> dict:
+                 handover_joints=None, manual_close: bool = False) -> dict:
     box = pl.box
     row, _ = box.parse(did)
     required = row == 1
@@ -301,6 +303,11 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
         "pitch_deg": BONUS_OPEN_PITCH if bonus else plan.pitch, "yaw_deg": 0.0 if bonus else plan.yaw,
         "status": "fail", "reason": f"{plan.stage}: {plan.reason}" if not plan.ok else "",
     }
+    if manual_close:
+        result.update(close_mode="simulated_manual", robot_push_verified=False)
+        if not plan.ok and plan.open_keys is not None:
+            result["robot_push_precheck_failure"] = result["reason"]
+            result["reason"] = ""
     if detection is not None:
         result["tab_detection"] = detection
     check_payload = (required or bonus) and not open_close_only
@@ -324,7 +331,7 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
         return result
 
     keys = {"open": plan.open_keys}
-    if plan.close_keys is not None:
+    if plan.close_keys is not None and not manual_close:
         keys["close"] = plan.close_keys
     trace_grasp |= opening is not None
     inv = Inventory(scratch / f"{did}.json")
@@ -406,7 +413,7 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
                     if np.max(np.abs(world.data.ctrl[world.arm._act] - push_entry)) < 1e-9:
                         push_entry = None
                 if trace_grasp:
-                    trace(active)
+                    trace("manual_close" if active == "manual_close_end" else active)
                 if capture is not None:
                     capture(world, active)
 
@@ -418,7 +425,13 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
         if force_n is not None:
             grip_range[0] = -force_n
         try:
-            if plan.ok:
+            if manual_close:
+                open_keys = routines[did]["open"]
+                open_ok = ds._replay(open_keys)
+                if open_ok:
+                    ds.open_id = did  # replay-only: this simulation has no robot close routine
+                open_msg = "" if open_ok else "open-only replay did not complete"
+            elif plan.ok:
                 open_ok, open_msg = ds.open(did)
             else:
                 # A safe opening path may be evaluated even if no safe push was found. Do not
@@ -431,7 +444,7 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
             capture(world, "open_end")
         result.update(open_replayed=open_ok, pulled_mm=pulled * 1000)
         open_verified = open_ok and box.max_pull * SIM_OPEN_MIN_RATIO <= pulled <= box.max_pull + SIM_OPEN_OVERRUN_MAX
-        failures = [result["reason"]] if not plan.ok else []
+        failures = [result["reason"]] if not plan.ok and not manual_close else []
         if opening is not None:
             trace_report = result["motion_trace"]
             open_clear = not any(depth >= 1.0 for name, depth in trace_report["unexpected_contacts"].items()
@@ -452,7 +465,7 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
             failures.append(open_msg or "open outside accepted travel range")
         result["open_verified"] = bool(open_verified)
 
-        if check_payload and plan.ok:
+        if check_payload and (plan.ok or manual_close):
             if "pick" not in keys:
                 failures.append("no kinematic pick plan")
             elif open_verified:
@@ -509,7 +522,7 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
                         if not delivered:
                             failures.append("item did not reach the handover area")
 
-        close_plan_ok = plan.ok and (not needs_handover or payload_delivered)
+        close_plan_ok = not manual_close and plan.ok and (not needs_handover or payload_delivered)
         if opening is not None and open_ok and open_clear and close_plan_ok:
             start_pull = float(world.data.qpos[jq])
             result["close_start_mm"] = start_pull * 1000
@@ -547,6 +560,29 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
             clearance = result["motion_trace"]["wrist_retreat_clearance"]
             if any(value["mm"] <= 0 for value in clearance.values()):
                 failures.append("wrist camera did not clear the payload, handle or upper row on departure")
+        if manual_close and any(depth >= 1.0 for depth in result["motion_trace"]["unexpected_contacts"].values()):
+            failures.append("unexpected arm contact (>=1 mm) before simulated manual close")
+        if manual_close and payload_delivered and not failures:
+            phase = "manual_close"
+            result["close_start_mm"] = float(world.data.qpos[jq]) * 1000
+            manual_ok, manual_msg = simulate_manual_close(world, did, sk.poses["ready"], holding=sk.holding)
+            phase = "manual_close_end"
+            world.settle(.8)
+            residual = abs(float(world.data.qpos[jq]))
+            if residual > SIM_CLOSED_MAX * 1000:
+                manual_ok, manual_msg = False, "drawer did not remain seated after simulated manual close"
+            result["residual_mm"] = residual * 1000
+            unexpected = result["motion_trace"]["unexpected_contacts"]
+            if any(name.startswith("manual_close:") and (depth >= 1.0 or f" -> {did}_" in name)
+                   for name, depth in unexpected.items()):
+                manual_ok, manual_msg = False, "unexpected arm contact during simulated manual close"
+            result["manual_close_verified"] = manual_ok
+            if capture is not None:
+                capture(world, "manual_close_end")
+            if not manual_ok:
+                failures.append(manual_msg)
+        if manual_close and not result.get("manual_close_verified") and not failures:
+            failures.append("manual close requires successful robot pick and handover")
         if trace_grasp:
             samples = [s for s in result["motion_trace"]["samples"] if s[1] == "pull"]
             touched = [s for s in samples if s[-1]]
@@ -568,6 +604,12 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
                 "open_grasp": reference_pose(world, routines[did]["open"][plan.engage_index, :6]),
                 "hand_over": reference_pose(world, sk.poses["hand_over"]),
             }
+            if "pick" in routines[did] and result.get("pick_verified"):
+                pick_keys = routines[did]["pick"]
+                first_closed = int(np.flatnonzero(pick_keys[:, 6] == 0.0)[0])
+                result["reference"]["payload_grasp"] = reference_pose(world, pick_keys[first_closed, :6])
+            if manual_close:
+                result["reference"]["close_mode"] = "manual; no validated robot push pose"
             if result.get("close_replayed"):
                 result["reference"]["push"] = reference_pose(world, routines[did]["close"][push.push_entry_index + 1, :6])
                 result["reference"]["push_panel_contact_xyz_mm"] = result["push"]["nominal_first_contact_xyz_mm"]
@@ -580,6 +622,27 @@ def check_drawer(pl: Planner, did: str, scratch: Path, *, bonus: bool = False, t
                 world.remove_step_hook(movement)
             if observe is not None:
                 world.remove_step_hook(observe)
+
+
+def simulate_manual_close(world: SimWorld, did: str, ready: np.ndarray, *, holding: bool) -> tuple[bool, str]:
+    """Model an operator with external slide force, without moving the arm or resetting the scene."""
+    if holding or world.arm.halted or np.max(np.abs(world.arm.joint_angles() - ready)) > READY_TOLERANCE:
+        return False, "manual close requires an empty arm at ready"
+    joint = world.model.joint(f"drawer_{did}")
+    slide = world.data.joint(f"drawer_{did}").qpos
+    applied = world.data.qfrc_applied
+    dof = joint.dofadr[0]
+    deadline = world.time + 4.
+    # External force is a simulation input, not measured human effort or a hardware setting.
+    try:
+        applied[dof] = -1.25
+        while slide[0] > .0005 and world.time < deadline:
+            world.step()
+    finally:
+        applied[dof] = 0.
+    world.settle(.3)
+    ok = abs(float(slide[0])) <= SIM_CLOSED_MAX
+    return ok, "" if ok else "simulated manual close did not seat the drawer"
 
 
 def push_report(plan) -> dict:
@@ -642,10 +705,11 @@ def reference_pose(world: SimWorld, joints: np.ndarray) -> dict:
 
 
 def run_bottom(box: DrawerBox, drawers: tuple[str, ...], scratch: Path, *, empty=False, continuous=False,
-               capture=None) -> list[dict]:
+               capture=None, manual_r1c2: bool = False) -> list[dict]:
     """Bottom-row trials; continuous mode preserves every drawer, cube and arm state."""
     if not continuous:
-        return [run_bottom(box, (did,), scratch, empty=empty, continuous=True, capture=capture)[0] for did in drawers]
+        return [run_bottom(box, (did,), scratch, empty=empty, continuous=True, capture=capture,
+                           manual_r1c2=manual_r1c2)[0] for did in drawers]
     pl = Planner(box, tab_offsets=dict.fromkeys(BOTTOM, (0., 0.)))
     try:
         picks = {} if empty else {did: pl.plan_pick(did, obj_w=CUBE_SIDE, obj_h=CUBE_SIDE) for did in drawers}
@@ -683,7 +747,8 @@ def run_bottom(box: DrawerBox, drawers: tuple[str, ...], scratch: Path, *, empty
             opening = {**TAB_OPENING, "pitch": TAB_OPEN_PITCH[did]}
             result = check_drawer(live, did, scratch, opening=opening, open_close_only=empty, locate_tab=True,
                                   capture=record if capture is not None else None, shared=world,
-                                  payload=picks.get(did), handover_joints=place)
+                                  payload=picks.get(did), handover_joints=place,
+                                  manual_close=manual_r1c2 and did == "r1c2")
             result["start_s"] = start_time
             result["end_s"] = world.time
             result["initial_drawer_mm"] = {d: s * 1000 for d, s in start.items()}
@@ -715,6 +780,8 @@ def main(argv=None) -> int:
     parser.add_argument("--bottom-tabs", action="store_true", help="bottom row with RGB-D-localized removable tabs")
     parser.add_argument("--continuous", action="store_true", help="with --bottom-tabs: run all three in one unchanged world")
     parser.add_argument("--push-only", action="store_true", help="with --bottom-tabs: push the empty drawer from the nominal open position")
+    parser.add_argument("--manual-r1c2", action="store_true",
+                        help="with --bottom-tabs: simulate a person closing r1c2 after the robot's pick and handover")
     add_r1c1_opening_options(parser)
     parser.add_argument("--thickness-mm", type=float, default=1000 * defaults.handle_thickness)
     parser.add_argument("--angle-deg", type=float, default=np.degrees(defaults.handle_angle))
@@ -735,6 +802,8 @@ def main(argv=None) -> int:
         parser.error("--continuous requires --bottom-tabs and the three bottom drawers in demo order with payloads")
     if args.push_only and (not args.bottom_tabs or args.open_close_only):
         parser.error("--push-only requires --bottom-tabs without --open-close-only")
+    if args.manual_r1c2 and (not args.bottom_tabs or "r1c2" not in drawers or args.open_close_only or args.push_only):
+        parser.error("--manual-r1c2 requires a bottom-tab payload run containing r1c2")
     if args.bottom_tabs and (not set(drawers) <= set(BOTTOM) or args.locate_tab or
                             any(v is not None for v in (args.opening, args.pitch_deg, args.depth,
                                                        args.z_bias_mm, args.hook_lift_mm, args.force_n)) or
@@ -770,6 +839,8 @@ def main(argv=None) -> int:
         report["scene"]["box_m"] = asdict(measured)
         report["scene"]["bottom_tabs"] = True
         report["continuous"] = args.continuous
+        if args.manual_r1c2:
+            report["r1c2_close_mode"] = "simulated_external_force_not_robot_push"
         if args.push_only:
             report["initialization"] = "empty drawer initialized at nominal opening, no opening replay"
     elif geometry_override:
@@ -783,7 +854,8 @@ def main(argv=None) -> int:
             unique_drawers = tuple(dict.fromkeys(drawers))
             report["results"] = ([check_push(measured, did) for did in unique_drawers] if args.push_only else
                                  run_bottom(measured, unique_drawers, Path(tmp),
-                                            empty=args.open_close_only, continuous=args.continuous))
+                                            empty=args.open_close_only, continuous=args.continuous,
+                                            manual_r1c2=args.manual_r1c2))
             for result in report["results"]:
                 print_result(result)
         else:

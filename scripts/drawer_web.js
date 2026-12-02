@@ -14,6 +14,7 @@ const phases = {
   approach: '接近', engage: '尝试就位', pull: '尝试拉出', release: '卸载／退回',
   open_end: '开程结束', pick: '取物', handover: '交接', retreat: '交接后撤离／外侧接近',
   close: '推前板关程', close_end: '关程结束',
+  manual_close: '人工关抽屉（仿真）', manual_close_end: '人工关合结束（仿真）',
 };
 
 const mm = (m, digits = 0) => (1000 * m).toFixed(digits);
@@ -187,7 +188,7 @@ async function main() {
     jumps.hidden = !model.cells;
     el('pinch').hidden = Boolean(model.cells);
     if (model.cells) {
-      model.sliders = Object.keys(model.cells).map(id => model.parts.drawer.getObjectByName(id));
+      model.sliders = (model.drawer_ids ?? Object.keys(model.cells)).map(id => model.parts.drawer.getObjectByName(id));
       for (const [id, { start }] of Object.entries(model.cells)) {
         const button = document.createElement('button');
         button.textContent = id;
@@ -197,8 +198,8 @@ async function main() {
       el('peak').hidden = el('retreat').hidden = true;
       el('end').textContent = '回放终点';
       el('result').textContent = `MuJoCo ${model.mujoco} · ${model.revision} · 拉出 / 关后余量：`
-        + Object.entries(model.cells).map(([id, { travel, residual }]) =>
-          ` ${id} ${travel.toFixed(2)} / ${residual.toFixed(2)} mm`).join('；');
+        + Object.entries(model.cells).map(([id, { travel, residual, manual }]) =>
+          ` ${id}${manual ? '（人工关）' : ''} ${travel.toFixed(2)} / ${residual.toFixed(2)} mm`).join('；');
       show(0);
       return;
     }

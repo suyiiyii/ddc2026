@@ -17,7 +17,8 @@ DRAWER = "r1c1"
 ROBOT_MESHES = ("base_link", *(f"link{i}" for i in range(1, 7)), "flange",
                 "gripper_base", "gripper_link1", "gripper_link2")
 HERE = Path(__file__).resolve().parent
-PHASES = ("approach", "engage", "pull", "release", "open_end", "pick", "handover", "retreat", "close", "close_end")
+PHASES = ("approach", "engage", "pull", "release", "open_end", "pick", "handover", "retreat", "close", "close_end",
+          "manual_close", "manual_close_end")
 ARUCO_SIZE = 0.011  # visual only, in metres
 
 
@@ -259,12 +260,13 @@ def write_page(models, modules, output, model_license, comparison=""):
     print(f"{output}: {len(content):,} bytes")
 
 
-def capture_bottom(out, modules, model_license, *, partial=False):
+def capture_bottom(out, modules, model_license, *, partial=False, manual_r1c2=False, middle_only=False):
     import mujoco as mj
 
     from ddc.drawers import DrawerBox
 
     box = DrawerBox()
+    drawers = ("r1c2",) if middle_only else BOTTOM
     model = None
     records = []
     steps = 0
@@ -273,23 +275,30 @@ def capture_bottom(out, modules, model_license, *, partial=False):
         nonlocal model, steps
         model = world.model
         phase = PHASES.index(phase)
-        if steps % 20 == 0 or records[-1][1:3] != (did, phase):
+        # 12.5 samples per simulated second = 25 per video second at 2×, plus stage boundaries.
+        if steps % 40 == 0 or records[-1][1:3] != (did, phase):
             records.append((world.time, did, phase, world.data.qpos.copy()))
         steps += 1
 
     with TemporaryDirectory(prefix="ddc-bottom-web-") as scratch:
-        results = run_bottom(box, BOTTOM, Path(scratch), continuous=True, capture=record)
+        results = run_bottom(box, drawers, Path(scratch), continuous=True, capture=record, manual_r1c2=manual_r1c2)
     (out / "replay-physics.json").write_text(
-        json.dumps({"mujoco": mj.__version__, "continuous": True, "results": results}, indent=2, ensure_ascii=False) + "\n")
+        json.dumps({"mujoco": mj.__version__, "continuous": not middle_only,
+                    "manual_r1c2": manual_r1c2, "results": results}, indent=2, ensure_ascii=False) + "\n")
     write_bottom_reference(results, out / "仿真参考，不能直接给真机回放.json", box)
     passed = tuple(r["drawer"] for r in results if r["status"] == "pass")
-    if not passed or (passed != BOTTOM and not partial):
-        raise RuntimeError("continuous chain did not pass; see replay-physics.json")
-    if passed != BOTTOM:
+    if not passed or (passed != drawers and not partial):
+        raise RuntimeError("requested replay did not pass; see replay-physics.json")
+    if passed != drawers:
         records = [row for row in records if row[1] in passed]
         results = [r for r in results if r["status"] == "pass"]
-    revision = "底排三格 · 连续整链" if passed == BOTTOM else f"部分验证 · {' → '.join(passed)}"
-    stem = "drawer-bottom" if passed == BOTTOM else "drawer-partial"
+        revision, stem = f"部分验证 · {' → '.join(passed)}", "drawer-partial"
+    elif middle_only:
+        revision, stem = "r1c2 单格 · 人工关（仿真）", "drawer-r1c2-manual"
+    elif manual_r1c2:
+        revision, stem = "底排三格 · r1c2 人工关（仿真）", "drawer-bottom-manual"
+    else:
+        revision, stem = "底排三格 · 连续整链", "drawer-bottom"
 
     prefix = out / "bottom"
     moving, rest, _, mounting = export_geometry(model, box, BOTTOM, prefix)
@@ -301,10 +310,11 @@ def capture_bottom(out, modules, model_license, *, partial=False):
         frames.append([round(time - first, 3), phase, -1000 * offsets[BOTTOM.index(did)], offsets,
                        mesh_poses(model, rest, qpos, moving), did])
     cells = {r["drawer"]: {"start": next(i for i, f in enumerate(frames) if f[-1] == r["drawer"]),
-                            "travel": r["pulled_mm"], "residual": r["residual_mm"]}
+                            "travel": r["pulled_mm"], "residual": r["residual_mm"],
+                            "manual": r.get("close_mode") == "simulated_manual"}
              for r in results}
     replay = dict(revision=revision, mujoco=mj.__version__, opening="tab", mounting=mounting,
-                  phases=PHASES, animated=list(moving), frames=frames, cells=cells,
+                  phases=PHASES, animated=list(moving), frames=frames, cells=cells, drawer_ids=BOTTOM,
                   glb=base64.b64encode(prefix.with_suffix(".glb").read_bytes()).decode("ascii"),
                   armGlb=base64.b64encode(prefix.with_suffix(".arm.glb").read_bytes()).decode("ascii"))
     write_page({"new": replay}, modules, out / f"{stem}.html", model_license)
@@ -323,9 +333,11 @@ def video(model, rest, records, slides, results, output):
     camera.lookat[:] = (.24, 0., .15)
     camera.distance, camera.azimuth, camera.elevation = .99, 315, -27
     names = ("Approach", "Grip tab", "Pull", "Release tab", "Open verified", "Pick cube",
-             "Handover", "Clear handover area", "Push front panel", "Close verified")
+             "Handover", "Clear handover area", "Push front panel", "Close verified",
+             "Operator closes (simulated)", "Operator close verified (sim)")
     times = [row[0] for row in records]
     start, end = times[0], times[-1]
+    by_drawer = {r["drawer"]: r for r in results}
     args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-n", "-f", "rawvideo", "-pixel_format", "rgb24",
             "-video_size", f"{width}x{height}", "-framerate", str(fps), "-i", "pipe:0",
             "-an", "-c:v", "libx264", "-threads", "2", "-crf", "21", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
@@ -343,16 +355,20 @@ def video(model, rest, records, slides, results, output):
             cv2.putText(frame, f"DDC 2026  |  SIMULATION ONLY  |  {time - start:05.2f} s  |  {speed}x",
                         (16, 21), cv2.FONT_HERSHEY_SIMPLEX, .52, (171, 224, 227), 1, cv2.LINE_AA)
             travel = qpos[slides[BOTTOM.index(did)]] * 1000
-            report = results[BOTTOM.index(did)]
+            report = by_drawer[did]
             opened = f"{report['pulled_mm']:.2f}" if phase >= PHASES.index("open_end") else f"{travel:.2f} (live)"
-            residual = f"{report['residual_mm']:.2f}" if phase == PHASES.index("close_end") else "--"
+            residual = f"{report['residual_mm']:.2f}" if PHASES[phase] in ("close_end", "manual_close_end") else "--"
             cv2.putText(frame, f"{did}  |  {names[phase]}  |  Pull: {opened} mm  |  Closed residual: {residual} mm",
                         (16, 45), cv2.FONT_HERSHEY_SIMPLEX, .59, (245, 245, 245), 1, cv2.LINE_AA)
-            finished = [f"{r['drawer']}: {r['pulled_mm']:.2f} / {r['residual_mm']:.2f} mm"
-                        for r in results if time >= r["end_s"]]
-            scope = "Demo order: " if len(results) == len(BOTTOM) else "Verified section only: "
+            finished = [
+                f"{r['drawer']}{' (manual)' if r.get('close_mode') == 'simulated_manual' else ''}: "
+                f"{r['pulled_mm']:.2f} / {r['residual_mm']:.2f} mm"
+                for r in results if time >= r["end_s"]
+            ]
+            scope = "r1c2 closes by operator (simulated)  |  " if any(
+                r.get("close_mode") == "simulated_manual" for r in results) else ""
             footer = ("Verified pull / closed residual: " + "   |   ".join(finished)
-                      if finished else scope + " -> ".join(r["drawer"] for r in results))
+                      if finished else scope + " -> ".join(by_drawer))
             cv2.putText(frame, footer, (16, height - 13), cv2.FONT_HERSHEY_SIMPLEX, .51, (222, 237, 240), 1, cv2.LINE_AA)
             encoder.stdin.write(frame.tobytes())
         encoder.stdin.close()
@@ -389,6 +405,8 @@ def main():
     tools.add_argument("output", type=Path, help="new standalone HTML file")
     bottom = commands.add_parser("bottom", help="run the continuous bottom row and export an offline HTML, MP4 and reference poses")
     bottom.add_argument("--partial", action="store_true", help="export only the verified continuous prefix if a drawer fails")
+    bottom.add_argument("--manual-r1c2", action="store_true", help="model operator closure for r1c2 after handover")
+    bottom.add_argument("--middle-only", action="store_true", help="record the r1c2 manual case independently")
     for arg in ("out", "modules", "model_license"):
         bottom.add_argument(arg, type=Path)
     args = parser.parse_args()
@@ -404,7 +422,10 @@ def main():
 
         write_page(json.loads(args.archive.read_text(encoding="utf-8")), args.output)
     elif args.command == "bottom":
-        capture_bottom(args.out, args.modules, args.model_license, partial=args.partial)
+        if args.middle_only and not args.manual_r1c2:
+            parser.error("--middle-only requires --manual-r1c2")
+        capture_bottom(args.out, args.modules, args.model_license, partial=args.partial,
+                       manual_r1c2=args.manual_r1c2, middle_only=args.middle_only)
     else:
         bundle(args.new, args.old, args.tuned, args.modules, args.output, args.model_license, args.comparison)
 
