@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:">
-<title>r1c1 抽屉 · 3D 仿真回放</title>
+<title>抽屉 · 3D 仿真回放</title>
 <style>
   :root { color-scheme: dark; font: 15px/1.5 system-ui,sans-serif; background:#111b24; color:#edf5f7; }
   * { box-sizing:border-box; }
@@ -44,7 +44,7 @@
 <body>
 <main>
   <header>
-    <div><h1>r1c1 抽屉 · 3D 仿真回放</h1><p class="muted">DDC 2026 · 比赛箱模型对照</p></div>
+    <div><h1>抽屉 · 3D 仿真回放</h1><p class="muted">DDC 2026 · 比赛箱</p></div>
     <span class="badge">仅仿真 · 非真机验收</span>
   </header>
   <section class="panel" aria-label="3D 模型和回放控制">
@@ -52,7 +52,7 @@
       <label>模型 <select id="model" disabled></select></label>
       <fieldset id="parts" disabled><legend>显示</legend>
         <label><input id="cabinet" type="checkbox" checked>柜子</label>
-        <label><input id="drawer" type="checkbox" checked>其中的 r1c1 抽屉</label>
+        <label><input id="drawer" type="checkbox" checked>回放抽屉</label>
         <label><input id="table" type="checkbox" checked>桌面</label>
         <label><input id="base" type="checkbox" checked>底座</label>
         <label><input id="arm" type="checkbox" checked>手臂</label>
@@ -65,6 +65,7 @@
     <div id="view"><div id="status" role="status">正在加载内嵌模型…</div></div>
     <div class="footer">
       <div class="controls"><button id="play" disabled>播放</button><button id="pinch" disabled>接触</button><button id="peak" disabled>最远拉出</button><button id="retreat" hidden>撤离净空</button><button id="end" disabled>关程终点</button><output id="readout" for="frame"></output></div>
+      <div class="controls" id="cell-jumps" aria-label="跳到单格" hidden></div>
       <label class="timeline" for="frame">仿真时间轴<input id="frame" type="range" min="0" value="0" disabled></label>
       <p id="result"></p>
       <details id="mounting" open>
@@ -76,13 +77,10 @@
       </details>
       <p class="muted">左键拖动旋转 · 滚轮缩放 · 右键拖动平移；触屏单指旋转、双指缩放和平移。</p>
       <p class="muted">橙色 11 × 11 mm 方块是自贴 ArUco 位置示意，不是真实码；中央圆角标记不是穿孔。</p>
-      <p class="muted">逐帧姿态来自原回放 qpos 的 MuJoCo <code>geom_xpos/geom_xmat</code>。红色是交接方块，夹爪旁深灰长方体是腕部相机碰撞代理（<code>scene.py:298–309</code>）。紫色是拉片，青色是原把手；台面上的青色测距线指向闭合前板基准。</p>
+      <p class="muted">逐帧姿态来自原回放 qpos 的 MuJoCo <code>geom_xpos/geom_xmat</code>。彩色方块是交接道具，夹爪旁深灰长方体是腕部相机碰撞代理。紫色是拉片，青色是原把手；台面上的青色测距线指向闭合前板基准。</p>
     </div>
   </section>
-  <figure class="comparison">
-    <figcaption class="muted">形状对照：比赛视频 00:52.2、图集 02、SU-110 静态渲染（非同一相机标定）。</figcaption>
-    <img alt="比赛视频、参考商品侧视和 SU-110 仿真斜片并排对照" src="data:image/png;base64,<!-- COMPARISON_PNG -->">
-  </figure>
+  <!-- COMPARISON -->
 </main>
 <!-- LICENSES -->
 <script id="model-data" type="application/json">/* MODEL_DATA */</script>

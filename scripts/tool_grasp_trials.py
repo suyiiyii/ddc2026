@@ -65,7 +65,7 @@ def create_world(key, scenario, jitter):
             raise ValueError("the SU-119 control requires the nominal r1c1 drawer with zero disturbance")
         # SU-119 defines placement by its first feasible taught pick. Import
         # only the placement: run_trial plans and executes its own pick.
-        reference = Planner(BOX, r1c1_tab_offset=(0., 0.))
+        reference = Planner(BOX, tab_offsets={DRAWER: (0., 0.)})
         try:
             keys, why = reference.plan_pick(DRAWER, obj_w=CUBE_SIDE, obj_h=CUBE_SIDE)
             if keys is None:
@@ -81,7 +81,7 @@ def create_world(key, scenario, jitter):
     objects = ([SimObject(cube_geom, "box", (CUBE_SIDE / 2,) * 3, (.85, .15, .15, 1.), tuple(xy), z=floor)]
                if key == CUBE_CONTROL else [])
     cfg = SceneConfig(objects=objects, wrist_camera_geom=True, drawer_box=BOX if drawer else None,
-                      r1c1_tab_offset=(0., 0.) if drawer else None)
+                      tab_offsets={DRAWER: (0., 0.)} if drawer else {})
     spec = build_spec(cfg)
     grips = ([Grasp(cube_geom, CUBE_SIDE, axis) for axis in (math.pi / 2, 0.)]
              if key == CUBE_CONTROL else add_tool(spec, key, xy, floor, yaw, drawer=drawer))
@@ -215,10 +215,10 @@ class CollisionCheck:
 
 
 def opening_plan():
-    planner = Planner(BOX, r1c1_tab_offset=(0., 0.))
+    planner = Planner(BOX, tab_offsets={DRAWER: (0., 0.)})
     try:
         camera = planner.world.cameras["overhead"]
-        measured = locate_fin(camera.read(), camera.true_pose(), BOX)
+        measured = locate_fin(camera.read(), camera.true_pose(), BOX, DRAWER)
         if measured is None:
             raise RuntimeError("SU-119：RGB-D 未识别 r1c1 紫色拉片")
         truth = planner.world.data.geom("r1c1_tab_fin").xpos
@@ -240,7 +240,7 @@ def close_drawer(world, result, motion_report, command):
     result.update(close_verified=False, close_start_mm=pulled * 1000)
     if pulled > OPEN_MAX:
         raise TrialFailure("close", "超过推关允许的起始拉距")
-    push = Planner(BOX, world=world).plan_push(DRAWER, max(0., pulled))
+    push = Planner(BOX, world=world, after_handover=True).plan_push(DRAWER, max(0., pulled))
     if not push.ok:
         raise TrialFailure("close", f"交接后推关预检失败：{push.reason}")
     ok = play_keys(world.arm, push.close_keys.round(5))
@@ -494,7 +494,7 @@ def run_trial(key, scenario, n, jitter, opening, spool_table_grip="diameter"):
             world.settle(.3)
             guard()
             if drawer:
-                motion_report, trace = _trace_motion(world, DRAWER)
+                motion_report, trace = _trace_motion(world, DRAWER, None)
                 open_phase = _opening_phases(world, opening)
                 phase = "open"
                 command(play_keys(arm, opening.open_keys.round(5)), "open", "SU-119 拉片开程未完成")
