@@ -173,6 +173,7 @@ python3 -m ddc.selfcheck --only board,imports,can,arm,cameras,audio
 <li>胶带压实 30 s，手拉竖鳍 3 次确认不脱。</li>
 </ol>
 <p><strong>材料以 <code>packing.md</code> 为准</strong>：竖鳍和悬臂用 3 mm 灰板；300 g 卡纸一层只有 0.3–0.4 mm，PDF 第 1 页写的「叠 2–3 层」到不了 3 mm——<strong>PDF 上的材料说明以本清单（本条 + <code>packing.md</code>）为准</strong>，座面可以用 300 g 卡纸。</p>
+<p><strong>3 mm 灰板折不了 90°</strong>：模板上的折襟和折脚要<strong>分开裁</strong>，再粘成 L 形（硬卡纸可以折，灰板不行）；悬臂叠厚比名义值多约 1 mm，A6 的上下净空按实测重新核，不要按 9–11 mm 硬套。</p>
 <p><strong>名义高度也以本清单为准</strong>：悬臂占 z = 9–11 mm、竖鳍 z = 11–31 mm（<code>src/ddc/sim/scene.py</code> 的拉片几何）。PDF 第 2 页的侧视图只是示意，它把悬臂画在 8–10 mm、鳍画在 10–30 mm，差 1 mm，不要按图去对高度。</p>
 <p><strong>通过标准</strong>：竖鳍左右各 20 mm 内无遮挡；手拉不脱；拉片不与上一格抽屉下沿干涉（目视 1 mm 以上间隙）。
 <strong>失败</strong>：粘不牢 → 换更宽的胶带或加扎带；位置偏 → 撕下重贴，<strong>不要</strong>靠夹爪去补偿（SU-117：横向成功区只有 0…+2 mm）。
@@ -204,22 +205,45 @@ python3 -m ddc.poses list --backend real
 <li>到了夹取位，在同一姿态再调一次、写 <code>--grip 0</code> 合爪；</li>
 <li>回放顺序就是记录顺序。</li>
 </ul>
-<p><strong><code>r1c1 open</code> 的帧顺序</strong>（张开值取 0.018，对应仿真 <code>drawer_plan.py</code> 的接近宽度；拉片竖鳍只有 3 mm 厚）：</p>
+<p><strong><code>r1c1 open</code> 的帧顺序</strong>（张开值 0.018 = 仿真 <code>OPEN_W</code>）。帧与帧之间是关节插值，末端走弧线不是直线，所以接近/撤离必须补过渡帧、拉出段必须补中间帧；照仿真每 1 cm 一帧是 11 帧拉出，现场至少每 1–2 cm 一帧：</p>
 <pre><code class="language-bash"># 1) ready（首帧必须在 ready）
 python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
-# 2) 拖到夹住竖鳍的姿态
+# 2–5) 接近过渡：先退到外侧 0.15 m、抬到约 250 mm，再下到前板外侧、对准竖鳍（4 帧都张开）
 python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
-# 3) 同一姿态再调一次，合爪
-python3 -m ddc.drawers add-key r1c1 open --grip 0     --backend real
-# 4) 拖到抽屉拉开到位的姿态
-python3 -m ddc.drawers add-key r1c1 open --grip 0     --backend real
-# 5) 同一姿态松开（撤离前必须先松）
 python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
-# 6) 回 ready 再调一次：这一帧才会保存
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+# 6) 夹住竖鳍的姿态
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+# 7) 同一姿态再调一次，合爪
+python3 -m ddc.drawers add-key r1c1 open --grip 0     --backend real
+# 8–18) 拉出段：每 1–2 cm 一帧（仿真 11 帧、每 1 cm），全程合爪
+python3 -m ddc.drawers add-key r1c1 open --grip 0     --backend real   # 共 11 帧，每 1–2 cm 一次
+# 19) 拉到位的同一姿态松开
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+# 20–24) 撤离过渡：先后退约 1 cm，再外移、抬高到外侧 0.15 m
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real   # 重复 5 次
+# 25) 离柜子足够远以后，用 goto ready 回位，再调一次保存
+python3 -m ddc.poses goto ready --backend real
 python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
 </code></pre>
-<p><code>close</code> 同理（首帧仍在 <code>ready</code>，接近时张开 0.018，到推点位合到 0，推出后松开，最后回 <code>ready</code>）。</p>
-<p><strong><code>pick</code> 的前提</strong>：录之前抽屉要先拉开（<code>run r1c1 open --confirm-start</code>），方块放在每次一样的示教位置（<code>src/ddc/drawers.py</code> 的 <code>DrawerSkills.pick</code> 假设物品在固定点）。顺序：<code>open</code> → <code>pick</code> → <code>close</code>，不要按「open → close → pick」录。方块 30 mm，张开值用 0.06（= 方块宽 + 0.03）。</p>
+<p><strong>为什么不能从 <code>ready</code> 直接去前板</strong>：关节插值下肘部会甩进上一格（<code>src/ddc/sim/drawer_plan.py</code> 的接近段注释），所以接近和撤离都有「外侧高位 → 前板外侧 → 对准」的过渡帧；撤离同样先退再抬，不能原地起。</p>
+<p><strong><code>r1c1 close</code> 全程不合爪</strong>（固定张口 0.018 = 仿真 <code>PUSH_WIDTH</code>；<code>docs/drawers.md</code> 也写「18 mm 固定张口，单指侧面沿 +X 推，再外撤并抬回」）。从柜体外侧高位进出，不要从前板正面直插：</p>
+<pre><code class="language-bash"># 1) ready
+python3 -m ddc.drawers add-key r1c1 close --grip 0.018 --backend real
+# 2–4) 外侧通道：先到柜体外侧高位（约 100 mm 高、离前板远），再到推点前方的 lead 位
+python3 -m ddc.drawers add-key r1c1 close --grip 0.018 --backend real   # 共 3 帧
+# 5–15) 推的一段：每 1–2 cm 一帧，沿 +X 推到底（仿真 11 帧、每 1 cm；
+#        仿真末端 1 mm 补推是真机不照搬的模型参数）
+python3 -m ddc.drawers add-key r1c1 close --grip 0.018 --backend real   # 共 11 帧
+# 16–19) 撤：先退回 lead 位，再回外侧高位
+python3 -m ddc.drawers add-key r1c1 close --grip 0.018 --backend real   # 共 4 帧
+# 20) 回到足够远的外侧后 goto ready，再调一次保存
+python3 -m ddc.poses goto ready --backend real
+python3 -m ddc.drawers add-key r1c1 close --grip 0.018 --backend real
+</code></pre>
+<p><code>pick</code> 的夹爪仍按第 9 步那样张开 → 合紧 → 抬起 → 松开；<code>close</code> 例外，它靠固定张口推前板，<strong>任何一帧都不要写成 0</strong>。</p>
+<p><strong><code>pick</code> 的前提</strong>：录的时候抽屉必须是<strong>开着</strong>的，方块在每次一样的示教位置（<code>src/ddc/drawers.py</code> 的 <code>DrawerSkills.pick</code> 假设物品在固定点）。运行中的 <code>open</code> 还没验收，<strong>不要为了录 pick 先去回放刚录的 open</strong>；用手把抽屉拉开即可，或者把 pick 的示教挪到第 8 步 open 验收通过之后再做。顺序：<code>open</code> → <code>pick</code> → <code>close</code>。方块 30 mm，张开值用 0.06（= 方块宽 + 0.03）。</p>
 <pre><code class="language-bash">python3 -m ddc.drawers add-key r1c1 pick --grip 0.06 --backend real   # ready
 python3 -m ddc.drawers add-key r1c1 pick --grip 0.06 --backend real   # 格上方
 python3 -m ddc.drawers add-key r1c1 pick --grip 0.06 --backend real   # 下探到夹取位
@@ -238,7 +262,7 @@ python3 -m ddc.drawers add-key r1c1 pick --grip 0    --backend real   # 回 read
 <li><strong>已经有正式轨迹、要重录</strong>：<code>clear</code> 会<strong>同时删掉正式轨迹和 staging</strong>（<code>src/ddc/drawers.py</code> 的 <code>clear</code> 分支）。重录本来就要覆盖，所以可以清，但清之前要确认「这一格这个动作可以重录」；如果只想丢残帧、保留现有正式轨迹，就手工编辑 <code>calib/drawers-taught.staging.json</code>，删掉该格该动作的键，不要跑 <code>clear</code>。</li>
 </ul>
 <p>可以 <code>python3 -m ddc.poses goto hand_over --backend real</code> 逐个确认交接位可达，但<strong>跑完它会停在交接位、不在 <code>ready</code></strong>；下一步回放前必须先回 <code>ready</code>：<code>python3 -m ddc.poses goto ready --backend real</code>（§8 开头那条是开抽屉，不是回 ready）。</p>
-<p><strong>通过标准</strong>：<code>calib/poses.json</code> 有 <code>ready</code> 和 <code>hand_over</code>；<code>calib/drawers-taught.json</code> 里 <code>r1c1</code> 有 <code>open</code>、<code>close</code>、<code>pick</code> 三组，每组首尾都接近 <code>ready</code>，且每组里至少有一帧 <code>--grip 0</code>（合爪）。
+<p><strong>通过标准</strong>：<code>calib/poses.json</code> 有 <code>ready</code> 和 <code>hand_over</code>；<code>calib/drawers-taught.json</code> 里 <code>r1c1</code> 有 <code>open</code>、<code>close</code>、<code>pick</code> 三组，每组首尾都接近 <code>ready</code>；<code>open</code> 和 <code>pick</code> 至少各有一帧 <code>--grip 0</code>（合爪），<code>close</code> 全程是 0.018（张开）。
 <strong>失败</strong>：<code>the first keyframe must be at the taught ready pose</code> → 先 <code>goto ready</code> 再开始；录到一半断了 → 先 <code>drawers clear r1c1 &lt;动作&gt; --backend real</code>，再从 <code>ready</code> 重录；<code>hand_over</code> 录不上 → 真机助手和 <code>poses goto hand_over</code> 都会拒绝，重录，不要用仿真默认值。
 <strong>出处</strong>：<code>docs/demo.md</code> 第 3 节第 4 步；<code>src/ddc/drawers.py</code> 的 <code>add-key</code> / <code>clear</code> / <code>play_keys</code>；<code>src/ddc/sim/drawer_plan.py</code> 的拉片张开/夹住宽度。</p>
 <h2>8. <code>r1c1</code> 空载、低速</h2>
@@ -258,10 +282,11 @@ python3 -m ddc.drawers run r1c1 pick --backend real --confirm-start
 # 2) 复位：用手接住方块放回示教位置 → 关抽屉 → 确认三格闭合、夹爪是空的、臂在 ready
 python3 -m ddc.drawers run r1c1 close --backend real --confirm-start
 
-# 3) 清清单再登记（同一格重复 put 后 pick 要求该格正好一件，会直接失败）
-python3 -m ddc.drawers list
+# 3) 清清单再登记（pick 要求这一格正好一件；同一格重复 put 或还放着别的东西都会失败）
 python3 -m ddc.drawers where 红色方块
-python3 -m ddc.drawers take r1c1 红色方块     # 有重复登记时先清掉
+python3 -m ddc.drawers take r1c1 红色方块      # 反复执行，直到下面 where 返回 not in inventory
+python3 -m ddc.drawers where 红色方块          # 必须打印 not in inventory
+python3 -m ddc.drawers list                    # 看这一格 items 是否为空、别格有没有同名物
 python3 -m ddc.drawers put r1c1 红色方块
 
 # 4) 整链：开 → 取 → 交接 → 关
@@ -271,7 +296,7 @@ python3 -m ddc.assistant --backend real --drawers --confirm-drawer-start --detec
 <p>这条轨迹里的夹爪动作是示教时<strong>逐帧</strong>定的（接近张开 → 同一姿态合紧 → 抬起 → 松开），回放不会自己决定夹多宽；<code>gripper_width() &gt; 3 mm</code> 只在已经下达过合爪命令之后才有判别力，不能拿固定张口当「夹住了」。</p>
 <p>第 2 步不能省：单独回放 <code>pick</code> 之后臂回到 <code>ready</code> 但<strong>手里夹着方块、抽屉还开着</strong>；而第 4 步的助手按「三格闭合、夹爪空」启动（<code>--confirm-drawer-start</code> 就是这个前提），不复位的话 <code>open</code> 会先把方块掉在 ready 位置，再按关着的轨迹去够拉片，臂会撞抽屉。</p>
 <p><strong>通过标准</strong>：<code>pick</code> 回放后方块真的离开抽屉并被夹住（手拉住确认，<code>gripper_width() &gt; 3 mm</code> 才算夹住）；整链里方块越过前壁、落到交接区、抽屉关回到底。
-<strong>失败</strong>：夹不稳 → 只演示空载开关；交接点不合适 → 回第 7 步重录 <code>hand_over</code> 再来；关程碰方块 → 见 SU-119 的「抬高 35 mm 外侧入口」，本单不复制参数，按现场重示教；<code>pick</code> 回放报缺帧 → 回第 7 步补录；整链报清单不符 → 先 <code>drawers where</code> / <code>take</code> 清干净再 <code>put</code> 一次。
+<strong>失败</strong>：夹不稳 → 只演示空载开关；交接点不合适 → 回第 7 步重录 <code>hand_over</code> 再来；关程碰方块 → 见 SU-119 的「抬高 35 mm 外侧入口」，本单不复制参数，按现场重示教；<code>pick</code> 回放报缺帧 → 回第 7 步补录；整链报清单不符 → 先反复 <code>take</code> 到 <code>where</code> 返回 <code>not in inventory</code>，再 <code>put</code> 一次；注意同一格里放着别的东西、或别格有同名物，<code>pick</code> 同样会失败。
 <strong>出处</strong>：<code>docs/drawers.md</code>「SU-119」「软件入口」；<code>src/ddc/drawers.py</code> 的 <code>pick</code> 与 <code>run</code> 分派。</p>
 <h2>10. <code>r1c2</code>、<code>r1c3</code></h2>
 <p>重复第 5（贴标/贴片）、7（示教 ready 之外的 open/close/pick）、8（空载）、9（带件）四步，每格独立示教，不复用 <code>r1c1</code> 轨迹。
