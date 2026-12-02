@@ -3,6 +3,7 @@
 打印：A4、**按 100% 实际大小**、单面。
 
 **本页自己没有印刷校验块**，打印质量用另外两份 PDF 核：
+
 - `onsite/pdf/aruco_tags_a4.pdf` 第 2 页（12 mm 版）底部有 30 mm 校验方块 + 100 mm 校验条；第 3 页（10 mm 版）同样有一份。
 - `onsite/pdf/charuco_board_a4.pdf` 第 2 页的棋盘格，每一格都应是 30.0 mm。
 
