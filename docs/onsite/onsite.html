@@ -1,0 +1,993 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DDC 2026 现场手册（离线）</title>
+<style>
+:root{--fg:#1b1b1b;--muted:#5b6470;--line:#d8dde3;--bg:#fff;--soft:#f5f7f9;--accent:#8e44ad;--warn:#b45309}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--fg);
+ font:16px/1.62 -apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif}
+header{padding:18px 16px 12px;border-bottom:1px solid var(--line);background:var(--soft)}
+header h1{margin:0 0 4px;font-size:20px}
+header p{margin:0;color:var(--muted);font-size:13px}
+nav{position:sticky;top:0;z-index:5;background:#fff;border-bottom:1px solid var(--line);overflow:auto;white-space:nowrap;padding:8px 12px}
+nav a{display:inline-block;margin-right:14px;font-size:14px;color:var(--accent);text-decoration:none}
+main{padding:0 16px 40px;max-width:960px;margin:0 auto}
+section{padding-top:26px;scroll-margin-top:56px}
+h2{font-size:19px;border-left:4px solid var(--accent);padding-left:9px;margin:30px 0 10px}
+h3{font-size:16px;margin:20px 0 6px}
+table{border-collapse:collapse;width:100%;font-size:13.5px;margin:10px 0;display:block;overflow-x:auto}
+th,td{border:1px solid var(--line);padding:6px 8px;vertical-align:top}
+th{background:var(--soft);text-align:left;white-space:nowrap}
+code{background:var(--soft);border-radius:3px;padding:1px 4px;font-size:.92em;
+ font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+pre{background:var(--soft);border:1px solid var(--line);border-radius:6px;padding:10px;overflow:auto}
+pre code{background:none;padding:0}
+blockquote{margin:12px 0;padding:8px 12px;border-left:3px solid var(--line);color:var(--muted);background:var(--soft)}
+ul,ol{padding-left:22px}
+li{margin:3px 0}
+hr{border:0;border-top:1px solid var(--line);margin:22px 0}
+footer{border-top:1px solid var(--line);margin-top:30px;padding:14px 16px;color:var(--muted);font-size:12.5px}
+.card{border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin:10px 0;background:#fff}
+.card b{display:block;margin-bottom:2px}
+.card .meta{color:var(--muted);font-size:13px}
+.back{font-size:13px;color:var(--muted);text-decoration:none}
+@media print{nav{display:none}main{max-width:none}section{page-break-before:always}}
+</style>
+</head>
+<body id="top">
+<header>
+  <h1>DDC 2026 现场手册</h1>
+  <p>底排三格 r1c1 → r1c2 → r1c3；r2c3 可选。12-05 领机当天照着做。离线版，不依赖网络。</p>
+</header>
+<nav><a href="#day1">第一天按序清单</a><a href="#measure">实物量尺记录表</a><a href="#packing">出发前勾选清单</a><a href="#print">打印件（3 份 PDF）</a></nav>
+<main>
+<section id="day1"><a class="back" href="#top">↑ 回到顶部</a><h1>现场第一天（12-05）按序清单</h1>
+<p>时间：12-05 13:00 张江签到，15:30–18:00 领机（<code>SU-25</code> 总管转达）。当天要在现场完成「领机 → 固定 → 量尺 → 贴标 → 标定 → 示教 → 单格低速」。下面每一步都写了命令或操作、通过标准、失败怎么办、出处。</p>
+<p><strong>总原则</strong></p>
+<ul>
+<li>一次只放行一格：<code>r1c1</code> 空载通过 → <code>r1c1</code> 带方块通过 → <code>r1c2</code> → <code>r1c3</code> →（可选）<code>r2c3</code>。任何一步没通过，就不进入下一步，也不让观众伸手进工作区。</li>
+<li>仿真里的点位、拉出量、补推量都不复制到真机（<code>docs/drawers.md</code>「真机放行条件」第 2 条）。</li>
+<li>不确定就停：说「停下」、Ctrl+C 或按急停按钮；故障后人工确认抽屉/夹爪状态、复位到 <code>ready</code> 再重启（<code>docs/demo.md</code> 第 1 节末）。</li>
+<li>所有仿真数字都是估计值，不是实测；实测结果填 <code>measure.md</code>。<strong>实测不满足就停下这个动作并上报，不用估值放行、也不为了凑仿真值改限位或安全参数。</strong></li>
+</ul>
+<h2>0. 出发前一晚（12-03 晚）</h2>
+<ol>
+<li>按 <code>packing.md</code> 装箱并逐项打勾。</li>
+<li>手机里存一份 <code>onsite.html</code>（离线可读），PDF 打印件放在随身包，不要托运。</li>
+<li>记下 ddc lead 打好的代码 tag，写在这里：＿＿＿＿＿＿＿＿（tag 名）；U 盘里放该 tag 的完整仓库。</li>
+<li>在能上网的地方先跑一次 <code>python3 -m ddc.selfcheck --only imports</code>（只在有环境的机器上有意义），把缺的 Python 包装进离线包。</li>
+</ol>
+<p><strong>失败怎么办</strong></p>
+<ul>
+<li>打印件打不出来：先用手机看 <code>onsite.html</code>，到上海后找酒店/会场打印店按 100% 重打；三份 PDF 里有打印机和尺量说明，不要用「适应页面」凑。</li>
+<li>U 盘里的仓库不完整：出发前用 <code>git clone --branch &lt;tag&gt; --depth 1</code> 重新拷一次，现场没有网络就补不了。</li>
+<li>配件缺项（尺、卡尺、灰板）：先登记缺了哪件，停掉依赖它的步骤并上报；就地采购要另外确认，不默认买。降级（例如没有卡尺只做目视 + 钢尺）必须在记录里写清哪项没量。</li>
+</ul>
+<h2>1. 领机点交</h2>
+<p><strong>操作</strong>：按 ops <code>work/ddc-hackathon/2026-11-26-partner-devices-and-packing-list.md</code>「出发清单」逐项核对，登记序列号。</p>
+<table>
+<thead>
+<tr>
+<th>设备</th>
+<th>必须点到的附件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>松灵 PiPER-X</td>
+<td>两指夹爪、24 V 原配电源适配器、USB-CAN 适配器、航插线、4×M5 底座螺丝、扳手</td>
+</tr>
+<tr>
+<td>地瓜 RDK S100P</td>
+<td>原配 DC 电源（12–20 V 圆口，外径 6 mm／内径 2.5 mm，随附 90 W）、系统镜像说明</td>
+</tr>
+<tr>
+<td>奥比中光 Gemini 335</td>
+<td>USB 3 Type-C 数据线</td>
+</tr>
+<tr>
+<td>备用</td>
+<td>RDK X5 8GB（若已获批）、Gemini 305（若已获批）</td>
+</tr>
+</tbody>
+</table>
+<p><strong>通过标准</strong>：型号与数量对上、外观无磕碰、每个设备的序列号抄到纸上。
+<strong>失败</strong>：缺件或型号不符，找选手服务登记，不要拿别的设备的线替代（尤其电源与 USB-CAN）；缺电源就不上电，当天只做讲解。
+<strong>出处</strong>：ops 出发清单「主链路优先核对」「RDK S100P 行前准备」；<code>docs/demo.md</code> 第 3 节第 1 步。</p>
+<h2>2. 工位布置（先摆，再上电）</h2>
+<p><strong>操作</strong></p>
+<ol>
+<li>确认桌板厚度、插座数量、排插是否允许使用（未获准就不用排插）。</li>
+<li>底座夹具装到桌板，机械臂底座固定死；相机支架（Gemini 335 俯拍）固定。</li>
+<li>柜子放在底座正前方，柜宽中线对齐底座中线、柜底与底座安装面同高；距离只按<strong>实物摆位、俯拍视野和臂可达性</strong>确认，摆好后用钢尺量实际值填 <code>measure.md</code> A9。（仿真里用的 380 mm 只是估计栏里的一个参考值，不作为操作指令，也不作为通过条件。）</li>
+<li>先不上电，用手把每一格抽拉一遍，确认不脱胶、不卡死、行程末端有止挡。</li>
+</ol>
+<p><strong>通过标准</strong>：用力推柜体不横移、不掀起；四角不翘；俯拍能看到整格、臂能到格中心；实际距离已量并记录；手拉每格顺滑。
+<strong>失败</strong>：夹具夹不住或桌板太薄，先换夹具/垫板；柜子无法固定就用扎带或双面胶做临时限位，并在演示前重新量一遍。摆好后如果俯拍相机看不全一格、或臂够不到格中心，<strong>停下上报</strong>，不要靠伸长臂/改安全参数去够。
+<strong>出处</strong>：<code>docs/drawers.md</code>「真机放行条件」第 1 条；SU-123 的 380 mm 是仿真假设。</p>
+<h2>3. 上电与分项自检</h2>
+<p>第一步只验设备，<strong>不要</strong>一上来就跑全量自检：<code>calib</code> 要等标定文件生成、<code>llm</code> 要密钥和网络，干净环境在这两项上必然 FAIL（<code>selfcheck.py</code> 的 <code>check_calibration</code> / <code>check_llm</code>）。</p>
+<pre><code class="language-bash">python3 -m ddc.selfcheck --only board,imports,can,arm,cameras,audio
+</code></pre>
+<p><strong>通过标准</strong>：<code>board</code>、<code>imports</code>、<code>can</code>、<code>arm</code>、<code>cameras</code> 必须 PASS；<code>audio</code> 允许 SKIP 或 FAIL——没有声卡就全程用 <code>--text</code>，不影响机械臂。<code>SKIP</code> 只允许出现在非 Linux 的检查上，板端前五项不应有 SKIP。
+<strong>失败</strong></p>
+<table>
+<thead>
+<tr>
+<th>现象</th>
+<th>处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>imports</code> FAIL</td>
+<td>按提示装缺的包；<code>pyorbbecsdk2</code> 需按 <code>scripts/install_rdk.sh</code> 用 <code>--no-deps</code> 装</td>
+</tr>
+<tr>
+<td><code>can</code> FAIL，提示 interface down</td>
+<td>用板端 SDK 里的脚本（<strong>不在仓库里</strong>，<code>vendor/</code> 不进 git）：先 <code>python3 -c 'import pyAgxArm,os;print(os.path.dirname(pyAgxArm.__file__))'</code> 找到路径，再 <code>sudo bash &lt;该路径&gt;/scripts/linux/can_activate.sh can0 1000000</code>；前提是板端已装 pyAgxArm（离线包 <code>vendor/</code> 或官方 SDK），并装了 <code>ethtool</code>、<code>can-utils</code>，且 <code>gs_usb</code> 模块在（<code>selfcheck</code> 的 <code>board</code> 项会查）。SDK 没装就先装离线包再来</td>
+</tr>
+<tr>
+<td><code>arm</code> FAIL</td>
+<td>查 24 V 电源与航插，重新上电；仍失败记下 firmware profile 与 fps，找松灵技术支持</td>
+</tr>
+<tr>
+<td><code>cameras</code> FAIL</td>
+<td>换 USB 3 口、查 <code>lsusb | grep 2bc5</code>、确认 udev 规则；两台相机都在时先设序列号再测</td>
+</tr>
+<tr>
+<td><code>audio</code> FAIL</td>
+<td><code>arecord -l</code> 看有没有声卡；没有就用 <code>--text</code>，不影响机械臂</td>
+</tr>
+</tbody>
+</table>
+<p><strong>同时记下</strong>：<code>selfcheck</code> 打印的两台相机序列号 → <code>DDC_OVERHEAD_SERIAL</code>、<code>DDC_WRIST_SERIAL</code>；声卡编号 → <code>DDC_AUDIO_IN</code>、<code>DDC_AUDIO_OUT</code>；写进 <code>~/ddc.env</code> 后执行 <code>chmod 600 ~/ddc.env</code>。</p>
+<p>写完要在<strong>每个新终端</strong>里加载并导出，否则程序读不到（<code>selfcheck.py</code>、<code>backend.py</code> 都读进程环境）：</p>
+<pre><code class="language-bash">set -a; . ~/ddc.env; set +a     # 同 docs/demo.md 第 1 节
+python3 -m ddc.selfcheck --only board,imports,can,arm,cameras,audio
+</code></pre>
+<p>确认这次不再提示 <code>set DDC_*_SERIAL</code>（两台相机时尤其要看）。
+<strong>出处</strong>：<code>docs/demo.md</code> 第 3 节第 1 步、第 4 节环境变量表；<code>src/ddc/selfcheck.py</code> 的 <code>--only</code> 清单。</p>
+<h2>4. 实物量尺（贴任何东西之前）</h2>
+<p>按 <code>measure.md</code> 顺序量。<strong>最少先量这 5 项</strong>，量完再决定要不要改拉片贴位：</p>
+<ol>
+<li>斜片把手的坡度、厚度、沿斜面长度、前伸量、下垂量；</li>
+<li>前板宽 × 高；</li>
+<li>抽屉实际可拉出行程；</li>
+<li>上下相邻格（含上一格下沿）的净空；</li>
+<li>夹爪实际开度 + 单格拉动所需最大力。</li>
+</ol>
+<p><strong>通过标准</strong>：每一项都填进 <code>measure.md</code> 的「实测」列，并签字/写时间。
+<strong>失败</strong>：量不出来（被固定件挡住）就先松开重新摆，不要用仿真估值代替；量到的值与估计差很多时，按表里「量完后改什么」处理，不改安全参数。
+<strong>出处</strong>：<code>docs/sim-dimensions.md</code> 与 <code>src/ddc/sim/dimensions.py</code>（估计值来源）；<code>docs/drawers.md</code>「真机放行条件」第 1 条。</p>
+<h2>5. 贴 ArUco 与拉片（先只做 <code>r1c1</code>）</h2>
+<p><strong>操作</strong></p>
+<ol>
+<li>拿打印件先核对尺寸：ChArUco 一格量出来必须是 30.0 mm；ArUco 页底部有 30 mm 与 100 mm 校验块，尺子量过再用。</li>
+<li>按 <code>onsite/pdf/aruco_tags_a4.pdf</code> 贴 <code>r1c1</code> 的码（字典 <code>DICT_5X5_100</code>，id 见 PDF 表头）：只贴在前板平面和斜片预留贴标区，<strong>不要贴到紫色竖鳍上</strong>——拉片识别用的是固定相机的紫色掩膜加深度（<code>src/ddc/sim/tab_vision.py</code>），不读 ArUco。这些码目前是备用定位，不卡任何现场步骤。</li>
+<li>按 <code>onsite/pdf/pull_tab_template_a4.pdf</code> 裁、折、贴拉片：座面贴在<strong>前板中部</strong>（水平居中线），座面上缘距前板顶约 23 mm、下缘距前板底约 1 mm（对应仿真 1–17 mm 区段）；竖鳍朝外，鳍面竖直、法线朝左右，紫色面朝两侧。</li>
+<li>胶带压实 30 s，手拉竖鳍 3 次确认不脱。</li>
+</ol>
+<p><strong>材料以 <code>packing.md</code> 为准</strong>：竖鳍和悬臂用 3 mm 灰板；300 g 卡纸一层只有 0.3–0.4 mm，PDF 第 1 页写的「叠 2–3 层」到不了 3 mm——<strong>PDF 上的材料说明以本清单（本条 + <code>packing.md</code>）为准</strong>，座面可以用 300 g 卡纸。</p>
+<p><strong>3 mm 灰板折不了 90°</strong>：模板上的折襟和折脚要<strong>分开裁</strong>，再粘成 L 形（硬卡纸可以折，灰板不行）；悬臂叠厚比名义值多约 1 mm，A6 的上下净空按实测重新核，不要按 9–11 mm 硬套。</p>
+<p><strong>名义高度也以本清单为准</strong>：悬臂占 z = 9–11 mm、竖鳍 z = 11–31 mm（<code>src/ddc/sim/scene.py</code> 的拉片几何）。PDF 第 2 页的侧视图只是示意，它把悬臂画在 8–10 mm、鳍画在 10–30 mm，差 1 mm，不要按图去对高度。</p>
+<p><strong>通过标准</strong>：竖鳍左右各 20 mm 内无遮挡；手拉不脱；拉片不与上一格抽屉下沿干涉（目视 1 mm 以上间隙）。
+<strong>失败</strong>：粘不牢 → 换更宽的胶带或加扎带；位置偏 → 撕下重贴，<strong>不要</strong>靠夹爪去补偿（SU-117：横向成功区只有 0…+2 mm）。
+<strong>出处</strong>：<code>docs/drawers.md</code>「SU-117：可移除拉片」；SU-112 方案 B（斜片侧边 10–12 mm 小码 + 短编号）；打印说明见三份 PDF 的第 1 页。</p>
+<h2>6. 手眼标定</h2>
+<p><strong>先换板</strong>：俯拍（eye-to-hand）时把 ChArUco 板夹在夹爪上，夹长边；腕部（eye-in-hand）时把板平放在台面上（<code>docs/demo.md</code> 第 3 节第 3 步）。</p>
+<p><strong>操作前提</strong>：先把臂摆到名义姿态，然后<strong>退出拖动示教</strong>、让臂回到正常使能状态——之后程序会围绕这个名义姿态自动生成并执行 20 个采样姿态（<code>src/ddc/calibrate.py</code> 的 <code>collect</code>），过程中不要碰臂、不要留在示教模式。</p>
+<pre><code class="language-bash">python3 -m ddc.calibrate board --out calib/board_a4.png   # 仓库脚本生成，按 100% 打印
+# 板夹在爪上，手动摆到俯拍相机视野中央附近，然后：
+python3 -m ddc.calibrate overhead --backend real -n 20
+# 板平放台面，臂摆在能看全板的位置，然后：
+python3 -m ddc.calibrate wrist    --backend real -n 20
+python3 -m ddc.selfcheck --only calib
+</code></pre>
+<p><strong>通过标准</strong>：两次都打印 <code>residual: … mm, … deg</code>，保留样本 ≥ 12/20；<code>calib/handeye.json</code> 同时有 <code>T_base_overhead</code> 与 <code>T_flange_wrist</code>，<code>--only calib</code> 打印 PASS。</p>
+<p><strong>精度口径有两处写法，按严的记</strong>：<code>src/ddc/calibrate.py</code> 的说明是约 <strong>3 mm / 0.5°</strong>，<code>docs/demo.md</code> 第 3 节写的是 <strong>&lt; 3 mm / 1°</strong>。现场以 3 mm / 0.5° 为目标；超过 1° 一定不算通过，介在两者之间就记下实测值并复核（重标或换更大的板面距离）。
+<strong>失败</strong>：板子没进视野 → 移动名义位姿重来；样本不足 → 让板子在画面里更大；残差过大 → 先查打印是否缩放（量一格 30 mm）；换板后没重跑对应相机 → 那一项会缺 key，<code>--only calib</code> 会报 <code>missing [...]</code>。
+<strong>出处</strong>：<code>docs/demo.md</code> 第 3 节第 3 步；<code>src/ddc/calibrate.py</code>。</p>
+<h2>7. 示教点位</h2>
+<p>先录 <code>ready</code>：<code>add-key</code> 以 <code>calib/poses.json</code> 里的 <code>ready</code> 作为「回到位」判据（没有就用仿真默认值），现场应该录真实的待命姿态。</p>
+<pre><code class="language-bash">python3 -m ddc.poses record ready --backend real
+python3 -m ddc.poses record hand_over --backend real     # 交接位必录，缺它真机拒绝交接
+python3 -m ddc.poses list --backend real
+</code></pre>
+<p><code>add-key</code> <strong>一次只记一帧</strong>：每次调用读当前关节和这一帧的夹爪宽度 <code>--grip</code>（米），第一次必须站在 <code>ready</code>，之后每摆一个工作帧调一次，最后回到 <code>ready</code> 再调一次，才会打印 <code>saved N keyframes (ready → ready)</code> 并写进 <code>calib/drawers-taught.json</code>；中途只会打印 <code>staged … finish at ready to save</code>。</p>
+<p><strong><code>--grip</code> 是每帧各自的夹爪宽度，全程写同一个值就等于夹爪一直不动</strong>（回放时只有相邻两帧宽度不同才会动夹爪，<code>src/ddc/drawers.py</code> 的 <code>play_keys</code>）。规则：</p>
+<ul>
+<li>接近、撤离帧写<strong>张开值</strong>；</li>
+<li>到了夹取位，在同一姿态再调一次、写 <code>--grip 0</code> 合爪；</li>
+<li>回放顺序就是记录顺序。</li>
+</ul>
+<p><strong><code>r1c1 open</code> 的帧顺序</strong>（张开值 0.018 = 仿真 <code>OPEN_W</code>）。帧与帧之间是关节插值，末端走弧线不是直线，所以接近/撤离必须补过渡帧、拉出段必须补中间帧；照仿真每 1 cm 一帧是 11 帧拉出，现场至少每 1–2 cm 一帧：</p>
+<pre><code class="language-bash"># 1) ready（首帧必须在 ready）
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+# 2–5) 接近过渡：先退到外侧 0.15 m、抬到约 250 mm，再下到前板外侧、对准竖鳍（4 帧都张开）
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+# 6) 夹住竖鳍的姿态
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+# 7) 同一姿态再调一次，合爪
+python3 -m ddc.drawers add-key r1c1 open --grip 0     --backend real
+# 8–18) 拉出段：每 1–2 cm 一帧（仿真 11 帧、每 1 cm），全程合爪
+python3 -m ddc.drawers add-key r1c1 open --grip 0     --backend real   # 共 11 帧，每 1–2 cm 一次
+# 19) 拉到位的同一姿态松开
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+# 20–24) 撤离过渡：先后退约 1 cm，再外移、抬高到外侧 0.15 m
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real   # 重复 5 次
+# 25) 离柜子足够远以后，用 goto ready 回位，再调一次保存
+python3 -m ddc.poses goto ready --backend real
+python3 -m ddc.drawers add-key r1c1 open --grip 0.018 --backend real
+</code></pre>
+<p><strong>为什么不能从 <code>ready</code> 直接去前板</strong>：关节插值下肘部会甩进上一格（<code>src/ddc/sim/drawer_plan.py</code> 的接近段注释），所以接近和撤离都有「外侧高位 → 前板外侧 → 对准」的过渡帧；撤离同样先退再抬，不能原地起。</p>
+<p><strong><code>r1c1 close</code> 全程不合爪</strong>（固定张口 0.018 = 仿真 <code>PUSH_WIDTH</code>；<code>docs/drawers.md</code> 也写「18 mm 固定张口，单指侧面沿 +X 推，再外撤并抬回」）。从柜体外侧高位进出，不要从前板正面直插：</p>
+<pre><code class="language-bash"># 1) ready
+python3 -m ddc.drawers add-key r1c1 close --grip 0.018 --backend real
+# 2–4) 外侧通道：先到柜体外侧高位（约 100 mm 高、离前板远），再到推点前方的 lead 位
+python3 -m ddc.drawers add-key r1c1 close --grip 0.018 --backend real   # 共 3 帧
+# 5–15) 推的一段：每 1–2 cm 一帧，沿 +X 推到底（仿真 11 帧、每 1 cm；
+#        仿真末端 1 mm 补推是真机不照搬的模型参数）
+python3 -m ddc.drawers add-key r1c1 close --grip 0.018 --backend real   # 共 11 帧
+# 16–19) 撤：先退回 lead 位，再回外侧高位
+python3 -m ddc.drawers add-key r1c1 close --grip 0.018 --backend real   # 共 4 帧
+# 20) 回到足够远的外侧后 goto ready，再调一次保存
+python3 -m ddc.poses goto ready --backend real
+python3 -m ddc.drawers add-key r1c1 close --grip 0.018 --backend real
+</code></pre>
+<p><code>pick</code> 的夹爪仍按第 9 步那样张开 → 合紧 → 抬起 → 松开；<code>close</code> 例外，它靠固定张口推前板，<strong>任何一帧都不要写成 0</strong>。</p>
+<p><strong><code>pick</code> 的前提</strong>：录的时候抽屉必须是<strong>开着</strong>的，方块在每次一样的示教位置（<code>src/ddc/drawers.py</code> 的 <code>DrawerSkills.pick</code> 假设物品在固定点）。运行中的 <code>open</code> 还没验收，<strong>不要为了录 pick 先去回放刚录的 open</strong>；用手把抽屉拉开即可，或者把 pick 的示教挪到第 8 步 open 验收通过之后再做。顺序：<code>open</code> → <code>pick</code> → <code>close</code>。方块 30 mm，张开值用 0.06（= 方块宽 + 0.03）。</p>
+<pre><code class="language-bash">python3 -m ddc.drawers add-key r1c1 pick --grip 0.06 --backend real   # ready
+python3 -m ddc.drawers add-key r1c1 pick --grip 0.06 --backend real   # 格上方
+python3 -m ddc.drawers add-key r1c1 pick --grip 0.06 --backend real   # 下探到夹取位
+python3 -m ddc.drawers add-key r1c1 pick --grip 0    --backend real   # 同一姿态合爪
+python3 -m ddc.drawers add-key r1c1 pick --grip 0    --backend real   # 抬起
+python3 -m ddc.drawers add-key r1c1 pick --grip 0    --backend real   # 回 ready，保存
+</code></pre>
+<p><strong>最后一帧必须用 <code>goto ready</code> 回位</strong>：<code>READY_TOLERANCE</code> 只有 0.015 rad，手拖回去基本对不上。退出拖动示教模式 → <code>python3 -m ddc.poses goto ready --backend real</code> → 再调一次 <code>add-key</code>（带上该动作最后一帧的 <code>--grip</code>）。</p>
+<p><strong>中断怎么办</strong>：staged 帧存在 <code>calib/drawers-taught.staging.json</code>，下一次 <code>add-key</code> 会<strong>接着往后面追加</strong>，旧残帧不会自动丢，直接回 <code>ready</code> 再录会把「残帧 + ready」存成正式轨迹。恢复分两种情况：</p>
+<ul>
+<li><strong>这一格这个动作还没有正式轨迹</strong>（第一次录）：直接清，<code>clear</code> 只会删掉 staging 里的残帧。</li>
+</ul>
+<pre><code class="language-bash">python3 -m ddc.drawers clear r1c1 open --backend real
+</code></pre>
+<ul>
+<li><strong>已经有正式轨迹、要重录</strong>：<code>clear</code> 会<strong>同时删掉正式轨迹和 staging</strong>（<code>src/ddc/drawers.py</code> 的 <code>clear</code> 分支）。重录本来就要覆盖，所以可以清，但清之前要确认「这一格这个动作可以重录」；如果只想丢残帧、保留现有正式轨迹，就手工编辑 <code>calib/drawers-taught.staging.json</code>，删掉该格该动作的键，不要跑 <code>clear</code>。</li>
+</ul>
+<p>可以 <code>python3 -m ddc.poses goto hand_over --backend real</code> 逐个确认交接位可达，但<strong>跑完它会停在交接位、不在 <code>ready</code></strong>；下一步回放前必须先回 <code>ready</code>：<code>python3 -m ddc.poses goto ready --backend real</code>（§8 开头那条是开抽屉，不是回 ready）。</p>
+<p><strong>通过标准</strong>：<code>calib/poses.json</code> 有 <code>ready</code> 和 <code>hand_over</code>；<code>calib/drawers-taught.json</code> 里 <code>r1c1</code> 有 <code>open</code>、<code>close</code>、<code>pick</code> 三组，每组首尾都接近 <code>ready</code>；<code>open</code> 和 <code>pick</code> 至少各有一帧 <code>--grip 0</code>（合爪），<code>close</code> 全程是 0.018（张开）。
+<strong>失败</strong>：<code>the first keyframe must be at the taught ready pose</code> → 先 <code>goto ready</code> 再开始；录到一半断了 → 先 <code>drawers clear r1c1 &lt;动作&gt; --backend real</code>，再从 <code>ready</code> 重录；<code>hand_over</code> 录不上 → 真机助手和 <code>poses goto hand_over</code> 都会拒绝，重录，不要用仿真默认值。
+<strong>出处</strong>：<code>docs/demo.md</code> 第 3 节第 4 步；<code>src/ddc/drawers.py</code> 的 <code>add-key</code> / <code>clear</code> / <code>play_keys</code>；<code>src/ddc/sim/drawer_plan.py</code> 的拉片张开/夹住宽度。</p>
+<h2>8. <code>r1c1</code> 空载、低速</h2>
+<p><code>open</code>/<code>close</code> 是两个独立动作，分两次跑：</p>
+<pre><code class="language-bash">python3 -m ddc.drawers run r1c1 open  --backend real --confirm-start
+python3 -m ddc.drawers run r1c1 close --backend real --confirm-start
+</code></pre>
+<p><strong>每跑一条之前</strong>，人工确认三件事并保持到按回车：臂真的在 <code>ready</code>（不是刚 <code>goto hand_over</code> 的位置）、夹爪里没有东西、这只抽屉在预期的一端。<code>--confirm-start</code> 只是「操作者已确认」，程序不会替你检查；跑完打印的是 <code>trajectory finished; verify drawer position by hand</code>，真机没有抽屉位移传感器。
+<strong>通过标准</strong>：抽屉被拉到止挡附近（目视与手试一致），关合到底、无卡滞、无擦碰、腕部相机不碰前板；拉出量记进 <code>measure.md</code> A5。
+<strong>失败</strong>：卡住或夹空 → 停，人工复位到 <code>ready</code>、确认抽屉状态，重示教该动作；连续两次失败就跳过这一格，不要转去下一格。
+<strong>出处</strong>：<code>docs/drawers.md</code>「软件入口」「真机放行条件」第 2 条。</p>
+<h2>9. <code>r1c1</code> 取物轨迹与带件整链</h2>
+<p>先单独验 <code>pick</code> 轨迹（缺 <code>pick</code> 时 <code>drawers run r1c1 pick</code> 会直接报 <code>missing keyframes for pick</code>，助手里的 <code>DrawerSkills.pick</code> 也会返回失败、不再夹取），再跑整链。</p>
+<pre><code class="language-bash"># 1) 单独回放取物轨迹（抽屉要先按第 8 步 open 打开）
+python3 -m ddc.drawers run r1c1 pick --backend real --confirm-start
+
+# 2) 复位：用手接住方块放回示教位置 → 关抽屉 → 确认三格闭合、夹爪是空的、臂在 ready
+python3 -m ddc.drawers run r1c1 close --backend real --confirm-start
+
+# 3) 清清单再登记（pick 要求这一格正好一件；同一格重复 put 或还放着别的东西都会失败）
+python3 -m ddc.drawers where 红色方块
+python3 -m ddc.drawers take r1c1 红色方块      # 反复执行，直到下面 where 返回 not in inventory
+python3 -m ddc.drawers where 红色方块          # 必须打印 not in inventory
+python3 -m ddc.drawers list                    # 看这一格 items 是否为空、别格有没有同名物
+python3 -m ddc.drawers put r1c1 红色方块
+
+# 4) 整链：开 → 取 → 交接 → 关
+python3 -m ddc.assistant --backend real --drawers --confirm-drawer-start --detector color --text
+# 输入：把红色方块拿出来放到交接区
+</code></pre>
+<p>这条轨迹里的夹爪动作是示教时<strong>逐帧</strong>定的（接近张开 → 同一姿态合紧 → 抬起 → 松开），回放不会自己决定夹多宽；<code>gripper_width() &gt; 3 mm</code> 只在已经下达过合爪命令之后才有判别力，不能拿固定张口当「夹住了」。</p>
+<p>第 2 步不能省：单独回放 <code>pick</code> 之后臂回到 <code>ready</code> 但<strong>手里夹着方块、抽屉还开着</strong>；而第 4 步的助手按「三格闭合、夹爪空」启动（<code>--confirm-drawer-start</code> 就是这个前提），不复位的话 <code>open</code> 会先把方块掉在 ready 位置，再按关着的轨迹去够拉片，臂会撞抽屉。</p>
+<p><strong>通过标准</strong>：<code>pick</code> 回放后方块真的离开抽屉并被夹住（手拉住确认，<code>gripper_width() &gt; 3 mm</code> 才算夹住）；整链里方块越过前壁、落到交接区、抽屉关回到底。
+<strong>失败</strong>：夹不稳 → 只演示空载开关；交接点不合适 → 回第 7 步重录 <code>hand_over</code> 再来；关程碰方块 → 见 SU-119 的「抬高 35 mm 外侧入口」，本单不复制参数，按现场重示教；<code>pick</code> 回放报缺帧 → 回第 7 步补录；整链报清单不符 → 先反复 <code>take</code> 到 <code>where</code> 返回 <code>not in inventory</code>，再 <code>put</code> 一次；注意同一格里放着别的东西、或别格有同名物，<code>pick</code> 同样会失败。
+<strong>出处</strong>：<code>docs/drawers.md</code>「SU-119」「软件入口」；<code>src/ddc/drawers.py</code> 的 <code>pick</code> 与 <code>run</code> 分派。</p>
+<h2>10. <code>r1c2</code>、<code>r1c3</code></h2>
+<p>重复第 5（贴标/贴片）、7（示教 ready 之外的 open/close/pick）、8（空载）、9（带件）四步，每格独立示教，不复用 <code>r1c1</code> 轨迹。
+<strong>通过标准</strong>：每格空载通过后才带件；三格全部关回。
+<strong>失败</strong>：任一格失败就只用已通过的格子做演示，演示词按格数改。
+<strong>出处</strong>：<code>docs/drawers.md</code>「软件入口」「真机放行条件」第 2 条；<code>docs/demo.md</code> 第 1 节演示表。</p>
+<h2>11. <code>r2c3</code>（可选加分，永远最后）</h2>
+<p>只在底排三格都通过、且还有 30 分钟以上时才做。先空载开合，再单件整链。
+<strong>跳过条件</strong>：实测拉出峰值 &gt; 122 mm、擦碰、夹不稳、时间不足（<code>docs/drawers.md</code>「可选加分：第二排右格 r2c3」）。</p>
+<h2>12. 语音与视觉大模型联调</h2>
+<pre><code class="language-bash">python3 -m ddc.assistant --backend real --detector color -c &quot;红色的方块在哪？指一下&quot;
+python3 -m ddc.assistant --backend real --voice --tts
+</code></pre>
+<p><strong>注意：不能承诺断网跑通。</strong> <code>--detector color</code> 只把「识别物体」这一步换成本地颜色阈值；<code>assistant</code> 启动时仍会 <code>LLM.from_env()</code>（<code>src/ddc/assistant.py</code>），没有 <code>DDC_LLM_BASE_URL</code>／<code>DDC_LLM_API_KEY</code>（或 <code>DDC_VLM_*</code>）会直接抛 <code>RuntimeError</code>，有键但没网时第一句指令就会失败。所以：</p>
+<ul>
+<li>能跑 assistant 的前提是第 3 步的 env 里配好了大模型，且现场网络通（或走手机热点）。</li>
+<li>断网时可用的是 <code>selfcheck --only board,imports,can,arm,cameras,audio</code>（<strong>不含 <code>llm</code></strong>，<code>llm</code> 要联网查模型列表）、<code>calibrate</code>、<code>poses</code>、<code>drawers run</code>，演示改走「抽屉 CLI + 人工解说」。</li>
+</ul>
+<p><strong>这两条真机命令是桌面模式</strong>（没有 <code>--drawers</code>）：<code>-c</code> 和 <code>--voice</code> 走的是桌面找/指/拍流程。要跑它们必须<strong>先把柜子移走、重新检查工作区</strong>（<code>docs/demo.md</code> 第 1 节「备选：桌面找、指、拍」的前置），不能接在抽屉演示后面直接跑——柜子还在原位时桌面模式的臂会撞到它。</p>
+<p><strong>通过标准</strong>：颜色识别路径先通，再开语音；唤醒/降级按 <code>docs/demo.md</code> 第 2 节故障表。
+<strong>失败</strong>：ASR 断网 → <code>--text</code>；误唤醒 → <code>--voice --wake 小臂</code> 或 <code>--ptt</code>；大模型连不上 → 换 base_url/模型，或直接不用 assistant，用 <code>drawers run</code> 走固定轨迹；全挂 → 播仿真录像讲解。
+<strong>出处</strong>：<code>docs/demo.md</code> 第 2 节故障表、第 1 节启动命令；<code>src/ddc/assistant.py</code> 的 <code>build_agent</code>。</p>
+<h2>13. 录现场备份视频</h2>
+<p>三格各录一段完整整链（横屏、能同时看到抽屉和交接区），再加一段「自检 + 标定」过程。存到 U 盘 <code>backup/</code>，文件名带格子编号和日期。
+<strong>通过标准</strong>：本机可播放、文件大小非 0、已复制到 U 盘，并且随便挑一段在另一台设备上打开过。
+<strong>失败</strong>：没录上/文件损坏 → 当场重录一段 30 秒的空载开关即可，不用重跑整链；U 盘没空间 → 换一个存储介质（另一只 U 盘、手机或笔记本本地盘）；需要删除已有文件时另外确认，不默认删；实在录不了 → 记下「无现场录像」，演示只能靠讲解和仿真录像。
+<strong>出处</strong>：<code>docs/demo.md</code> 第 2 节末（全部不行时播仿真录像）。</p>
+<h2>14. 12-06 / 12-07 每日开赛前 30 分钟</h2>
+<ol>
+<li>加载环境并自检：<code>set -a; . ~/ddc.env; set +a</code> → <code>python3 -m ddc.selfcheck --only board,imports,can,arm,cameras,audio</code>（<code>board</code>/<code>imports</code>/<code>can</code>/<code>arm</code>/<code>cameras</code> 必须 PASS，<code>audio</code> 允许 SKIP/FAIL）；</li>
+<li><strong>先确认起始状态</strong>：三格全部闭合、夹爪里没有东西、臂在 <code>ready</code>、手边能立刻急停；</li>
+<li>再各跑一次 <code>python3 -m ddc.drawers run r1c1 open --backend real --confirm-start</code> 和 <code>… close …</code>，每条之前重复第 2 步的三项确认；</li>
+<li>确认备份视频与 U 盘在身上。</li>
+</ol>
+<p><strong>失败</strong>：自检有 FAIL → 先修该项（第 3 步的表）；起始状态对不上 → 先人工复位，复位不了当天不开放真机；开合失败 → 停，人工确认抽屉位置和夹爪状态，连续两次失败当天不跑该格。任何一项修不好就只做讲解 + 仿真录像，并在记录里写明原因。
+<strong>出处</strong>：<code>docs/demo.md</code> 第 3 节第 1、5 步；<code>docs/drawers.md</code>「真机放行条件」第 2 条。</p>
+<blockquote>
+<p>本清单中带「仿真假设」「仿真估计」字样的数值都不是实测，现场以 <code>measure.md</code> 的实测为准。</p>
+</blockquote></section><section id="measure"><a class="back" href="#top">↑ 回到顶部</a><h1>实物量尺记录表（12-05 现场打印用）</h1>
+<p>打印：A4、<strong>按 100% 实际大小</strong>、单面。</p>
+<p><strong>本页自己没有印刷校验块</strong>，打印质量用另外两份 PDF 核：</p>
+<ul>
+<li><code>onsite/pdf/aruco_tags_a4.pdf</code> 第 2 页（12 mm 版）底部有 30 mm 校验方块 + 100 mm 校验条；第 3 页（10 mm 版）同样有一份。</li>
+<li><code>onsite/pdf/charuco_board_a4.pdf</code> 第 2 页的棋盘格，每一格都应是 30.0 mm。</li>
+</ul>
+<p>三者任一量出来不是标称值（误差 &gt; 0.5 mm），就重新打印所有打印件，不要用这张表。</p>
+<p>填表规则：先量、后贴、再示教。<strong>所有「仿真估计」列都是视频估计值，不是实测</strong>；实测与估计差超过误差范围时，按「量完后改什么」处理，<strong>不改安全参数、不用估值放行</strong>。</p>
+<ul>
+<li>「量完后改什么」指向：<code>src/ddc/sim/dimensions.py</code>（只在仿真侧改，本单不改代码）／重新示教／重贴拉片／跳过该格。</li>
+</ul>
+<h2>A. 柜体与抽屉（决定摆位与能不能做）</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>要量的东西</th>
+<th>怎么量</th>
+<th>仿真估计（误差）· 出处</th>
+<th>实测（mm）</th>
+<th>量完后改什么 / 重做哪一步</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A1</td>
+<td>柜体外形：宽 × 深 × 高</td>
+<td>钢尺贴地/贴桌面，量最外沿</td>
+<td>340 × 160 × 278 mm（±20 / ±15 / ±20）· sim-dimensions <code>outer_*</code></td>
+<td>宽＿＿<br>深＿＿<br>高＿＿</td>
+<td>只影响摆位与相机视野；柜体比估计宽就往前挪、重做第 6 步标定的名义位姿</td>
+</tr>
+<tr>
+<td>A2</td>
+<td>前板（抽屉正面）宽 × 高</td>
+<td>卡尺量单格正面</td>
+<td>108 × 40 mm（±8 / ±5）· <code>drawer_outer_*</code></td>
+<td>宽＿＿<br>高＿＿</td>
+<td>拉片座面 28×16 mm 必须落在前板内；前板高 &lt; 36 mm 就不贴低座，改用侧边小码</td>
+</tr>
+<tr>
+<td>A3</td>
+<td>前板厚（斜片根部所在的面）</td>
+<td>卡尺</td>
+<td>2 mm（±1）· <code>panel_thickness</code></td>
+<td>＿＿＿＿</td>
+<td>&lt; 1 mm 时双面胶改可撕胶带 + 扎带</td>
+</tr>
+<tr>
+<td>A4</td>
+<td>底排三格的格中心间距</td>
+<td>量 r1c1 中心到 r1c2 中心、r1c2→r1c3</td>
+<td>108 + 隔板，按 3 列均分 340（±20）· 由 A1/A2 推</td>
+<td>①＿＿<br>②＿＿</td>
+<td>摆位对齐柜宽中线；与估计差 &gt; 10 mm 时重算各格 y 并重示教</td>
+</tr>
+<tr>
+<td>A5</td>
+<td>抽屉实际行程（能拉出多少）</td>
+<td>手拉到底，钢尺量前板位移；再关到底确认 0</td>
+<td>100 mm（±15）· <code>drawer_max_pull</code>（保守规划值）</td>
+<td>＿＿＿＿</td>
+<td>实测 &lt; 90 mm：只做空载开关演示，不做取物；&gt; 122 mm：<code>r2c3</code> 直接跳过</td>
+</tr>
+<tr>
+<td>A6</td>
+<td>上下相邻格的净空（上一格下沿与本格上沿）</td>
+<td>塞尺/卡尺，最窄处</td>
+<td>隔板 = 柜高扣 6 行抽屉后均分；按模型推算约 5.4 mm（推算，不是实测）。拉片名义高度：悬臂 z = 9–11 mm、竖鳍 z = 11–31 mm（<code>src/ddc/sim/scene.py</code>）；PDF 第 2 页侧视图只是示意（画成 8–10 / 10–30 mm）</td>
+<td>＿＿＿＿</td>
+<td>竖鳍顶端（离前板底约 31 mm）不能高于上一格下沿；不够就把座面下移 2 mm 重贴，仍不够就只做「开 + 抽取」不做推关</td>
+</tr>
+<tr>
+<td>A7</td>
+<td>相邻两格的横向间隙（隔板宽）</td>
+<td>卡尺</td>
+<td>4 mm（= (340 − 3×108)/4，<code>drawers.py</code> 的 <code>divider</code> 与 <code>dimensions.py</code> 一致）</td>
+<td>＿＿＿＿</td>
+<td>拉片左右各留 14 mm，超了就换成更窄的座面（28→20 mm）</td>
+</tr>
+<tr>
+<td>A8</td>
+<td>单格拉动的最大力</td>
+<td>弹簧秤（0–5 N）挂在竖鳍/把手中部，水平拉</td>
+<td>仿真滑轨起动摩擦 1 N（<code>sim/scene.py</code>，模型参数，不是实物起动力）</td>
+<td>＿＿＿ N</td>
+<td>只记录实测值。遇到异常阻力（明显卡顿、要猛拉才动、拉到一半掉力）就停下复核：查限位、胶带、滑轨，再决定这一格做不做；不用「降速空载」这类办法放行</td>
+</tr>
+<tr>
+<td>A9</td>
+<td>底座安装面中心到闭合前板平面</td>
+<td>钢尺，底座中心投影到柜前板</td>
+<td>380 mm（仿真放置假设，SU-123；不是实测要求）</td>
+<td>＿＿＿＿</td>
+<td>记录实测值，后续按实测做；实测导致俯拍看不全一格或臂够不到格中心时，停下上报，不要硬够</td>
+</tr>
+<tr>
+<td>A10</td>
+<td>柜体横移/掀起检查</td>
+<td>双手横推、掀起一角</td>
+<td>不适用</td>
+<td>通过 / 不通过</td>
+<td>不通过就先加夹具或垫片，不上真机</td>
+</tr>
+</tbody>
+</table>
+<h2>B. 上沿斜片把手（决定贴标与拉片位置）</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>要量的东西</th>
+<th>怎么量</th>
+<th>仿真估计（误差）· 出处</th>
+<th>实测</th>
+<th>量完后改什么 / 重做哪一步</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>B1</td>
+<td>斜片高度（宽度方向，跨多少）</td>
+<td>钢尺量斜片左右两端</td>
+<td>104 mm（±10，约前板 96%）· <code>handle_width</code></td>
+<td>＿＿＿＿</td>
+<td>决定 ArUco 码贴几个、拉片座面能不能居中</td>
+</tr>
+<tr>
+<td>B2</td>
+<td>沿斜面长度（根部到自由边）</td>
+<td>细线贴斜面量直长，再拉直量线</td>
+<td>29 mm（±10）· <code>handle_length</code></td>
+<td>＿＿＿＿</td>
+<td>与估计差 &gt; 10 mm：现场改贴位，并按实测重画前板贴位图</td>
+</tr>
+<tr>
+<td>B3</td>
+<td>坡度（相对竖直前板）</td>
+<td>量角器贴前板与斜片；或量前伸/下垂用 atan</td>
+<td>54°（±15），即前伸 23 mm / 下垂 17 mm · <code>handle_angle_from_vertical</code></td>
+<td>＿＿＿＿＿＿ °</td>
+<td>只用来判断拉片贴位与推关会不会撞斜片。仿真里 39° 和 69° 两个边界都<strong>没有</strong>通过推关（会碰斜片），所以不把某个角度区间当「可推关区」；实测坡度明显偏离 54°（超过 ±10°）就只做「开 + 抽取」，关合改人工</td>
+</tr>
+<tr>
+<td>B4</td>
+<td>斜片厚度</td>
+<td>卡尺夹自由边</td>
+<td>3 mm（±2）· <code>handle_thickness</code></td>
+<td>＿＿＿＿</td>
+<td>决定夹爪开口起点；&lt; 1.5 mm 时不要夹斜片，只夹竖鳍</td>
+</tr>
+<tr>
+<td>B5</td>
+<td>前伸量（自由边比前板凸出多少）</td>
+<td>前板平面到自由边水平距离</td>
+<td>23 mm（±10）</td>
+<td>＿＿＿＿</td>
+<td>拉片悬臂 50 mm 要越过它；前伸 &gt; 40 mm 就加长悬臂</td>
+</tr>
+<tr>
+<td>B6</td>
+<td>下垂量（自由边比根部低多少）</td>
+<td>根部到自由边的竖直距离</td>
+<td>17 mm（±8）</td>
+<td>＿＿＿＿</td>
+<td>与 B3 互校，差 &gt; 5 mm 时以实测为准</td>
+</tr>
+<tr>
+<td>B7</td>
+<td>斜片根部到前板上沿的距离</td>
+<td>卡尺</td>
+<td>1 mm（±3）· <code>handle_root_below_top</code></td>
+<td>＿＿＿＿</td>
+<td>决定 ArUco 不能盖上沿接缝</td>
+</tr>
+<tr>
+<td>B8</td>
+<td>中央标记尺寸与位置</td>
+<td>卡尺</td>
+<td>16 × 13 mm，距根部 16 mm（±5）· <code>handle_mark_*</code></td>
+<td>＿＿＿＿</td>
+<td>只用于对位，不改</td>
+</tr>
+<tr>
+<td>B9</td>
+<td>贴标区（ArUco 预留区）中心偏中线多少</td>
+<td>量斜片上的 28×14 浅色区</td>
+<td>中线偏 28 mm（由 <code>label_w=28</code>、<code>handle_w=104</code> 推），28 × 14 mm · <code>label_*</code></td>
+<td>＿＿＿＿</td>
+<td>拉片座面不得进这个区；差 &gt; 5 mm 时按实测重画贴位标记</td>
+</tr>
+</tbody>
+</table>
+<h2>C. 机械臂与夹爪（决定安全参数与拉片尺寸）</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>要量的东西</th>
+<th>怎么量</th>
+<th>仿真估计（误差）· 出处</th>
+<th>实测</th>
+<th>量完后改什么 / 重做哪一步</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>C1</td>
+<td>夹爪实物最大开度</td>
+<td>夹爪张开到底，卡尺量两指内侧</td>
+<td><code>robot.GRIPPER_MAX_WIDTH = 0.10 m</code> 是<strong>命令与轨迹的校验上限</strong>（<code>src/ddc/real/arm.py</code>、<code>src/ddc/drawers.py</code> 用它夹住下发的宽度），不是已知的机械开度</td>
+<td>＿＿＿＿</td>
+<td>实物开度只能现场量并记录；实测小于 0.10 m 时，需要更宽张口的地方就不做（换小道具），<strong>不改这个常量</strong></td>
+</tr>
+<tr>
+<td>C2</td>
+<td>桌面取物目标宽度阈值</td>
+<td>卡尺量要抓的方块/道具最宽处</td>
+<td><code>Skills.pick(max_width=0.08)</code>：<strong>只用于桌面模式</strong>，目标物宽于 0.08 m 时直接拒绝抓取；抽屉的 <code>DrawerSkills.pick</code> 不用这个阈值（它要求清单里该格正好一件）</td>
+<td>＿＿＿＿</td>
+<td>桌面演示的道具宽 &gt; 80 mm 就换小的；这个阈值不动，也别把它当抽屉轨迹的限制</td>
+</tr>
+<tr>
+<td>C3</td>
+<td>腕部相机（Gemini 305）镜头到指尖的前伸</td>
+<td>钢尺</td>
+<td>仿真代理约 35 mm</td>
+<td>＿＿＿＿</td>
+<td>影响 <code>r1c1</code> 下探深度；实测更长就抬高夹取点</td>
+</tr>
+<tr>
+<td>C4</td>
+<td><code>ready</code> 姿态下夹爪到桌面高度</td>
+<td>示教 <code>ready</code> 后读 <code>poses list --backend real</code>，另用钢尺核</td>
+<td><code>ready</code> 是 <code>robot.READY_JOINTS</code>；全零姿态是 <code>park</code>（让开俯拍视野），两者不同</td>
+<td>＿＿＿＿</td>
+<td>填进演示前检查表；<code>ready</code> 太低就重录 <code>ready</code></td>
+</tr>
+</tbody>
+</table>
+<h2>D. 打印件核对（每次打印都做）</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>项目</th>
+<th>应为</th>
+<th>实测</th>
+<th>不通过怎么办</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>D1</td>
+<td><code>charuco_board_a4.pdf</code> 第 2 页：一格</td>
+<td>30.0 mm</td>
+<td>＿＿＿＿</td>
+<td>重新打印，必须是「实际大小/100%」，不能「适应页面」</td>
+</tr>
+<tr>
+<td>D2</td>
+<td><code>aruco_tags_a4.pdf</code> 第 2 页：30 mm 校验方块</td>
+<td>30.0 mm</td>
+<td>＿＿＿＿</td>
+<td>同上</td>
+</tr>
+<tr>
+<td>D3</td>
+<td><code>aruco_tags_a4.pdf</code> 第 2 页：100 mm 校验条</td>
+<td>100.0 mm</td>
+<td>＿＿＿＿</td>
+<td>同上</td>
+</tr>
+<tr>
+<td>D4</td>
+<td><code>aruco_tags_a4.pdf</code> 第 3 页：黑框边长（10 mm 版）</td>
+<td>10.0 mm</td>
+<td>＿＿＿＿</td>
+<td>同上；10 mm 版只在不影响贴位时用</td>
+</tr>
+<tr>
+<td>D5</td>
+<td><code>pull_tab_template_a4.pdf</code> 第 2 页：座面</td>
+<td>28.0 × 16.0 mm</td>
+<td>＿＿＿＿</td>
+<td>同上；差 &gt; 0.5 mm 不许用</td>
+</tr>
+<tr>
+<td>D6</td>
+<td>同页：悬臂</td>
+<td>24.0 mm 宽 × 50.0 mm 长</td>
+<td>＿＿＿＿</td>
+<td>同上</td>
+</tr>
+<tr>
+<td>D7</td>
+<td>同页：竖鳍</td>
+<td>14.0 × 20.0 mm</td>
+<td>＿＿＿＿</td>
+<td>只能用 3 mm 厚材料（2–3 层 300 g 卡纸或 3 mm 硬纸板）</td>
+</tr>
+</tbody>
+</table>
+<p>签名 / 时间：＿＿＿＿＿＿＿＿＿＿＿＿</p>
+<blockquote>
+<p>全部量完后把关键数值抄到演示记录里；本表留在工位，不要丢。</p>
+</blockquote></section><section id="packing"><a class="back" href="#top">↑ 回到顶部</a><h1>出发前勾选清单（12-03 晚飞上海前）</h1>
+<p>只列<strong>这套演示（底排三格 + 可选 r2c3）需要自己带</strong>的东西。主办方提供的设备（PiPER-X、S100P、X5、Gemini 335/305、场地区域、工具间共用工具）不在这里重复，领机时按 <code>day1.md</code> 第 1 步点交。</p>
+<p>打勾规则：装包时勾一次，出门前再核一次。✓ = 已装包。</p>
+<h2>A. 打印件（必带，随身，不托运）</h2>
+<table>
+<thead>
+<tr>
+<th>✓</th>
+<th>物品</th>
+<th>数量</th>
+<th>为什么</th>
+<th>出处</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>☐</td>
+<td><code>onsite/pdf/charuco_board_a4.pdf</code></td>
+<td>1 份（+1 备份）</td>
+<td>手眼标定；打印后要贴硬板</td>
+<td><code>docs/demo.md</code> 第 3 节第 3 步</td>
+</tr>
+<tr>
+<td>☐</td>
+<td><code>onsite/pdf/aruco_tags_a4.pdf</code></td>
+<td>1 份（+1 备份）</td>
+<td>r1c1/r1c2/r1c3/r2c3 的定位码，含 12 mm 与 10 mm 两版</td>
+<td>SU-112 方案 B（斜片侧边 10–12 mm 小码 + 短编号）</td>
+</tr>
+<tr>
+<td>☐</td>
+<td><code>onsite/pdf/pull_tab_template_a4.pdf</code></td>
+<td>1 份（+1 备份）</td>
+<td>按 1:1 裁拉片、定位前板贴位</td>
+<td>SU-117（底座 28×16、悬臂 50、竖鳍 14×20×3）</td>
+</tr>
+<tr>
+<td>☐</td>
+<td><code>onsite/day1.md</code> 打印件</td>
+<td>1 份</td>
+<td>现场没网也能照做</td>
+<td>本目录</td>
+</tr>
+<tr>
+<td>☐</td>
+<td><code>onsite/measure.md</code> 打印件</td>
+<td>2 份</td>
+<td>量尺记录、可写（本页不带校验块，30 mm 块在 <code>aruco_tags_a4.pdf</code> 第 2/3 页）</td>
+<td>本目录</td>
+</tr>
+<tr>
+<td>☐</td>
+<td><code>onsite/packing.md</code>（本页）</td>
+<td>1 份</td>
+<td>返程点交</td>
+<td>本目录</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p>打印时全部选「实际大小 / 100%」。三份 PDF 第 1 页都写了核对方法。</p>
+</blockquote>
+<h2>B. 拉片与贴码材料</h2>
+<table>
+<thead>
+<tr>
+<th>✓</th>
+<th>物品</th>
+<th>数量</th>
+<th>为什么</th>
+<th>出处</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>☐</td>
+<td>3 mm 灰板（A4）</td>
+<td>2 张</td>
+<td>竖鳍与悬臂本体（300 g 卡纸一层只有 0.3–0.4 mm，叠 3 层也到不了 3 mm）</td>
+<td>SU-117 尺寸 + 本单实测</td>
+</tr>
+<tr>
+<td>☐</td>
+<td>300 g 硬卡纸（A4）</td>
+<td>2 张</td>
+<td>座面、衬垫（不再用叠层凑 3 mm）</td>
+<td>同上</td>
+</tr>
+<tr>
+<td>☐</td>
+<td>双面胶（可撕型）+ 透明胶</td>
+<td>各 1 卷</td>
+<td>座面粘前板、竖鳍粘接、可撕便于返工</td>
+<td>SU-117 同上（可撕胶带）</td>
+</tr>
+<tr>
+<td>☐</td>
+<td>细扎带（≤2.5 mm 宽）</td>
+<td>10 根</td>
+<td>胶带粘不住时的二次固定</td>
+<td>SU-117 同上（扎带）</td>
+</tr>
+<tr>
+<td>☐</td>
+<td>剪刀 + 美工刀 + 切割垫</td>
+<td>各 1</td>
+<td>裁模板</td>
+<td>本单模板</td>
+</tr>
+<tr>
+<td>☐</td>
+<td>钢尺 300 mm</td>
+<td>1</td>
+<td>裁直线、量 30 mm 校验块</td>
+<td><code>measure.md</code> D 节</td>
+</tr>
+<tr>
+<td>☐</td>
+<td>游标卡尺 150 mm</td>
+<td>1</td>
+<td>量斜片厚、前板厚、夹爪开口</td>
+<td><code>measure.md</code> A/B/C 节</td>
+</tr>
+<tr>
+<td>☐</td>
+<td>量角器</td>
+<td>1</td>
+<td>量斜片坡度</td>
+<td><code>measure.md</code> B3</td>
+</tr>
+<tr>
+<td>☐</td>
+<td>弹簧秤 0–5 N</td>
+<td>1</td>
+<td>量单格拉动力</td>
+<td><code>measure.md</code> A8</td>
+</tr>
+</tbody>
+</table>
+<h2>C. 演示道具</h2>
+<table>
+<thead>
+<tr>
+<th>✓</th>
+<th>物品</th>
+<th>数量</th>
+<th>为什么</th>
+<th>出处</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>☐</td>
+<td>30 mm 彩色方块（红/蓝/黄/白，轻、冷态）</td>
+<td>每色 2 块</td>
+<td>三格各一件 + <code>r2c3</code> 备一件 + 备份</td>
+<td><code>docs/demo.md</code> 第 1 节；<code>docs/drawers.md</code> 可选加分</td>
+</tr>
+<tr>
+<td>☐</td>
+<td>备用色纸/胶带（贴在方块上区分颜色）</td>
+<td>1 套</td>
+<td>颜色识别降级时用</td>
+<td><code>docs/demo.md</code> 第 2 节（VLM 降级为颜色识别）</td>
+</tr>
+</tbody>
+</table>
+<h2>D. 线材与接口</h2>
+<table>
+<thead>
+<tr>
+<th>✓</th>
+<th>物品</th>
+<th>数量</th>
+<th>为什么</th>
+<th>出处</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>☐</td>
+<td>USB 3 A→C 数据线（屏蔽、可传数据）</td>
+<td>2（1 备份）</td>
+<td>接 Gemini 335 到 S100P 的 USB 3 Host</td>
+<td>ops 出发清单「RDK S100P 行前准备」</td>
+</tr>
+<tr>
+<td>☐</td>
+<td>短 Type-C 数据线（带屏蔽）</td>
+<td>1</td>
+<td>板侧 J16 烧录/串口调试，不用于供电或接相机</td>
+<td>同上（地瓜烧录「数据线要求」）</td>
+</tr>
+<tr>
+<td>☐</td>
+<td>网线（Cat5e/6，2 m）</td>
+<td>2</td>
+<td>有线联调、备用</td>
+<td>ops 出发清单「我们必须自带」</td>
+</tr>
+<tr>
+<td>☐</td>
+<td>USB-C→RJ45 转接</td>
+<td>1</td>
+<td>笔记本没有网口时</td>
+<td>同上</td>
+</tr>
+<tr>
+<td>☐</td>
+<td>USB-CAN 适配器（备用）</td>
+<td>1</td>
+<td>原配坏了顶上</td>
+<td>同上（已有的 USB-CAN 备件）</td>
+</tr>
+<tr>
+<td>☐</td>
+<td>M5 螺丝、垫片、扎带（小袋）</td>
+<td>1 袋</td>
+<td>底座与支架临时固定</td>
+<td>同上（必要螺丝/扎带）</td>
+</tr>
+</tbody>
+</table>
+<h2>E. 音频与录音</h2>
+<table>
+<thead>
+<tr>
+<th>✓</th>
+<th>物品</th>
+<th>数量</th>
+<th>为什么</th>
+<th>出处</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>☐</td>
+<td>已验证的 USB 麦克风</td>
+<td>1</td>
+<td>现场采音；只在真机跑通过的型号</td>
+<td>ops 出发清单「音频」</td>
+</tr>
+<tr>
+<td>☐</td>
+<td>小音箱或有源音箱线</td>
+<td>1</td>
+<td>TTS 播报；没有就只打印文字</td>
+<td><code>docs/demo.md</code> 第 4 节</td>
+</tr>
+<tr>
+<td>☐</td>
+<td>手机（存 <code>onsite.html</code>）+ 充电宝</td>
+<td>1</td>
+<td>离线看清单；录像备份</td>
+<td>本单</td>
+</tr>
+</tbody>
+</table>
+<h2>F. 计算与备份</h2>
+<table>
+<thead>
+<tr>
+<th>✓</th>
+<th>物品</th>
+<th>数量</th>
+<th>为什么</th>
+<th>出处</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>☐</td>
+<td>笔记本 + 充电器</td>
+<td>1</td>
+<td>串口/SSH 进 S100P、看日志</td>
+<td>ops 出发清单「工位与网络」</td>
+</tr>
+<tr>
+<td>☐</td>
+<td>U 盘（≥32 GB）</td>
+<td>1</td>
+<td>离线备份：代码 tag、模型、现场录像</td>
+<td>同上（离线备份）</td>
+</tr>
+<tr>
+<td>☐</td>
+<td>排插（获准后才用）</td>
+<td>1</td>
+<td>臂 + 板 + 相机各一口</td>
+<td>ops 出发清单「工位与网络」</td>
+</tr>
+<tr>
+<td>☐</td>
+<td>相机支架/夹钳（俯拍 335）</td>
+<td>1</td>
+<td>俯拍相机固定</td>
+<td><code>docs/demo.md</code> 第 2 节桌面布置</td>
+</tr>
+</tbody>
+</table>
+<h2>G. 托运与随身规则（不重写，按 ops 原文）</h2>
+<ul>
+<li>螺丝刀、钳、扳手、刀刃、钻头等<strong>不随身</strong>，只在允许托运时包好尖端托运。</li>
+<li>备用/拆下的锂电池、充电宝<strong>只随身、不托运</strong>；只带额定清晰、&lt; 100 Wh 的常规件，逐个绝缘单独装袋。设备内电池与备用电池规则不同。</li>
+<li>气罐、溶剂等危险品不按普通工具打包。</li>
+<li>出处：ops <code>work/ddc-hackathon/2026-11-26-partner-devices-and-packing-list.md</code>「交通补贴与运输核对 → 工具 / 备用锂电池」。</li>
+</ul>
+<h2>H. 明确不带 / 不用带</h2>
+<table>
+<thead>
+<tr>
+<th>物品</th>
+<th>原因</th>
+<th>出处</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>抽屉零件箱</td>
+<td>已提前寄到上海（白色柜体、半透明抽屉、斜片把手）</td>
+<td>ops 出发清单「11-27 更新」</td>
+</tr>
+<tr>
+<td>自有机械臂 / 板卡 / 深度相机</td>
+<td>赛方借用</td>
+<td>ops「本队申请：6 项」</td>
+</tr>
+<tr>
+<td>影石相机</td>
+<td>主人 11-26 22:27「已经发邮件了，不管它」</td>
+<td>同上「先办」</td>
+</tr>
+<tr>
+<td>印制好的「给主办方的提问清单」</td>
+<td>11-29 作废</td>
+<td>SU-25 评论 <code>01a2249e</code></td>
+</tr>
+</tbody>
+</table>
+<h2>出门前最后三件事</h2>
+<ol>
+<li>三份 PDF 打印件在包里，并且<strong>打印时就已量过 30 mm</strong>（没量就现在量）。</li>
+<li>手机能离线打开 <code>onsite.html</code>（飞行模式试一次）。</li>
+<li>U 盘里有：代码 tag 的完整仓库、<code>backup/</code> 备份视频、模型与权重。</li>
+</ol></section><section id="print"><a class="back" href="#top">↑ 回到顶部</a><div class="card"><b>charuco_board_a4.pdf</b><div class="meta">2 页：说明 + 1:1 板面（150 × 210 mm，格边 30 mm）</div><p style="margin:6px 0 0">python3 -m ddc.calibrate board 的输出原样放置；打印后量一格 30.0 mm</p></div><div class="card"><b>aruco_tags_a4.pdf</b><div class="meta">3 页：说明 + 12 mm 版 12 枚 + 10 mm 版 12 枚</div><p style="margin:6px 0 0">字典 DICT_5X5_100，id 88–99；每枚旁印 r1c1·a 之类短编号</p></div><div class="card"><b>pull_tab_template_a4.pdf</b><div class="meta">3 页：说明 + 裁剪件与侧视 + 前板贴位图</div><p style="margin:6px 0 0">座面 28×16、悬臂 24×50、竖鳍 14×20×3；裁剪后先量再贴</p></div><p>打印设置：A4、单面、<b>缩放 100%（实际大小）</b>；不要选「适应页面」。每份 PDF 第 1 页都有 30 mm 方块和 100 mm 校验条，打印后先量再用。</p><p>三份 PDF 在仓库 <code>docs/onsite/pdf/</code> 下；手机离线看本页，打印件随身带。</p></section>
+</main>
+<footer>ddc2026 · docs/onsite/onsite.html · 内容与 docs/onsite/*.md 同源；尺寸均为视频估计值，现场先量再上真机。</footer>
+</body>
+</html>
