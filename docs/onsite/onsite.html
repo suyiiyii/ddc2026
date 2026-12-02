@@ -340,7 +340,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>柜体外形：宽 × 深 × 高</td>
 <td>钢尺贴地/贴桌面，量最外沿</td>
 <td>340 × 160 × 278 mm（±20 / ±15 / ±20）· sim-dimensions <code>outer_*</code></td>
-<td>＿＿＿ × ＿＿＿ × ＿＿＿</td>
+<td>宽＿＿<br>深＿＿<br>高＿＿</td>
 <td>只影响摆位与相机视野；柜体比估计宽就往前挪、重做第 6 步标定的名义位姿</td>
 </tr>
 <tr>
@@ -348,7 +348,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>前板（抽屉正面）宽 × 高</td>
 <td>卡尺量单格正面</td>
 <td>108 × 40 mm（±8 / ±5）· <code>drawer_outer_*</code></td>
-<td>＿＿＿＿＿＿ × ＿＿＿＿＿＿</td>
+<td>宽＿＿<br>高＿＿</td>
 <td>拉片座面 28×16 mm 必须落在前板内；前板高 &lt; 36 mm 就不贴低座，改用侧边小码</td>
 </tr>
 <tr>
@@ -356,7 +356,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>前板厚（斜片根部所在的面）</td>
 <td>卡尺</td>
 <td>2 mm（±1）· <code>panel_thickness</code></td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>&lt; 1 mm 时双面胶改可撕胶带 + 扎带</td>
 </tr>
 <tr>
@@ -364,7 +364,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>底排三格的格中心间距</td>
 <td>量 r1c1 中心到 r1c2 中心、r1c2→r1c3</td>
 <td>108 + 隔板，按 3 列均分 340（±20）· 由 A1/A2 推</td>
-<td>①＿＿＿ ②＿＿＿</td>
+<td>①＿＿<br>②＿＿</td>
 <td>摆位对齐柜宽中线；与估计差 &gt; 10 mm 时重算各格 y 并重示教</td>
 </tr>
 <tr>
@@ -372,7 +372,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>抽屉实际行程（能拉出多少）</td>
 <td>手拉到底，钢尺量前板位移；再关到底确认 0</td>
 <td>100 mm（±15）· <code>drawer_max_pull</code>（保守规划值）</td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>实测 &lt; 90 mm：只做空载开关演示，不做取物；&gt; 122 mm：<code>r2c3</code> 直接跳过</td>
 </tr>
 <tr>
@@ -380,7 +380,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>上下相邻格的净空（上一格下沿与本格上沿）</td>
 <td>塞尺/卡尺，最窄处</td>
 <td>隔板 = 柜高扣 6 行抽屉后均分；按模型推算约 5.4 mm（推算，不是实测）。拉片名义高度：悬臂 z = 9–11 mm、竖鳍 z = 11–31 mm（<code>src/ddc/sim/scene.py</code>）；PDF 第 2 页侧视图只是示意（画成 8–10 / 10–30 mm）</td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>竖鳍顶端（离前板底约 31 mm）不能高于上一格下沿；不够就把座面下移 2 mm 重贴，仍不够就只做「开 + 抽取」不做推关</td>
 </tr>
 <tr>
@@ -388,7 +388,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>相邻两格的横向间隙（隔板宽）</td>
 <td>卡尺</td>
 <td>4 mm（= (340 − 3×108)/4，<code>drawers.py</code> 的 <code>divider</code> 与 <code>dimensions.py</code> 一致）</td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>拉片左右各留 14 mm，超了就换成更窄的座面（28→20 mm）</td>
 </tr>
 <tr>
@@ -396,7 +396,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>单格拉动的最大力</td>
 <td>弹簧秤（0–5 N）挂在竖鳍/把手中部，水平拉</td>
 <td>仿真滑轨起动摩擦 1 N（<code>sim/scene.py</code>，模型参数，不是实物起动力）</td>
-<td>＿＿＿＿ N</td>
+<td>＿＿＿ N</td>
 <td>只记录实测值。遇到异常阻力（明显卡顿、要猛拉才动、拉到一半掉力）就停下复核：查限位、胶带、滑轨，再决定这一格做不做；不用「降速空载」这类办法放行</td>
 </tr>
 <tr>
@@ -404,7 +404,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>底座安装面中心到闭合前板平面</td>
 <td>钢尺，底座中心投影到柜前板</td>
 <td>380 mm（仿真放置假设，SU-123；不是实测要求）</td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>记录实测值，后续按实测做；实测导致俯拍看不全一格或臂够不到格中心时，停下上报，不要硬够</td>
 </tr>
 <tr>
@@ -435,7 +435,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>斜片高度（宽度方向，跨多少）</td>
 <td>钢尺量斜片左右两端</td>
 <td>104 mm（±10，约前板 96%）· <code>handle_width</code></td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>决定 ArUco 码贴几个、拉片座面能不能居中</td>
 </tr>
 <tr>
@@ -443,7 +443,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>沿斜面长度（根部到自由边）</td>
 <td>细线贴斜面量直长，再拉直量线</td>
 <td>29 mm（±10）· <code>handle_length</code></td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>与估计差 &gt; 10 mm：现场改贴位，并按实测重画前板贴位图</td>
 </tr>
 <tr>
@@ -459,7 +459,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>斜片厚度</td>
 <td>卡尺夹自由边</td>
 <td>3 mm（±2）· <code>handle_thickness</code></td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>决定夹爪开口起点；&lt; 1.5 mm 时不要夹斜片，只夹竖鳍</td>
 </tr>
 <tr>
@@ -467,7 +467,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>前伸量（自由边比前板凸出多少）</td>
 <td>前板平面到自由边水平距离</td>
 <td>23 mm（±10）</td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>拉片悬臂 50 mm 要越过它；前伸 &gt; 40 mm 就加长悬臂</td>
 </tr>
 <tr>
@@ -475,7 +475,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>下垂量（自由边比根部低多少）</td>
 <td>根部到自由边的竖直距离</td>
 <td>17 mm（±8）</td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>与 B3 互校，差 &gt; 5 mm 时以实测为准</td>
 </tr>
 <tr>
@@ -483,7 +483,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>斜片根部到前板上沿的距离</td>
 <td>卡尺</td>
 <td>1 mm（±3）· <code>handle_root_below_top</code></td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>决定 ArUco 不能盖上沿接缝</td>
 </tr>
 <tr>
@@ -491,7 +491,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>中央标记尺寸与位置</td>
 <td>卡尺</td>
 <td>16 × 13 mm，距根部 16 mm（±5）· <code>handle_mark_*</code></td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>只用于对位，不改</td>
 </tr>
 <tr>
@@ -499,7 +499,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>贴标区（ArUco 预留区）中心偏中线多少</td>
 <td>量斜片上的 28×14 浅色区</td>
 <td>中线偏 28 mm（由 <code>label_w=28</code>、<code>handle_w=104</code> 推），28 × 14 mm · <code>label_*</code></td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>拉片座面不得进这个区；差 &gt; 5 mm 时按实测重画贴位标记</td>
 </tr>
 </tbody>
@@ -522,7 +522,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>夹爪实物最大开度</td>
 <td>夹爪张开到底，卡尺量两指内侧</td>
 <td><code>robot.GRIPPER_MAX_WIDTH = 0.10 m</code> 是<strong>命令与轨迹的校验上限</strong>（<code>src/ddc/real/arm.py</code>、<code>src/ddc/drawers.py</code> 用它夹住下发的宽度），不是已知的机械开度</td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>实物开度只能现场量并记录；实测小于 0.10 m 时，需要更宽张口的地方就不做（换小道具），<strong>不改这个常量</strong></td>
 </tr>
 <tr>
@@ -530,7 +530,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>桌面取物目标宽度阈值</td>
 <td>卡尺量要抓的方块/道具最宽处</td>
 <td><code>Skills.pick(max_width=0.08)</code>：<strong>只用于桌面模式</strong>，目标物宽于 0.08 m 时直接拒绝抓取；抽屉的 <code>DrawerSkills.pick</code> 不用这个阈值（它要求清单里该格正好一件）</td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>桌面演示的道具宽 &gt; 80 mm 就换小的；这个阈值不动，也别把它当抽屉轨迹的限制</td>
 </tr>
 <tr>
@@ -538,7 +538,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>腕部相机（Gemini 305）镜头到指尖的前伸</td>
 <td>钢尺</td>
 <td>仿真代理约 35 mm</td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>影响 <code>r1c1</code> 下探深度；实测更长就抬高夹取点</td>
 </tr>
 <tr>
@@ -546,7 +546,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td><code>ready</code> 姿态下夹爪到桌面高度</td>
 <td>示教 <code>ready</code> 后读 <code>poses list --backend real</code>，另用钢尺核</td>
 <td><code>ready</code> 是 <code>robot.READY_JOINTS</code>；全零姿态是 <code>park</code>（让开俯拍视野），两者不同</td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>填进演示前检查表；<code>ready</code> 太低就重录 <code>ready</code></td>
 </tr>
 </tbody>
@@ -567,49 +567,49 @@ python3 -m ddc.assistant --backend real --voice --tts
 <td>D1</td>
 <td><code>charuco_board_a4.pdf</code> 第 2 页：一格</td>
 <td>30.0 mm</td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>重新打印，必须是「实际大小/100%」，不能「适应页面」</td>
 </tr>
 <tr>
 <td>D2</td>
 <td><code>aruco_tags_a4.pdf</code> 第 2 页：30 mm 校验方块</td>
 <td>30.0 mm</td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>同上</td>
 </tr>
 <tr>
 <td>D3</td>
 <td><code>aruco_tags_a4.pdf</code> 第 2 页：100 mm 校验条</td>
 <td>100.0 mm</td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>同上</td>
 </tr>
 <tr>
 <td>D4</td>
 <td><code>aruco_tags_a4.pdf</code> 第 3 页：黑框边长（10 mm 版）</td>
 <td>10.0 mm</td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>同上；10 mm 版只在不影响贴位时用</td>
 </tr>
 <tr>
 <td>D5</td>
 <td><code>pull_tab_template_a4.pdf</code> 第 2 页：座面</td>
 <td>28.0 × 16.0 mm</td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>同上；差 &gt; 0.5 mm 不许用</td>
 </tr>
 <tr>
 <td>D6</td>
 <td>同页：悬臂</td>
 <td>24.0 mm 宽 × 50.0 mm 长</td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>同上</td>
 </tr>
 <tr>
 <td>D7</td>
 <td>同页：竖鳍</td>
 <td>14.0 × 20.0 mm</td>
-<td>＿＿＿＿＿＿</td>
+<td>＿＿＿＿</td>
 <td>只能用 3 mm 厚材料（2–3 层 300 g 卡纸或 3 mm 硬纸板）</td>
 </tr>
 </tbody>
