@@ -28,7 +28,7 @@ SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，队友�
 规则：
 - 涉及桌上物体时必须调用工具，不要凭空回答位置。
 - 不确定桌上有什么、或要从几样东西里挑时，先调用 look，再用清单里的编号（如 "A"）作为 target 调用 pick / point / inspect。编号跨轮不变，同一个物体一直是同一个编号。
-- "递给我""拿过来"= pick 后 place(where="user")，放在桌上靠近用户的一侧，不是空中松手。"放到我的右上角"之类 = place(where="右上")，方位按俯拍画面。"它"指下面场景记忆里手里拿着或最近操作的那个物体。
+- "递给我""拿过来"= pick 后 place(where="user")，放在桌上靠近用户的一侧，不是空中松手。"放到我的右上角"之类 = place(where="我的右上")：带"我的/我这边/我面前"的是靠近用户那条区域里的方位；不带的（如"放到右上"）是整张桌面的方位。方位都按俯拍画面。"它"指下面场景记忆里手里拿着或最近操作的那个物体。
 - pick 返回 need_confirm 时不要硬抓：先 inspect 这个编号；inspect 确认了再 pick；还不确定就问用户是不是它，用户确认后再带 confirmed=true 调 pick。
 - 一次只处理用户这句话要求的事；需要几步就依次调用几个工具。
 - 工具失败时如实告诉用户原因，不要编造成功。
@@ -45,7 +45,7 @@ TOOLS = [
     ("pick", "抓起物体（宽度 8 厘米以内）。认得不确定时不动，返回 need_confirm。",
      {"target": TARGET, "confirmed": {"type": "boolean", "description": "可选：用户已确认就是它时填 true"}}),
     ("place", ("把手里的东西放到桌上并松开，会自动挪到够得着、离别的物体至少 6 厘米的空位。where 写法：user（桌上靠近用户的一侧，递给用户用它）；"
-     "左上/上/右上/左/中/右/左下/下/右下（按俯拍画面方向，\"我的右上角\"填 右上）；back（放回抓起的位置）；slot_N（工具盒格位，可用格位见 recall 的 slots）；"
+     "我的右上/我的左下…（靠近用户那条区域里的九宫格方位，用户说\"我的…\"时原样带上\"我的\"）；左上/上/右上/左/中/右/左下/下/右下（整张桌面的九宫格方位）；方位都按俯拍画面；back（放回抓起的位置）；slot_N（工具盒格位，可用格位见 recall 的 slots）；"
      "next_to:编号（放到某物体旁边）；x,y（基座坐标，米）。"), {"where": "放置位置，写法见说明"}),
     ("point", "把夹爪悬停在物体正上方，指给用户看。", {"target": TARGET}),
     ("inspect", "用腕部相机凑近看物体并再认一次，返回看到的名字和是否确认（confirmed）。会移动机械臂。", {"target": TARGET}),
@@ -73,8 +73,11 @@ GRID_STEP_M = 0.10  # pitch of the 3x3 placing grid on the table
 GRID = {"左上": (-1, -1), "上": (0, -1), "右上": (1, -1), "左": (-1, 0), "中": (0, 0), "右": (1, 0), "左下": (-1, 1), "下": (0, 1), "右下": (1, 1)}
 # (column, row) in the overhead image. People sit at its bottom edge: the sim camera at x=0.55 looks
 # back at the arm, so image down = base +x (away from the arm) and image right = base +y.
-USER_CELL = GRID["下"]
-USER_WORDS = ("user", "me", "我", "我这里", "给我")
+# 主人 2026-12-05：「放到桌子上，靠近人的地方，比如说"放到我的右上角"」— "我的X" is X within the
+# user zone, a strip along the image bottom edge; plain X is X on the whole-table grid.
+USER_ZONE_M = 0.08  # user-zone centre: this far image-down of the table grid centre
+USER_ROW_M = 0.035  # row pitch inside the (shallow) user zone; columns keep GRID_STEP_M
+USER_WORDS = ("user", "me", "我", "我的", "我这里", "我这边", "我面前", "给我")
 
 
 def _letter(n: int) -> str:
@@ -160,6 +163,7 @@ class Agent:
     readonly: bool = False  # arm is read-only: offer only READONLY_TOOL_NAMES
     _scene: dict[str, Seen] = field(default_factory=dict)  # scene memory: stable id -> object
     _ids_used: int = 0
+    _full_look: bool = False  # the scene memory holds a look at everything, not only queried objects
     _last: str | None = None  # id of the object most recently picked or placed ("它")
 
     @property
@@ -268,6 +272,7 @@ class Agent:
             new[k] = Seen(r.detection.label, float(r.detection.score), r.located, r.detection, confirmed)
         if replace:
             self._scene = {k: v for k, v in self._scene.items() if k == held}
+            self._full_look = True
         self._scene.update(new)
         return list(new)
 
@@ -275,8 +280,6 @@ class Agent:
         k = target.strip().upper()
         if k in self._scene:
             return k, self._scene[k]
-        if not self._scene:  # first sight: remember everything, so place() knows what to keep clear of
-            self._remember(self.skills.scan(park=not self.readonly), replace=True)
         res = self.skills.find(target, park=not self.readonly)
         if res is None:
             return None
@@ -348,6 +351,8 @@ class Agent:
                 self._held = (target, d.box.inside_point(d.open_id, d.box.max_pull))
                 return {"ok": True}
             return {"ok": False, "error": "没能从抽屉里夹起来"}
+        if not self._full_look:  # place() must know everything on the table to keep clear of it
+            self._remember(self.skills.scan(), replace=True)
         hit = self._find(target)
         if hit is None:
             self._record("pick", target, False)
@@ -406,7 +411,7 @@ class Agent:
         """``place`` target: a base-frame top-centre point on the table, a taught slot name, or an error."""
         w = where.lower()
         if w in USER_WORDS:
-            xy = self._grid(USER_CELL)
+            xy = self._grid((0, 0), user=True)
         elif w == "back":
             xy = origin[:2]
         elif w.startswith("slot"):
@@ -416,25 +421,27 @@ class Agent:
             if ref is None:
                 return {"ok": False, "error": f"不认识 {where}，先 look 拿编号"}
             xy = ref.located.position[:2]
-        elif (m := re.fullmatch(r"(?:我的?)?([左右]?[上下]?|中)[角边方侧面间央]*", where)) and m.group(1):
-            xy = self._grid(GRID[m.group(1)])
+        elif (m := re.fullmatch(r"(我的|我这[边里]的?|我面前的?)?([左右]?[上下]?|中)[角边方侧面间央]*", where)) and m.group(2):
+            xy = self._grid(GRID[m.group(2)], user=bool(m.group(1)))
         else:
             try:
                 xy = np.array([float(v) for v in re.split(r"[,，\s]+", where.strip("() "))])
                 assert xy.shape == (2,)
             except (ValueError, AssertionError):
-                return {"ok": False, "error": f"看不懂位置 {where!r}：用 user、九宫格方位（如 右上）、back、slot_N、next_to:编号 或 x,y"}
+                return {"ok": False, "error": f"看不懂位置 {where!r}：用 user、我的右上 这类靠近用户的方位、九宫格方位（如 右上）、back、slot_N、next_to:编号 或 x,y"}
         spot = self._free_spot(np.asarray(xy, float), skip=held)
         if spot is None:
             return {"ok": False, "error": "桌上够得着的地方都没空位了"}
         return np.array([spot[0], spot[1], origin[2]])  # the top stays as high above the table as when picked
 
-    def _grid(self, cell: tuple[int, int]) -> np.ndarray:
-        """Centre of a 3x3 grid cell, laid out along the overhead image's right/down directions."""
+    def _grid(self, cell: tuple[int, int], user: bool = False) -> np.ndarray:
+        """Centre of a 3x3 grid cell over the whole table, or over the user zone (``user``), laid out
+        along the overhead image's right/down directions."""
         R = self.skills._T_overhead()[:3, :3]
         right, down = (v[:2] / np.linalg.norm(v[:2]) for v in (R[:, 0], R[:, 1]))
         ws = self.skills.ws
-        return np.array([(ws.r_min + ws.r_max) / 2, 0.0]) + GRID_STEP_M * (cell[0] * right + cell[1] * down)
+        centre = np.array([(ws.r_min + ws.r_max) / 2, 0.0]) + (USER_ZONE_M * down if user else 0)
+        return centre + GRID_STEP_M * cell[0] * right + (USER_ROW_M if user else GRID_STEP_M) * cell[1] * down
 
     def _free_spot(self, xy: np.ndarray, skip: str) -> np.ndarray | None:
         """Nearest point to ``xy`` that is 1 cm inside the reach ring and CLEARANCE_M from every other object."""

@@ -87,6 +87,16 @@ def test_hand_over_lands_on_the_table_near_the_user_then_recall(world, make_agen
     assert "最近操作的物体：" + agent._last in s.requests[-2]["messages"][0]["content"]
 
 
+def test_place_after_a_queried_look_still_avoids_the_others(world, make_agent):
+    agent = make_agent(Script())
+    a = agent.run_tool("look", {"query": "红色方块"})["objects"][0]["id"]
+    assert agent.run_tool("pick", {"target": a})["ok"] and agent.run_tool("place", {"where": "user"})["ok"]
+    world.settle(0.5)
+    red = world.object_pose("red_block")[:2, 3]
+    for other in ("yellow_block", "green_block", "blue_cylinder"):
+        assert np.linalg.norm(world.object_pose(other)[:2, 3] - red) > 0.055, other
+
+
 def test_pick_then_place_back(world, make_agent):
     p0 = world.object_pose("green_block")[:3, 3].copy()
     s = Script({"tool_calls": [call("pick", target="绿色"), call("place", cid="c2", where="back")]}, {"content": "放回去了。"})
@@ -254,15 +264,20 @@ def test_where_resolution(make_agent):
         return min(np.linalg.norm(p[:2] - q) for q in scene.values()) >= 0.06 - 1e-9
 
     ws = agent.skills.ws
-    for w in ["user", "我这里", "右上", "我的右上角", "左下", "中间", "下", "0.3,0.0", "next_to:A", "back"]:
+    for w in ["user", "我这里", "右上", "我的右上角", "我的左上", "我这边的左下", "左下", "中间", "下", "0.3,0.0", "next_to:A", "back"]:
         p = where(w)
         r = np.hypot(p[0], p[1])
         assert ws.r_min + 0.01 - 1e-9 <= r <= ws.r_max - 0.01 + 1e-9 and clear(p) and p[2] == 0.04, w
     # Image right = base +y and image down = base +x (away from the arm, where people sit).
     assert where("右上")[1] > 0.05 and where("右上")[0] < 0.25
     assert where("左下")[1] < -0.05 and where("左下")[0] > 0.3
-    assert where("user")[0] > 0.33
-    np.testing.assert_allclose(where("右上")[:2], where("我的右上角")[:2])
+    # "我的X" stays in the user zone (image bottom strip, x > 0.3); plain X spans the whole table.
+    for w in ["user", "我的", "我面前", "我的右上角", "我的右上", "我的左上", "我的左下", "我这边的右下"]:
+        assert where(w)[0] > 0.3, w
+    assert where("我的右上")[1] > where("我的左上")[1] + 0.1  # image-right of it
+    assert where("我的右上")[0] < where("我的右下")[0]  # image-up of 我的右下, still in the zone
+    np.testing.assert_allclose(where("我的右上角")[:2], where("我的右上")[:2])
+    assert where("右上")[0] < 0.25  # the whole-table upper right, far from the user
     assert 0.06 - 1e-9 <= np.linalg.norm(where("next_to:A")[:2] - scene["A"]) < 0.075
     far = where("0.9, 0")  # out of reach: nearest reachable free point
     assert np.hypot(far[0], far[1]) == pytest.approx(ws.r_max - 0.01, abs=0.006)
