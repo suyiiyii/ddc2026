@@ -23,6 +23,8 @@ ALLOWED = {
     "console.py": {"mujoco", "arm.world"},
     # Cabinet dimensions (data), and the drawer CLI's sim check of how far a drawer moved (evaluation).
     "drawers.py": {"ddc.sim", "rig.world"},
+    # Regression benchmark: judges each run on sim ground truth (evaluation, like scripts/eval_perception.py).
+    "bench.py": {"object_pose", "rig.world"},
     # Sim-only find -> point demo: builds its own SimWorld and records video.
     "demo.py": {"ddc.sim", "mujoco"},
 }
