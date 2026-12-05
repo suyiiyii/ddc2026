@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import subprocess
 import threading
 import time
@@ -23,7 +24,7 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from . import kinematics, robot
+from . import calib, kinematics, robot
 from .geometry import pose6_to_matrix
 from .interfaces import CameraIntrinsics, RGBDFrame
 from .real.arm import ArmError
@@ -356,16 +357,22 @@ class ReadOnlyArm:
 
 # -- RosArm: the real arm through the agx_arm_ros driver --------------------------------------------
 
-BOX_PATH = Path("calib/ros_box.json")  # {"min": [x, y, z], "max": [x, y, z]} m, base frame, fingertips
-# Fingertips (lowest point of a top-down gripper) stay in front of the base, above the table
-# (teammate's table_z -0.008 on 2026-12-05) and below the scan pose (0.31 m).
-DEFAULT_BOX = (np.array([0.05, -0.42, -0.005]), np.array([0.50, 0.42, 0.40]))
+BOX_PATH = Path("calib/ros_box.json")  # {"min": [x, y, z], "max": [x, y, z]} m, base frame
+ZONE_PATH = Path("calib/zone.json")  # copy of the owner's palm-follow zone (S100P /root/su-palm/zone.json)
+TABLE_Z = -0.008  # table height in the base frame (teammate's grasp_anything, 2026-12-05)
+# First-run box for every checked point (fingertips, flange, wrist camera): 2 cm above the table, in front
+# of the base, no farther out than 0.40 m.
+DEFAULT_BOX = (np.array([0.05, -0.42, TABLE_Z + 0.02]), np.array([0.40, 0.42, 0.40]))
+MAX_RADIUS = 0.50  # m from the base axis, every checked point
+FINGER_PAD = 0.01  # m: a fingertip's outer face beyond half the opening
+MARK = "ddc_ros_arm"  # header.frame_id of our /control/move_j messages: anything else is someone else's command
 # Other nodes publishing here are driving the arm: palm following, grasp_anything, a teleop...
 CONTROL_TOPICS = ("/control/move_j", "/control/move_js", "/control/move_p", "/control/move_l", "/control/move_c",
                   "/control/move_cpv", "/control/move_mit")
-# Units / processes that drive the arm without going through us (ddc-su-follow: palm.sh; rrt_grasp.py: grasp_anything).
+# Units / processes that drive the arm without going through us (palm following: palm.sh starts follow.py as
+# ddc-su-follow; plan_palm: ddc-palm-follow; grasp_anything: rrt_grasp.py).
 OWNER_UNITS = ("ddc-su-follow", "ddc-palm-follow")
-OWNER_PROCESSES = ("rrt_grasp.py",)
+OWNER_PROCESSES = ("rrt_grasp.py", "follow.py", "palm.sh")
 
 
 def load_box(path: Path = BOX_PATH) -> tuple[np.ndarray, np.ndarray]:
@@ -373,6 +380,35 @@ def load_box(path: Path = BOX_PATH) -> tuple[np.ndarray, np.ndarray]:
         return DEFAULT_BOX
     c = json.loads(Path(path).read_text())
     return np.array(c["min"], float), np.array(c["max"], float)
+
+
+class Zone:
+    """The safety zone the owner drew for palm following by dragging the flange (su-palm ``zone.json``,
+    2026-12-05): per ``sector_deg`` of azimuth around the base an outer radius (None = open) and a z range,
+    sectors nobody dragged through (None) forbidden, nothing closer than ``r_min`` to the base axis. Same
+    reading as su-palm ``zone.py``; like follow.py it limits the flange and the wrist camera."""
+
+    def __init__(self, d: dict):
+        self.sec, self.sectors, self.r_min = float(d["sector_deg"]), d["sectors"], float(d["r_min"])
+
+    @classmethod
+    def load(cls, path) -> Zone | None:
+        return cls(json.loads(Path(path).read_text())) if path is not None and Path(path).exists() else None
+
+    def why_not(self, p) -> str | None:
+        x, y, z = map(float, p)
+        r = math.hypot(x, y)
+        k = int((math.degrees(math.atan2(y, x)) + 180.0) // self.sec) % len(self.sectors)
+        s = self.sectors[k]
+        if s is None:
+            return f"sector {k * self.sec - 180:.0f} deg was never dragged through"
+        if r < self.r_min:
+            return f"r {r:.3f} < {self.r_min}"
+        if s["rmax"] is not None and r > s["rmax"]:
+            return f"r {r:.3f} > {s['rmax']} (sector {s['az0']:.0f})"
+        if not s["zmin"] <= z <= s["zmax"]:
+            return f"z {z:.3f} outside {s['zmin']}..{s['zmax']} (sector {s['az0']:.0f})"
+        return None
 
 
 def fk(joints) -> np.ndarray:
@@ -393,7 +429,7 @@ def process_owners(run=subprocess.run) -> list[str]:
     busy = [f"{u} is active" for u in OWNER_UNITS
             if run(["systemctl", "is-active", "--quiet", u], check=False).returncode == 0]
     busy += [f"{p} is running" for p in OWNER_PROCESSES
-             if run(["pgrep", "-f", f"python.* .*{p}"], check=False, capture_output=True).returncode == 0]
+             if run(["pgrep", "-f", f"[ /]{re.escape(p)}( |$)"], check=False, capture_output=True).returncode == 0]
     return busy
 
 
@@ -404,50 +440,60 @@ class RosArm(ReadOnlyArm):
     neither move_group nor the ros2_control ``arm_controller`` (which must stay inactive, or it streams
     /control/joint_states over ours), and it is what palm following and the gripper already use.
     The driver has no per-move speed (``speed_percent`` is a launch parameter, 0 now), so ``move_j``
-    streams a quintic joint path at ``RATE`` Hz whose fastest joint peaks at ``speed_scale`` x
-    ``JOINT_SPEED_MAX``; each streamed point is a small step from the last, and its fingertips are
-    checked against the safety box before anything is sent.
+    streams a quintic joint path at most ``RATE`` Hz whose fastest joint peaks at ``speed_scale`` x
+    ``JOINT_SPEED_MAX``; every streamed point is checked against the safety region first (``_why_outside``).
 
-    Construction refuses (``ArmBusy``) while someone else drives the arm, then enables the motors if
-    needed and opens the driver's control gate (``/control_enable``); ``close()`` closes the gate.
-    ``stop()`` calls ``/emergency_stop`` (this driver holds the current position) and refuses moves
-    until ``resume()``.
+    Construction only checks nobody else drives the arm (``ArmBusy``) and touches no service. Nothing moves
+    until ``take_over()`` (also what ``resume()`` does, i.e. the console's 恢复): it enables the drives, opens
+    the driver's control gate and sends the measured joints so the arm is under CAN control (ctrl_mode 1)
+    without jumping. ``stop()`` calls ``/emergency_stop`` (this driver holds the current position) and
+    needs a new take-over; ``close()`` closes the gate again.
     """
 
     RATE = 50.0  # Hz, as palm following
     JOINT_SPEED_MAX = 3.0  # rad/s, PiPER joint limit order of magnitude (pyAgxArm demos: 3.14-3.5)
+    MAX_SPEED_SCALE = 0.3
     joint_tolerance = 0.02  # rad at arrival (teammate's trajectories ended 0.3-0.45 deg off)
-    track_limit = 0.25  # rad between commanded and measured joints while streaming: blocked or collided
+    track_limit = 0.12  # rad between commanded and measured joints while streaming: blocked or collided
     gripper_tolerance = 0.004  # m
-    stale = 0.5  # s without joint_states -> refuse
+    stale = 0.5  # s without joint_states, or since someone else's command -> refuse
 
-    def __init__(self, state, ros=None, box=None, speed_scale: float = 0.15, grip_force=(0.5, 1.5),
-                 owners=process_owners, listen: float = 2.5):
+    def __init__(self, state, ros=None, box=None, zone=ZONE_PATH, camera=None, speed_scale: float = 0.15,
+                 grip_force=(0.5, 1.5), owners=process_owners, listen: float = 2.5):
+        """``box``: (min, max) m, default ``calib/ros_box.json`` or ``DEFAULT_BOX``. ``zone``: a ``Zone`` or
+        the path of the owner's zone.json (missing file / None: no zone). ``camera``: wrist camera origin
+        in the flange frame (default ``T_flange_wrist`` from calib/handeye.json)."""
+        if not 0 < speed_scale <= self.MAX_SPEED_SCALE:
+            raise ValueError(f"speed_scale must be in (0, {self.MAX_SPEED_SCALE}], got {speed_scale}")
         from sensor_msgs.msg import JointState
         from std_srvs.srv import Empty, SetBool
 
         super().__init__(state)
         self._JointState, self._Empty, self._SetBool = JointState, Empty, SetBool
         self.box = load_box() if box is None else box
+        self.zone = zone if zone is None or isinstance(zone, Zone) else Zone.load(zone)
+        self.camera = np.asarray(calib.load()["T_flange_wrist"][:3, 3] if camera is None else camera, float)
         self.max_speed = speed_scale * self.JOINT_SPEED_MAX
         self.grip_force = grip_force
         self._refused: str | None = None
         self.detail = ""  # why the last command was refused, for logs
+        self._taken = self._gate = False
         self._lock = threading.Lock()  # stop() vs a streaming publish
-        self._ctrl_at = -np.inf  # last /control/joint_states: MoveIt's arm_controller is streaming
+        self._ctrl_at = -np.inf  # last /control/joint_states (arm_controller) or foreign /control/move_j
         self._ros = ros or _SubscriberNode("ddc_ros_arm")
         try:
-            self._ros.subscribe(JointState, "/control/joint_states", lambda m: setattr(self, "_ctrl_at", time.monotonic()))
+            self._ros.subscribe(JointState, "/control/joint_states", self._on_foreign)
+            self._ros.subscribe(JointState, "/control/move_j", lambda m: m.header.frame_id != MARK and self._on_foreign(m))
             time.sleep(listen)  # DDS discovery (0.05-2.3 s measured on the S100P), then a running controller shows
             if busy := owners() + self._graph_owners():
                 raise ArmBusy("arm in use: " + "; ".join(busy))
             self._pub = self._ros.publisher(JointState, "/control/move_j")
-            if not state.motors_enabled():
-                self._service(SetBool, "/enable_agx_arm", SetBool.Request(data=True), timeout=8.0)
-            self._service(SetBool, "/control_enable", SetBool.Request(data=True))
         except Exception:
             self._ros.close()
             raise
+
+    def _on_foreign(self, msg):
+        self._ctrl_at = time.monotonic()
 
     def _service(self, srv_type, name: str, request, timeout: float = 3.0):
         res = self._ros.call(srv_type, name, request, timeout)
@@ -457,16 +503,45 @@ class RosArm(ReadOnlyArm):
 
     def _graph_owners(self) -> list[str]:
         busy = [f"{n} publishes {t}" for t in CONTROL_TOPICS for n in self._ros.other_publishers(t)]
-        if time.monotonic() - self._ctrl_at < 0.5:
-            busy.append("arm_controller streams /control/joint_states (a MoveIt trajectory)")
+        if time.monotonic() - self._ctrl_at < self.stale:
+            busy.append("someone else's command on /control/joint_states or /control/move_j (arm_controller, a teleop...)")
         return busy
+
+    def take_over(self, timeout: float = 3.0) -> None:
+        """Explicit step, someone at the e-stop: refuse while someone else drives or drags the arm or it
+        reports a fault; enable the drives (always: the driver drops commands while its own enable flag is
+        false), open the control gate, send the measured joints 5 times (su-palm hold.py: leaving teach mode
+        otherwise jumps to the last CAN target) and wait for ctrl_mode 1. Raises ``ArmError`` with the reason."""
+        if busy := self._graph_owners():
+            raise ArmBusy("arm in use: " + "; ".join(busy))
+        if time.monotonic() - self.state.joints_at > self.stale:
+            raise ArmError("no /feedback/joint_states")
+        if (st := self.state.status()["arm_status"]) != "NORMAL":
+            raise ArmError(f"arm_status {st}")
+        if (v := self.state.values()).get("teach_status") == "1":
+            raise ArmError("someone is dragging the arm (teach_status 1): finish teaching first")
+        self._service(self._SetBool, "/enable_agx_arm", self._SetBool.Request(data=True), timeout=8.0)
+        self._service(self._SetBool, "/control_enable", self._SetBool.Request(data=True))
+        self._gate = True
+        was_halted, self.halted = self.halted, False
+        q = self.joint_angles()
+        for _ in range(5):
+            self._send(q)
+            time.sleep(0.1)
+        deadline = time.monotonic() + timeout
+        while (v := self.state.values()).get("ctrl_mode") != "1":
+            if time.monotonic() > deadline:
+                self.halted = was_halted
+                raise ArmError(f"ctrl_mode stays {v.get('ctrl_mode')} (teach_status {v.get('teach_status')}) after the hold")
+            time.sleep(0.02)
+        self._taken, self._refused, self.detail = True, None, ""
 
     # -- state -----------------------------------------------------------------------------------
     def fk(self, joints) -> np.ndarray:
         return fk(joints)
 
     def flange_pose(self) -> np.ndarray:
-        return fk(self.joint_angles())  # same model as the IK and the box check
+        return fk(self.joint_angles())  # same model as the IK and the safety check
 
     def gripper_width(self) -> float:
         w = self.state.status()["gripper_width"]
@@ -489,29 +564,59 @@ class RosArm(ReadOnlyArm):
     def _not_ready(self) -> tuple[str, str] | None:
         """(reason, detail) why no command may go out now, else None."""
         if self.halted:
-            return "EMERGENCY_STOP", "stopped: resume() first"
+            return "EMERGENCY_STOP", "stopped: resume() (take_over) first"
+        if not self._taken:
+            return "NOT_TAKEN_OVER", "take_over() (console: 恢复) first"
+        return self._abort(None)
+
+    def _abort(self, commanded) -> tuple[str, str] | None:
+        """(reason, detail) to stop now, else None; ``commanded``: joints last sent (None: not moving)."""
+        if self.halted:
+            return "EMERGENCY_STOP", "stopped while moving"
         if busy := self._graph_owners():
             return "ARM_BUSY", "; ".join(busy)
         if time.monotonic() - self.state.joints_at > self.stale:
             return "NO_FEEDBACK", f"no /feedback/joint_states for {self.stale} s"
         if (st := self.state.status()["arm_status"]) != "NORMAL":
             return st, f"arm_status {st}"
-        if (v := self.state.values()).get("ctrl_mode") == "2":  # drag-teach: a move_j does not leave it cleanly
-            return "TEACH_MODE", f"ctrl_mode 2 (teach), teach_status {v.get('teach_status')}: leave teach mode first"
+        if (v := self.state.values()).get("ctrl_mode") != "1":  # 2 = teach: our last command becomes its jump target
+            return "NOT_CAN_CONTROL", f"ctrl_mode {v.get('ctrl_mode')} (teach_status {v.get('teach_status')}): take_over() again"
         if not self.state.motors_enabled():
             return "NOT_ENABLED", "a joint motor is not enabled (/feedback/motor_status)"
+        if commanded is not None and (err := np.max(np.abs(self.joint_angles() - commanded))) > self.track_limit:
+            return "TRACKING_ERROR", f"measured joints {err:.2f} rad off the command (blocked?)"
         return None
 
-    def _outside(self, joints) -> bool:
+    def _opening(self, target: float = 0.0) -> float:
+        w = self.state.status()["gripper_width"]
+        return max(robot.GRIPPER_MAX_WIDTH if w is None else w, target)
+
+    def _why_outside(self, joints, opening: float) -> str | None:
+        """Both fingertips (half the opening + pad, at the actual wrist yaw/tilt), the flange origin and the
+        wrist camera must be inside the box and within MAX_RADIUS; flange and camera also inside the zone."""
         T = fk(joints)
-        tip = T[:3, 3] + T[:3, 2] * robot.FINGERTIP_Z
-        return bool(np.any(tip < self.box[0]) or np.any(tip > self.box[1]))
+        R, o = T[:3, :3], T[:3, 3]
+        half = opening / 2 + FINGER_PAD
+        pts = {"fingertip +x": o + R @ [half, 0.0, robot.FINGERTIP_Z], "fingertip -x": o + R @ [-half, 0.0, robot.FINGERTIP_Z],
+               "flange": o, "camera": o + R @ self.camera}
+        lo, hi = self.box
+        for name, p in pts.items():
+            if np.any(p < lo) or np.any(p > hi):
+                return f"{name} {np.round(p, 3).tolist()} outside the box {lo.tolist()}..{hi.tolist()}"
+            if math.hypot(p[0], p[1]) > MAX_RADIUS:
+                return f"{name} {math.hypot(p[0], p[1]):.3f} m from the base axis > {MAX_RADIUS}"
+        for name in ("flange", "camera") if self.zone else ():
+            if why := self.zone.why_not(pts[name]):
+                return f"{name} outside the owner's zone: {why}"
+        return None
 
     def _send(self, joints) -> bool:
+        msg = self._JointState(name=list(JOINT_NAMES), position=[float(v) for v in joints])
+        msg.header.frame_id = MARK
         with self._lock:
             if self.halted:
                 return False
-            self._pub.publish(self._JointState(name=list(JOINT_NAMES), position=[float(v) for v in joints]))
+            self._pub.publish(msg)
             return True
 
     def _hold(self) -> None:
@@ -522,23 +627,23 @@ class RosArm(ReadOnlyArm):
         """Stream a low-speed joint path to ``joints``; True once within ``joint_tolerance``. ``timeout``
         counts after the path is sent (the path itself takes as long as the speed limit needs)."""
         target, lim = np.asarray(joints, float), robot.JOINT_LIMITS
-        if target.shape != (6,) or np.any(target < lim[:, 0] - 1e-6) or np.any(target > lim[:, 1] + 1e-6):
+        if (target.shape != (6,) or not np.all(np.isfinite(target))
+                or np.any(target < lim[:, 0] - 1e-6) or np.any(target > lim[:, 1] + 1e-6)):
             return self._refuse("TARGET_POS_EXCEEDS_LIMIT", f"joints {np.round(target, 3).tolist()}")
         if why := self._not_ready():
             return self._refuse(*why)
-        q0 = self.joint_angles()
+        q0, opening = self.joint_angles(), self._opening()
         n = max(1, math.ceil(1.875 * np.max(np.abs(target - q0)) / self.max_speed * self.RATE))
         path = [q0 + s * (target - q0) for s in quintic(np.arange(1, n + 1) / n)]
-        if any(self._outside(q) for q in path):
-            return self._refuse("OUTSIDE_SAFETY_BOX", f"fingertips leave the box {self.box[0].tolist()}..{self.box[1].tolist()}")
+        for q in path:
+            if why := self._why_outside(q, opening):
+                return self._refuse("OUTSIDE_SAFETY_BOX", why)
         self._refused, self.detail = None, ""
-        tick = time.monotonic()
         for q in path:
             if (why := self._abort(q)) or not self._send(q):
                 self._hold()
                 return self._refuse(*(why or ("EMERGENCY_STOP", "stopped while moving")))
-            tick += 1.0 / self.RATE
-            time.sleep(max(0.0, tick - time.monotonic()))
+            time.sleep(1.0 / self.RATE)  # a late tick only slows the path: never several points back-to-back
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if why := self._abort(target):
@@ -549,20 +654,14 @@ class RosArm(ReadOnlyArm):
             time.sleep(0.02)
         return self._refuse("TIMEOUT", f"not within {self.joint_tolerance} rad of the target after {timeout} s")
 
-    def _abort(self, commanded) -> tuple[str, str] | None:
-        if self.halted:
-            return "EMERGENCY_STOP", "stopped while moving"
-        if time.monotonic() - self.state.joints_at > self.stale:
-            return "NO_FEEDBACK", "joint feedback stopped while moving"
-        if (st := self.state.status()["arm_status"]) != "NORMAL":
-            return st, f"arm_status {st} while moving"
-        if (err := np.max(np.abs(self.joint_angles() - commanded))) > self.track_limit:
-            return "TRACKING_ERROR", f"measured joints {err:.2f} rad off the command (blocked?)"
-        return None
-
     def move_p(self, T_base_flange: np.ndarray, timeout: float = 10.0) -> bool:
-        q = kinematics.solve_ik(fk, T_base_flange, self.joint_angles())
-        return self.move_j(q, timeout) if q is not None else self._refuse("NO_SOLUTION", "no IK solution")
+        q0 = self.joint_angles()
+        q = kinematics.solve_ik(fk, T_base_flange, q0)
+        if q is None:
+            return self._refuse("NO_SOLUTION", "no IK solution")
+        if np.linalg.norm(q - q0) > 1.5:
+            return self._refuse("IK_TOO_FAR", f"nearest IK solution {np.linalg.norm(q - q0):.2f} rad from the current joints")
+        return self.move_j(q, timeout)
 
     def move_l(self, T_base_flange: np.ndarray, timeout: float = 10.0) -> bool:
         """Joint-interpolated to the IK solution seeded only by the current joints (no branch jump):
@@ -579,13 +678,18 @@ class RosArm(ReadOnlyArm):
         """True once the fingers stop: at the target, or (closing) stalled on an object; the width they
         stopped at is ``gripper_width()``. Force is clamped to ``grip_force``; opening uses at least
         1 N so a pinched object lets go (teammate's finding)."""
+        if not (math.isfinite(width_m) and math.isfinite(force)):
+            return self._refuse("TARGET_POS_EXCEEDS_LIMIT", f"gripper width {width_m}, force {force}")
         if why := self._not_ready():
             return self._refuse(*why)
         target = float(np.clip(width_m, 0.0, robot.GRIPPER_MAX_WIDTH))
+        if why := self._why_outside(self.joint_angles(), self._opening(target)):
+            return self._refuse("OUTSIDE_SAFETY_BOX", why)
         start = self.gripper_width()
         closing = target < start
         f = float(np.clip(force if closing else max(force, 1.0), *self.grip_force))
         msg = self._JointState(name=["gripper"], position=[target], effort=[f])  # arm joints absent: the arm is not commanded
+        msg.header.frame_id = MARK
         self._refused, self.detail = None, ""
         t0 = time.monotonic()
         last, still_since = start, None
@@ -609,20 +713,24 @@ class RosArm(ReadOnlyArm):
 
     def stop(self) -> None:
         """Halt (any thread): no further point is streamed, the driver holds the current position
-        (its /emergency_stop), and moves are refused until resume()."""
+        (its /emergency_stop), and moves are refused until resume() takes over again."""
         with self._lock:
-            self.halted = True
+            self.halted, self._taken = True, False
         try:
             self._ros.call(self._Empty, "/emergency_stop", self._Empty.Request(), 1.0)
         except Exception:  # the service did not answer: hold with our own command
-            self._pub.publish(self._JointState(name=list(JOINT_NAMES), position=[float(v) for v in self.joint_angles()]))
+            msg = self._JointState(name=list(JOINT_NAMES), position=[float(v) for v in self.joint_angles()])
+            msg.header.frame_id = MARK
+            self._pub.publish(msg)
 
     def resume(self) -> None:
-        self.halted, self._refused, self.detail = False, None, ""
+        """Leave stop() = ``take_over()`` (raises ``ArmError`` if it cannot)."""
+        self.take_over()
 
     def close(self) -> None:
         try:
-            self._ros.call(self._SetBool, "/control_enable", self._SetBool.Request(data=False), 2.0)
+            if self._gate:
+                self._ros.call(self._SetBool, "/control_enable", self._SetBool.Request(data=False), 2.0)
         finally:
             self._ros.close()
             self.state.close()

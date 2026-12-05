@@ -202,7 +202,8 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
         namer = vlm("namer")
         namer.model = os.environ.get("DDC_NAMER_MODEL", "qwen4-max")
         agent.namer = Namer(agent.world, namer).start()
-        skills.go_pose("park")  # first look with the arm out of view (at ready it hides things near the base)
+        if rig.backend != "ros":  # the real arm moves only after the operator's take-over (恢复)
+            skills.go_pose("park")  # first look with the arm out of view (at ready it hides things near the base)
         agent.fast.step()  # the slow layer starts naming what is on the bench right away
     if drawer_routines is not None:
         agent.drawers = DrawerSkills(skills, DrawerBox(), drawer_routines, Inventory())

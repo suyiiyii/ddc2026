@@ -1,86 +1,102 @@
 # 真机 L1：经 agx_arm_ros 驱动动臂（`--backend ros`）
 
-更新：2026-12-06。代码在 `src/ddc/ros_backend.py` 的 `RosArm`，接口和 `SimArm` / `ReadOnlyArm` 一样。到这一版为止**只用假 ROS 对象测过**（`tests/test_ros_arm.py`），没在真臂上跑过；第一次上真机按第 3 节逐步来。
+更新：2026-12-06。代码在 `src/ddc/ros_backend.py` 的 `RosArm`，接口和 `SimArm` / `ReadOnlyArm` 一样。到这一版为止**只用假 ROS 对象测过**（`tests/test_ros_arm.py`），没在真臂上跑过；第一次上真机按第 4 节逐步来。
 
-## 1. 怎么动
+## 1. 接管：什么时候开始能动
+
+- **构造 `RosArm` 不碰任何服务、不发任何指令**，只检查有没有别人在用臂（第 3 节），有就抛 `ArmBusy`。
+- **接管 `take_over()` 是单独的一步**，`resume()` 就是它（控制台的「恢复」按钮、Agent 的恢复都走这里）。没接管之前一切动作拒绝（`NOT_TAKEN_OVER`）。接管做的事：
+  1. 先检查：没人在用臂、关节反馈新鲜、arm_status 是 NORMAL、teach_status 不是 1（没人在拖）。不满足就报错，什么都不改。
+  2. 调 `/enable_agx_arm(true)`（每次都调：驱动自己的使能标志为假时会丢弃指令），再调 `/control_enable(true)` 开控制闸门。
+  3. 把实测关节角当指令发 5 次（每 0.1 s，学 su-palm `hold.py`）：队友 12-05 发现，从拖动示教切回后 ctrl_mode 一直停在 2，直到收到一条 CAN 运动指令，而且可能跳到上一次的 CAN 目标；先发当前位置就不会跳。
+  4. 等 ctrl_mode 变成 1（CAN 控制），3 s 内没变就报错。
+- **只在 ctrl_mode = 1 时才动**（和 `follow.py` 一样）；运动中 ctrl_mode 变了也立刻停（有人按了示教，我们最后发的指令会成为它退出示教时跳去的目标）。
+- `stop()` 之后要重新接管。`close()` 关闸门（我们开过才关），不断使能。
+
+## 2. 怎么动
 
 | 动作 | 做法 |
 |---|---|
-| `move_j(q)` | 从当前测得关节到 `q` 的五次插值路径，50 Hz 逐点发 `/control/move_j`（六个关节名都带，缺的驱动会补 0）。最快那个关节的峰值速度 = `DDC_ROS_SPEED_SCALE`（默认 0.15）× 3 rad/s ≈ 0.45 rad/s。发之前用 MDH FK 检查路径上每一点的指尖都在安全盒里。发完后等到各关节误差 < 0.02 rad，超过 `timeout` 报 `TIMEOUT`。 |
-| `move_p(T)` | `kinematics.solve_ik`（多种子、取离当前最近的解）→ `move_j`。 |
-| `move_l(T)` | 只用当前关节做种子的 DLS IK → `move_j`（关节插值，不是笛卡尔直线）；解离当前 > 0.5 rad（范数）报 `SEED_TOO_FAR`，不动。 |
-| `set_gripper(w, f)` | `/control/move_j` 只带 `gripper` 一个名字（position = 总开口 m，effort = 力 N），不会动臂关节。力夹到 0.5–`DDC_ROS_GRIP_FORCE_MAX`（默认 1.5）N，张开时至少 1 N（队友经验：夹住的东西才松得开）。到位（±4 mm）或合爪时停转 0.22 s 返回 True，实际开口读 `gripper_width()` / `status()["gripper_width"]`。 |
-| `status()` | 驱动的 arm_status / motion_status，`/feedback/joint_states` 里 `gripper` 的开口和力；我们拒绝时 arm_status 换成拒绝原因（见下表）。joints、tcp_pose 由 `Skills.state()` 补上。 |
-| `stop()` | 停止推流，调 `/emergency_stop`（这个驱动版本的实现是「在当前位置保持」，不是断电急停）；服务 1 s 没回就自己发一次当前位置。之后一切动作拒绝，直到 `resume()`。 |
+| `move_j(q)` | 从当前测得关节到 `q` 的五次插值路径，逐点发 `/control/move_j`（六个关节名都带，缺的驱动会补 0；`header.frame_id = ddc_ros_arm` 用来认出自己的消息）。最快那个关节的峰值速度 = `DDC_ROS_SPEED_SCALE`（默认 0.15，必须在 (0, 0.3]，否则直接报错）× 3 rad/s。两点之间至少隔 1/50 s：某一拍晚了只会变慢，不会连发几个点追进度。发之前对路径上每一点做安全区检查（下面）。发完等各关节误差 < 0.02 rad，超过 `timeout` 报 `TIMEOUT`。 |
+| `move_p(T)` | `kinematics.solve_ik`（多种子、取离当前最近的解）；解离当前 > 1.5 rad（范数）报 `IK_TOO_FAR`；否则 `move_j`。 |
+| `move_l(T)` | 只用当前关节做种子的 DLS IK → `move_j`（关节插值，不是笛卡尔直线）；解离当前 > 0.5 rad 报 `SEED_TOO_FAR`。 |
+| `set_gripper(w, f)` | `/control/move_j` 只带 `gripper` 一个名字（position = 总开口 m，effort = 力 N），不动臂关节。非有限值拒绝。力夹到 0.5–`DDC_ROS_GRIP_FORCE_MAX`（默认 1.5）N，张开至少 1 N（队友经验）。到位（±4 mm）或合爪时停转 0.22 s 返回 True，实际开口读 `gripper_width()` / `status()["gripper_width"]`。张开前也做安全区检查（指尖变宽）。 |
+| `status()` | 驱动的 arm_status / motion_status、`/feedback/joint_states` 里 `gripper` 的开口和力；我们拒绝时 arm_status 换成拒绝原因，细节在 `arm.detail`。 |
+| `stop()` | 停止推流，调 `/emergency_stop`。**这个驱动版本的实现只是「在当前位置保持」**，不是断电急停；服务 1 s 没回就自己发一次当前位置。 |
 
-为什么走驱动原生的 `/control/move_j`，不走 MoveIt `ExecuteTrajectory`：不依赖 move_group 和 ros2_control 的 `arm_controller`；手掌跟随（`follow.py`，50 Hz）和队友的夹爪指令已经在这条路上跑通。驱动本身没有按次的速度参数（`speed_percent` 是启动参数，现在是 0），所以限速靠我们自己按速度上限切点。
+为什么走驱动原生的 `/control/move_j`，不走 MoveIt `ExecuteTrajectory`：不依赖 move_group 和 ros2_control 的 `arm_controller`；手掌跟随（`follow.py`，50 Hz）和队友的夹爪指令已经在这条路上跑通。驱动没有按次的速度参数（`speed_percent` 是启动参数，现在是 0），所以限速靠我们自己切点。
 
-每个动作前检查（不满足就拒绝，什么都不发）：
+拒绝原因（不满足就什么都不发；运动中出现就停止推流、发当前位置保持）：
 
 | `arm_status` 显示 | 原因 |
 |---|---|
-| `EMERGENCY_STOP` | 我们 `stop()` 过，还没 `resume()` |
-| `ARM_BUSY` | 别的节点在发 `/control/move_*`，或 `arm_controller` 在推 `/control/joint_states`（MoveIt 轨迹） |
+| `NOT_TAKEN_OVER` / `EMERGENCY_STOP` | 还没接管 / `stop()` 过 |
+| `ARM_BUSY` | 别的节点在发 `/control/move_*`（ROS 图），或 0.5 s 内 `/control/joint_states`（`arm_controller`）或 `/control/move_j` 上收到不是我们的指令 |
 | `NO_FEEDBACK` | 0.5 s 没收到 `/feedback/joint_states` |
-| 驱动的故障名 | arm_status 不是 NORMAL（碰撞、超限……） |
-| `TEACH_MODE` | ctrl_mode = 2（拖动示教），先退出示教 |
+| 驱动的故障名 | arm_status 不是 NORMAL |
+| `NOT_CAN_CONTROL` | ctrl_mode 不是 1：重新接管 |
 | `NOT_ENABLED` | `/feedback/motor_status` 有关节没使能 |
-| `TARGET_POS_EXCEEDS_LIMIT` / `NO_SOLUTION` / `SEED_TOO_FAR` / `OUTSIDE_SAFETY_BOX` | 目标本身不行 |
+| `TRACKING_ERROR` | 运动中实测关节偏离指令 > 0.12 rad（被挡住、闸门被别人关了） |
+| `TARGET_POS_EXCEEDS_LIMIT` / `NO_SOLUTION` / `SEED_TOO_FAR` / `IK_TOO_FAR` / `OUTSIDE_SAFETY_BOX` | 目标本身不行 |
 
-运动中途：急停、反馈断、arm_status 变坏、实测关节偏离指令 > 0.25 rad（`TRACKING_ERROR`，被挡住或控制闸门被别人关了）→ 停止推流，发当前位置保持，返回 False。
+## 3. 安全区与占用
 
-**安全盒**：指尖（法兰 +z 0.1425 m）必须在盒内。默认 x 0.05–0.50、y ±0.42、z −0.005–0.40 m（底座坐标系；队友 12-05 测的桌面 z ≈ −0.008）。要改就写 `calib/ros_box.json`：`{"min": [x, y, z], "max": [x, y, z]}`（calib/ 不进 git，每台机器自己一份）。当前位置在盒外时任何 `move_j` 都会被拒，只能手动或示教器挪回来。
+**安全区 = 三者的交集**，只会收紧，不会放宽，所以不需要额外拍板：
 
-**谁在用臂**：构造 `RosArm` 时先看 `ddc-su-follow` / `ddc-palm-follow` 是否 active、有没有 `rrt_grasp.py` 进程、ROS 图里有没有别的节点发 `/control/move_*`、0.5 s 内 `/control/joint_states` 有没有消息；有任何一个就抛 `ArmBusy`，不使能、不开闸门。之后每个动作前再查 ROS 图那两项。
+1. **盒子**：两根指尖（开合方向 ±(开口/2 + 1 cm)，开口取当前和目标的较大者，按实际腕部朝向和倾斜算，深 0.1425 m）、法兰原点、腕部相机原点（`T_flange_wrist`），每个流出的点都要在盒内。首次上机的默认盒：x 0.05–0.40、y ±0.42、z ≥ 桌面 + 2 cm（桌面 z ≈ −0.008，队友 12-05 测）到 0.40 m。改就写 `calib/ros_box.json`：`{"min": [x, y, z], "max": [x, y, z]}`（calib/ 不进 git）。
+2. **水平半径**：上面四个点离底座轴 ≤ 0.50 m。
+3. **主人的手掌跟随安全区**（可选）：主人 12-05 拖臂画的 `/root/su-palm/zone.json`，按 10° 方位扇区限制外半径和 z 范围，没拖过的扇区禁止，离底座轴 < 0.15 m 禁止；和 `follow.py` 一样只管法兰和相机。文件在 `calib/zone.json`（或 `DDC_ROS_ZONE` 指的路径）存在时才用。**注意**：12-06 用现在那份算过，桌面高度的俯视抓取（法兰约 0.16 m）在前方扇区里相机会低于 zmin、静止位法兰离轴只有 0.10 m，都会被拒；所以只在需要限制范围时才复制它，抓放那一步先不用。
 
-**使能与闸门**：驱动以 `auto_enable:=false control_enabled:=false` 启动。`RosArm` 构造时：电机没使能就调 `/enable_agx_arm(true)`，再调 `/control_enable(true)`；`close()` 调 `/control_enable(false)`（不断使能，断使能臂会掉）。
+当前位置本身在安全区外时，任何 `move_j` 都被拒，只能手动或示教挪回来。
 
-## 2. 启动
+**谁在用臂**：构造时看 `ddc-su-follow` / `ddc-palm-follow` 是否 active，有没有 `rrt_grasp.py`、`follow.py`、`palm.sh` 进程，ROS 图里有没有别的节点发 `/control/move_*`，2.5 s 内（DDS 发现时间）有没有别人的指令；有任何一个就 `ArmBusy`。之后每个动作前、运动中每一拍都再查 ROS 图和别人的指令。
 
-```bash
-# S100P，仓库根目录
-source /root/agx_arm_ws/wrist_camera/env.sh
-DDC_ROS_SPEED_SCALE=0.05 python3 -m ddc.assistant --backend ros --i-am-at-estop --perception hybrid --text
-DDC_CONSOLE_TOKEN_REAL=... python3 -m ddc.console --backend ros --i-am-at-estop --perception hybrid --host 0.0.0.0 --port 8090
-```
+## 4. 第一次上真机（主人守急停）
 
-不带 `--i-am-at-estop` 直接报错退出。不要用 `--perception world`：它启动时会先 `go_pose("park")` 动臂。
+上机前后**口头告诉队友**（xushenglin、手掌跟随）臂被我们占用 / 已释放。
 
-## 3. 第一次上真机（主人守急停）
+注意：
+- `stop()` 只是让驱动原地保持；**物理急停可能让臂在重力下掉落**：低位运行，下面别放东西、别放手。
+- **松开物理急停之前先退出我们的进程**（`arm.close()` 或结束 assistant / console）：驱动会重新使能，我们的进程还在的话可能接着发指令。
+- 从静止位到 READY 时 joint4 会转约 100°（腕部翻过来），第一次走 READY 前确认腕部周围没东西。
+- 任一步不符合预期：先拍急停，记下 `arm.detail` 和 `arm.status()`，不要现场改代码重试。
 
-每一步都有人手放在急停上。任一步不符合预期：先拍急停，再 `arm.stop()`、`arm.close()`，记下 `arm.detail` 和 `arm.status()`，不要现场改代码重试。
-
-0. **只读确认**（不动臂）：
+0. **只读确认 + 接管**：
    ```bash
-   systemctl is-active ddc-su-follow ddc-palm-follow; pgrep -af rrt_grasp.py     # 都应为空 / inactive
-   ros2 topic info -v /control/move_j | grep -A1 "Node name"                       # 只有驱动和 rosbag2_recorder 订阅，没有别的发布者
+   systemctl is-active ddc-su-follow ddc-palm-follow; pgrep -af "rrt_grasp.py|follow.py|palm.sh"  # 都应 inactive / 为空
+   ros2 topic info -v /control/move_j | grep -A1 "Node name"                       # 没有别的发布者
    timeout 3 ros2 topic echo --once /control/joint_states                          # 没输出 = arm_controller 没在推
-   ros2 topic echo --once /feedback/arm_status | grep -A1 "ctrl_mode\|arm_status"  # arm_status 0；ctrl_mode 不是 2
+   ros2 topic echo --once /feedback/arm_status | grep -A1 "ctrl_mode\|arm_status\|teach_status"
    ```
-   2026-12-06 只读看到 ctrl_mode = 2、teach_status = 1（拖动示教中）：这时 `RosArm` 会报 `TEACH_MODE` 拒绝，先由主人退出示教。臂附近清空，夹爪空载。
-1. **进入可动模式**（会使能、开闸门，不动臂）：
+   arm_status 应为 0，teach_status 不能是 1。12-06 先看到 ctrl_mode 2 / teach_status 1（拖动示教中），之后复查是 ctrl_mode 1；不是 1 也没关系，接管会把它切到 1，但 teach_status 是 1 时接管会拒绝。臂附近清空，夹爪空载。
+   **臂必须先在安全区内**（第 3 节最后一句）：12-06 复查时臂向前伸着（关节 `[0.03, 1.53, -0.70, -0.39, 0.07, -1.55]`，指尖 x ≈ 0.49 m），超出首次默认盒的 x 0.40，此时任何动作（包括回 READY）都会被拒。先由主人在示教模式下把臂拖到 READY 附近（指尖 x < 0.40、离桌面 > 2 cm），松手后再接管——接管会处理示教切回的 ctrl_mode。
    ```python
    from ddc.ros_backend import RosArm, RosArmState
    import numpy as np
-   arm = RosArm(RosArmState(), speed_scale=0.05)   # 0.15 rad/s
+   arm = RosArm(RosArmState(), speed_scale=0.05)   # 只做占用检查；0.15 rad/s
+   arm.take_over()                                 # 使能、开闸门、原地保持 5 次、等 ctrl_mode 1
    arm.status(), arm.joint_angles()
    ```
-   预期：电机若没使能会听到使能声，臂不动。回滚：`arm.close()`。
-2. **空载小幅 move_j**：
+   预期：可能听到使能声，臂不动（不跳）。回滚：`arm.close()`；跳了就拍急停。
+1. **空载小幅 move_j**：
    ```python
    q0 = arm.joint_angles()
    arm.move_j(q0 + [0.05, 0, 0, 0, 0, 0])   # 关节 1 转约 3°，约 0.6 s
    arm.move_j(q0)
    ```
-   预期：慢慢转过去再回来，都返回 True，`arm.detail` 为空。再试一次中断：`arm.move_j(q0 + [0.3, 0, 0, 0, 0, 0])` 走到一半按 Ctrl-C，推流停止、臂停在最后一个点；接着 `arm.stop()`（应原地保持）、`arm.resume()`、`arm.move_j(q0)`。然后 `from ddc import robot; arm.move_j(robot.READY_JOINTS)` 到 ready（约 20 s，0.05 档）。
-3. **夹爪开合**（空夹）：
+   预期：慢慢转过去再回来，都返回 True，`arm.detail` 为空。再试中断：`arm.move_j(q0 + [0.3, 0, 0, 0, 0, 0])` 走到一半按 Ctrl-C，推流停止、臂停在最后一个点；接着 `arm.stop()`（应原地保持）、`arm.take_over()`、`arm.move_j(q0)`。然后 `from ddc import robot; arm.move_j(robot.READY_JOINTS)` 到 ready（约 20 s，0.05 档；joint4 转约 100°）。
+2. **夹爪开合**（空夹）：
    ```python
    arm.set_gripper(0.08); arm.gripper_width()            # ≈ 0.08
    arm.set_gripper(0.0, force=0.5); arm.gripper_width()  # ≈ 0
    arm.set_gripper(0.08)
    ```
    回滚：`arm.set_gripper(0.08)` 张开；不响应就 `arm.close()`。
-4. **单次抓放**：放一件轻、好夹的东西在 ready 前方约 0.25 m，速度回到默认 0.15：
-   `DDC_ROS_SPEED_SCALE=0.15 python3 -m ddc.assistant --backend ros --i-am-at-estop --perception hybrid -c "把<东西>拿起来放到右边"`。
-   预期：看 → 到物体上方 → 下降 → 合爪（停在物体宽度）→ 抬起 → 放下 → 张开。回滚：急停；夹着东西时先 `set_gripper(0.08)` 再挪臂。
-5. 用完 `arm.close()`（关闸门）。手掌跟随或队友要用臂之前，必须先退出我们的进程。
+3. **单次抓放**：放一件轻、好夹的东西在 ready 前方约 0.25 m，`arm.close()` 后启动：
+   ```bash
+   source /root/agx_arm_ws/wrist_camera/env.sh
+   DDC_ROS_SPEED_SCALE=0.15 python3 -m ddc.assistant --backend ros --i-am-at-estop --perception hybrid --text
+   DDC_CONSOLE_TOKEN_REAL=... DDC_ROS_SPEED_SCALE=0.15 python3 -m ddc.console --backend ros --i-am-at-estop --perception hybrid --host 0.0.0.0 --port 8092
+   ```
+   （8090 是 `ddc-l2-console` 只读控制台，别撞。）启动后先在控制台点「恢复」（= 接管），再说「把<东西>拿起来放到右边」。`--backend ros` 不会在启动时 park。预期：看 → 到物体上方 → 下降 → 合爪（停在物体宽度）→ 抬起 → 放下 → 张开。回滚：急停；夹着东西时先 `set_gripper(0.08)` 再挪臂。
+4. 用完退出进程（关闸门），再告诉队友臂已释放。
