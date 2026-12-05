@@ -47,22 +47,36 @@ ssh ddc-s100p 'cd /root/ddc-wt/bpu-vocab && PYTHONPATH=src python3 compare.py --
 
 ## 结果
 
-2026-12-05 实测，阈值 0.25，类别无关 NMS 0.6。板上是 S100P（手掌跟随同时在跑，负载约 10），每张图单次推理，耗时含 `yoloe.py` 的前后处理。
+2026-12-05/06 实测，阈值 0.25，类别无关 NMS 0.6。板上是 S100P（手掌跟随同时在跑，负载约 10），每张图单次推理，耗时含 `yoloe.py` 的前后处理。
 
 | 图 | 预装 prompt-free（BPU，nash-e） | 工具词表 65 类，浮点 ONNX（dev54 CPU） | 工具词表 65 类，BPU（nash-m） |
 |---|---|---|---|
-| 腕部 162632（标定板、剪刀、电脑） | 18 个 / 50 ms：musical keyboard、laptop、pencil、license、computer chair、embellishment… | 7 个：laptop、keyboard（标定板）、pen（剪刀）、sticky notes、cup、book | 编译中 |
-| 腕部 162241 | 14 个 / 48 ms：person、musical keyboard、computer chair、office desk、pencil… | 5 个：keyboard、pencil、sticky notes、headphones、cup | 编译中 |
-| 腕部 162207 | 6 个 / 52 ms：keyboard、computer desk、passbook、researcher、pen、license | 3 个：keyboard、pen、usb cable | 编译中 |
-| 工具台裁图 a（钳子、胶带、焊锡） | 10 个 / 52 ms：paperback book、toy car×3、showcase、scissors、musical keyboard、crayon… | 5 个：tape roll 0.73、book、storage box、robot gripper×2（黄柄钳子） | 编译中 |
-| 工具台裁图 b | 21 个 / 52 ms：passbook、workbench、insulated cup×2、toy car×2、pen、crayon… | 10 个：tape roll×4、storage box、pen×2、book、needle-nose pliers 0.39、paper | 编译中 |
-| 会场桌面 335 | 8 个 / 55 ms：office chair×2、office desk、passbook、chair、laptop… | 2 个：laptop、book | 编译中 |
-| 顶视 frame | 5 个 / 48 ms：martial arts gym、person、traffic sign×2、summer evening | 0 个 | 编译中 |
+| 腕部 162632（标定板、剪刀、电脑） | 18 个 / 50 ms：musical keyboard、laptop、pencil、license、computer chair、embellishment… | 7 个：laptop、keyboard（标定板）、pen（剪刀）、sticky notes、cup、book | 7 个 / 9.4 ms：pencil 0.64（剪刀）、keyboard（标定板）、laptop×2、cup、book、sticky notes |
+| 腕部 162241 | 14 个 / 48 ms：person、musical keyboard、computer chair、office desk、pencil… | 5 个：keyboard、pencil、sticky notes、headphones、cup | 7 个 / 10.5 ms：keyboard、pencil、cup×2、sticky notes、headphones、monitor |
+| 腕部 162207 | 6 个 / 52 ms：keyboard、computer desk、passbook、researcher、pen、license | 3 个：keyboard、pen、usb cable | 4 个 / 11.0 ms：keyboard、pen、book、mouse |
+| 工具台裁图 a（钳子、胶带、焊锡） | 10 个 / 52 ms：paperback book、toy car×3、showcase、scissors、musical keyboard、crayon… | 5 个：tape roll 0.73、book、storage box、robot gripper×2（黄柄钳子） | 5 个 / 10.8 ms：tape roll×2、scissors 0.50（黄柄尖嘴钳）、calibration board 0.41（洞洞板）、solder wire spool 0.33 |
+| 工具台裁图 b | 21 个 / 52 ms：passbook、workbench、insulated cup×2、toy car×2、pen、crayon… | 10 个：tape roll×4、storage box、pen×2、book、needle-nose pliers 0.39、paper | 14 个 / 12.4 ms：tape roll×4、scissors 0.63、book、storage box、pen×2、paper、glue stick、soldering iron… |
+| 会场桌面 335 | 8 个 / 55 ms：office chair×2、office desk、passbook、chair、laptop… | 2 个：laptop、book | 3 个 / 10.9 ms：laptop×2、book |
+| 顶视 frame | 5 个 / 48 ms：martial arts gym、person、traffic sign×2、summer evening | 0 个 | 0 个 / 5.9 ms |
 
-浮点版的观察（量化前，名字上限就是这样）：
+产物（模型不进 git）：
 
-- 名字都来自我们的词表，不再出现 `toy car`、`passbook`、`summer evening` 这类离谱词；胶带卷、尖嘴钳能叫对。
-- 但 YOLOE-11s 文本提示的分数整体偏低、会认错近义物：标定板仍叫 `keyboard`（词表里有 `calibration board` 也没用上），张开的剪刀叫 `pen`，黄柄钳子叫 `robot gripper`。要靠它直接出名字，还得调词表（删易混类、换说法）或保留慢层的大模型起名。
+| 文件 | sha256 | 位置 |
+|---|---|---|
+| `yoloe_11s_seg_tools65_nashm_640x640_nv12.hbm`（18.3 MB） | `de17a35b61e313f5274ea9314cbc066d41ae4c7585b2f85a1e2f66d213440d46` | dev54 `/root/dev/ddc-bpu-vocab/work/bpu_nashm/`；板上 `/root/ddc-wt/bpu-vocab/model/` |
+| `yoloe_11s_seg_tools65.names` | `e250b8a01d873a42465f48c78e6251c16cdb59f2a8024a2191a5f305fb7ec783` | dev54 `work/export/`；板上同上 |
+| `yoloe_11s_seg_tools65.onnx`（浮点） | `56a6d7ed32a0355ab2db9f9db260159db4b76fc8d89d5b9960a254eff09524be` | dev54 `work/export/` |
+
+- nash-m 模型能在这台 S100P 上直接跑（`hbm_runtime` 加载 0.12 s）。10 个输出都是 FLOAT32，`output_quants` 的 scale 为空，`yoloe.py` 走不反量化的分支。
+- 每帧 6–12 ms（含前后处理），预装模型 48–55 ms：类别从 4585 降到 65，后处理快很多；hb_compile 估的 BPU 纯推理 1.67 ms。
+- 编译耗时：校准 5.5 分钟 + 编译 15 分钟（O2，jobs 8，nice 15），峰值内存约 3.5 GB。
+
+浮点版和 BPU 版的观察：
+
+- 名字都来自我们的词表，不再出现 `toy car`、`passbook`、`summer evening` 这类离谱词；胶带卷稳定叫对（BPU 0.55–0.75），焊锡丝、电烙铁偶尔叫对；尖嘴钳只有浮点版在一张图里叫对（0.39）。
+- 但 YOLOE-11s 文本提示会认错近义物：标定板两版都叫 `keyboard`（词表里的 `calibration board` 反而被安到洞洞板上），张开的剪刀叫 `pen`/`pencil`，黄柄尖嘴钳浮点叫 `robot gripper`、BPU 叫 `scissors`。量化后名字有变动、检出数略多，但没有变成离谱词。
+- 结论：工具词表版适合当快层（快 5 倍、名字至少是工位物品），名字还不能直接信；要靠它出名字得调词表（删易混类、换说法、多写同义提示）再重编，或继续让慢层大模型起名。
+- 测试图也在校准集里（实拍图太少），表里的数偏乐观。
 - 量化余弦相似度（hb_compile 报告，24 张校准图）：cls 0.990–0.992，box 0.936–0.948，mask 系数 0.889–0.954，protos 0.901。
 
 ## 坑
