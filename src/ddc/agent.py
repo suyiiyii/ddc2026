@@ -41,6 +41,8 @@ SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，队友�
 - 回复会被语音播报：一到两句中文，口语化，不要列表、不要 markdown、不要报坐标数字。"""
 
 IGNORE = "<忽略>"
+STOP_WORDS = ("停", "别动", "stop", "Stop", "STOP")  # a sentence with one of these never makes the arm move on its own
+SETTLE_OK = ("NORMAL", "NO_SOLUTION")  # arm_status in which the agent still moves on its own (put down, park)
 OVERHEAR = f"""
 - 你在持续收音，会听到队友之间的闲聊，转写可能有错字。只有当这句话是对你说的（叫了"小臂"，或明显是要机械臂做事、在问你问题）才处理；否则不要调用工具，只回复 {IGNORE}"""
 
@@ -176,8 +178,11 @@ class Agent:
     _full_look: bool = False  # on-demand mode: the world model holds a look at everything, not only queried objects
     _last: str | None = None  # id of the object most recently picked or placed ("它")
     _drawer_item: str | None = None  # drawer mode: what the gripper took out of a drawer
+    _failed_where: set[str] = field(default_factory=set)  # this utterance: places the model's place() failed at
     _asked_where: str | None = None  # this utterance: the last place the model asked for (where to put a leftover)
     _pointed: bool = False  # this utterance ended pointing at something: leave the arm there
+    _stopped: bool = False  # a tool asked to stop: nothing more may move
+    _zone_note: str | None = None  # set by _where when the user zone had no room
 
     @property
     def m(self) -> Manipulator:
@@ -190,8 +195,12 @@ class Agent:
         reply = ""
         try:
             reply = self._handle(utterance)
-        except Exception as e:
+        except Exception as e:  # not KeyboardInterrupt: after Ctrl+C (the e-stop) nothing may move
             reply = f"出错了：{type(e).__name__}: {e}"
+            try:  # the LLM / network died mid-task: still do not leave the arm holding something
+                reply += self._settle("", utterance)
+            except Exception:  # noqa: BLE001 - best effort; the original error is the one to report
+                log.exception("settle after a failed utterance")
             raise
         finally:
             self.summary = self.runlog.end(reply)
@@ -199,7 +208,8 @@ class Agent:
         return reply
 
     def _handle(self, utterance: str) -> str:
-        self._asked_where, self._pointed = None, False
+        self._asked_where, self._pointed, self._stopped = None, False, False
+        self._failed_where = set()
         self._perceive("utterance", fresh=False)  # the world as it is when the user speaks
         system = SYSTEM + (OVERHEAR if self.overhear else "")
         tools = TOOLS
@@ -257,50 +267,67 @@ class Agent:
                 if result.get("stop"):
                     # End this utterance without trying another movement or release.
                     reply = result["error"]
-                    self._pointed = True  # i.e. do not settle: nothing more may move
+                    self._stopped = True
                     break
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result, ensure_ascii=False)})
             else:
                 continue
             break
-        reply = self._settle(reply)
+        reply = self._settle(reply, utterance)
         if self.overhear and IGNORE in reply:
             return ""  # not for us: keep it out of the history too
         # Keep only user/assistant text across turns: tool chatter would bloat every later request.
         self._history = (self._history + [{"role": "user", "content": utterance}, {"role": "assistant", "content": reply}])[-2 * self.history_turns :]
         return reply
 
-    def _settle(self, reply: str) -> str:
+    def _settle(self, reply: str, utterance: str) -> str:
         """End every utterance with empty hands and the table in view (主人 2026-12-05：「我期望他所有东西的话都应该
         是放在某个地方，而不是拿在手里」): put down whatever is still held, then park out of the overhead
-        camera's view and look once. Not after a successful point (the pose is the answer), not when read-only,
-        in drawer mode, halted, or after a tool asked to stop."""
-        if self.readonly or self.drawers or self._pointed or self.skills.arm.halted:
+        camera's view and look once. Returns ``reply`` with what it did (or could not do) appended.
+
+        Nothing moves when read-only, in drawer mode, halted, after a tool asked to stop, for chatter that was
+        not for us, for a sentence with a stop word, or once the arm reports a fault (collision, ...). After a
+        successful point only the park is skipped: the pose is the answer, but nothing stays in the hand."""
+        if (self.readonly or self.drawers or self._stopped or self.skills.arm.halted or IGNORE in reply
+                or any(w in utterance for w in STOP_WORDS)):
             return reply
-        if self.m.state()["holding"] and self.world.held is not None:
+        if self.m.state()["holding"]:
             k = self.world.held
+            if k is None:
+                return reply + "（夹爪里好像还夹着东西，但我不知道是什么，没有自动放下，请看一下。）"
             t = self.world.get(k)
             name = t.name if t is not None and t.name else "东西"
-            tried = []
-            for where in dict.fromkeys(w for w in (self._asked_where, "user", "back") if w):
-                res = self._auto("place", {"where": where, "auto": True}, lambda: self._t_place(where))
-                tried.append(res)
+            res: dict = {}
+            for where in dict.fromkeys(w for w in (self._asked_where, "user", "back") if w and w not in self._failed_where):
+                if (why := self._fault()) is not None:
+                    return reply + f"（机械臂报{why}，我没有再动，手里还拿着{name}。）"
+                res = self._auto("place", {"where": where, "auto": True}, lambda: self.run_tool("place", {"where": where}))
                 if res.get("ok"):
                     spot = {"user": "你面前的桌上", "back": "原来拿起它的位置"}.get(where, where)
-                    reply += f"（{name}没能留在手里，我已经把它放到{spot}了。）"
+                    reply += f"（{name}没能留在手里，" + (f"{res['note']}了。）" if res.get("note") else f"我已经把它放到{spot}了。）")
                     break
             else:
-                return reply + f"（我手里还拿着{name}，没能放下：{tried[-1].get('error', '')}。请帮我接一下。）"
+                return reply + f"（我手里还拿着{name}，没能放下：{res.get('error', '')}。请帮我接一下。）"
         park = self.skills.poses.get("park")
-        if park is not None and np.max(np.abs(self.skills.arm.joint_angles() - park)) > 0.05:
+        if not self._pointed and park is not None and np.max(np.abs(self.skills.arm.joint_angles() - park)) > 0.05:
+            if (why := self._fault()) is not None:
+                return reply + f"（机械臂报{why}，没有回待命位置。）"
             self._auto("settle", {"to": "park"}, lambda: {"ok": self.m.move_to("park")})
         self._perceive("settle")
         return reply
 
+    def _fault(self) -> str | None:
+        """The arm's fault in words, or None while it may still move (NORMAL, or only a refused target)."""
+        status = self.m.state()["arm_status"]
+        return None if status in SETTLE_OK else ARM_STATUS_ZH.get(status, status)
+
     def _auto(self, name: str, args: dict, fn) -> dict:
-        """A motion the agent makes on its own, logged like a tool call."""
+        """A motion the agent makes on its own, logged like a tool call; an exception becomes a failed result."""
         t0 = time.monotonic()
-        result = fn()
+        try:
+            result = fn()
+        except Exception as e:  # noqa: BLE001 - e.g. ArmError from the real arm: report, never lose the reply
+            result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
         dt = time.monotonic() - t0
         self.timings.append((name, dt))
         self.runlog.event("tool", name=name, args=args, result=result, seconds=round(dt, 3))
@@ -567,13 +594,17 @@ class Agent:
         name = f"{k}（{t.name}）" if t is not None and t.name else k
         self._record(f"place:{where}", name, ok, None if isinstance(target, str) else target)
         if not ok:
+            self._failed_where.add(where)  # the leftover put-down will not try the same place again
             return self._failed("没放下")
         self._last = k
         if isinstance(target, str):  # into the tool box: no longer on the table
             self.world.release(k, None)
             return {"ok": True, "id": k}
         self.world.release(k, target)
-        return {"ok": True, "id": k, "position_m": [round(float(v), 3) for v in target]}
+        out = {"ok": True, "id": k, "position_m": [round(float(v), 3) for v in target]}
+        if self._zone_note and _is_area(where):
+            out["note"] = self._zone_note  # say so: it is not where the user asked
+        return out
 
     def _where(self, where: str, held: str, origin: np.ndarray) -> np.ndarray | str | dict:
         """``place`` target: a base-frame top-centre point on the table, a taught slot name, or an error."""
@@ -603,6 +634,10 @@ class Agent:
         # Near the user means in the user zone: its nearest free point, before anything else on the table.
         zone = self._zone_spots(xy, skip=held, n=1, gap=0.0) if _is_area(where) else []
         spot = zone[0] if zone else self._free_spot(xy, skip=held)
+        self._zone_note = None
+        if _is_area(where) and not zone and spot is not None:
+            cell = min(GRID, key=lambda c: np.linalg.norm(self._grid(GRID[c]) - spot))
+            self._zone_note = f"用户区已满，改放在桌面{'中间' if cell == '中' else cell}一带"
         if spot is None:
             return {"ok": False, "error": "桌上够得着的地方都没空位了"}
         return np.array([spot[0], spot[1], origin[2]])  # the top stays as high above the table as when picked

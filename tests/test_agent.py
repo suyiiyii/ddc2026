@@ -394,3 +394,72 @@ def test_free_spot_keeps_off_long_objects(make_agent):
     agent.world.observe([scissors], "t", full=False)  # short axis along x: x 0.34-0.40, y -0.095-0.095
     spot = agent._free_spot(np.array([0.36, -0.06]), skip="Z")
     assert spot[0] <= 0.30 + 1e-9 or abs(spot[1]) >= 0.135 - 1e-9, spot
+
+
+def test_settle_stops_on_an_arm_fault_and_never_raises(world, make_agent):
+    s = Script({"tool_calls": [call("pick", target="红色方块")]}, {"content": "拿起来了。"})
+    agent = make_agent(s)
+    status = agent.skills.arm.status
+
+    def collided():
+        st = status()
+        if agent.skills.holding:
+            st["arm_status"] = "COLLISION_OCCURRED"
+        return st
+
+    agent.skills.arm.status = collided
+    agent.skills.release_at = lambda target: pytest.fail("moved after a collision")
+    reply = agent.handle("把红色方块拿起来")
+    assert "碰撞防护触发" in reply and "还拿着" in reply and agent.skills.holding
+    agent.skills.arm.status = status
+
+    def broken(target):
+        raise RuntimeError("CAN bus down")
+
+    agent.skills.release_at = broken
+    s.queue.append({"content": "好的。"})
+    reply = agent.handle("好了吗")  # a hardware exception in the put-down: reported, not raised
+    assert "还拿着" in reply and "CAN bus down" in reply
+
+
+def test_llm_failure_after_a_pick_still_puts_it_down(world, make_agent):
+    class Dies(Script):
+        def __call__(self, url, headers, body, timeout):
+            if not self.queue:
+                raise TimeoutError("LLM timed out")
+            return super().__call__(url, headers, body, timeout)
+
+    agent = make_agent(Dies({"tool_calls": [call("pick", target="红色方块")]}))
+    with pytest.raises(TimeoutError):
+        agent.handle("把红色方块递给我")
+    assert not agent.skills.holding and agent.log[-1].action == "place:user"
+    np.testing.assert_allclose(world.arm.joint_angles(), agent.skills.poses["park"], atol=0.01)
+
+
+@pytest.mark.parametrize("utterance, reply, overhear", [("先别动", "好的，不动。", False), ("晚上吃什么", "<忽略>", True)])
+def test_no_settle_for_stop_words_or_chatter(world, make_agent, utterance, reply, overhear):
+    agent = make_agent(Script({"content": reply}), overhear=overhear)
+    q = world.arm.joint_angles().copy()  # ready, not park: a settle would move it
+    agent.handle(utterance)
+    np.testing.assert_allclose(world.arm.joint_angles(), q)
+
+
+def test_point_while_holding_still_puts_it_down(world, make_agent):
+    s = Script({"tool_calls": [call("pick", target="红色方块"), call("point", cid="c2", target="黄色方块")]}, {"content": "在这儿。"})
+    agent = make_agent(s)
+    reply = agent.handle("拿着红色方块指一下黄色方块")
+    assert [r["ok"] for r in tool_results(s)] == [True, True]
+    assert not agent.skills.holding and "放到你面前的桌上" in reply
+
+
+def test_full_user_zone_says_where_it_went_instead(make_agent):
+    from ddc.perception import Located
+    from ddc.world import Segment
+
+    agent = make_agent(Script())
+    assert agent.run_tool("pick", {"target": "红色方块"})["ok"]
+    zone = agent._grid((0, 0), user=True)
+    board = Segment(Located(np.array([*zone, 0.01]), 0.01, 100, 0.40, 0.14, 0.0), (0, 0, 1, 1), None, np.zeros(14), area=1e-3)
+    agent.world.observe([board], "t", full=False)  # a board across the whole user zone
+    res = agent.run_tool("place", {"where": "user"})
+    assert res["ok"] and res["note"].startswith("用户区已满，改放在桌面")

@@ -109,6 +109,7 @@ def test_uncovered_end_far_from_the_centre_is_not_a_new_object():
     tip.mask[60:66, 180:190] = True  # only its far end shows
     assert w.observe([tip], "f2", hidden=lambda t: True) == ["A"] and len(w.objects()) == 1
     np.testing.assert_allclose(w.get("A").position[:2], (0.25, -0.06))  # a piece: geometry kept
+    assert w.observe([tip], "f3", full=False) == ["B"]  # nothing in front of A: a far piece is something else
 
 
 def test_hold_and_release_move_without_renaming():

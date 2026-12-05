@@ -32,7 +32,7 @@ import time
 from pathlib import Path
 
 from . import poses
-from .agent import LLM, Agent
+from .agent import LLM, STOP_WORDS, Agent
 from .backend import open_rig
 from .drawers import ROUTINES_PATH, TAUGHT_ROUTINES_PATH, DrawerBox, DrawerSkills, Inventory, load_routines
 from .perception import ColorDetector
@@ -43,7 +43,6 @@ log = logging.getLogger(__name__)
 PERCEPTIONS = ["world", "color", "vlm", "yoloe", "hybrid"]
 
 
-STOP_WORDS = ("停", "别动", "stop", "Stop", "STOP")
 RESUME_WORDS = ("恢复", "继续")
 # shortcut: ASR hears "小臂" as these homophones (seen live: 小B); add a DashScope hotword list if it drifts
 WAKE_ALIASES = {"小臂": ("小臂", "小B", "小b", "小比", "小碧", "小必", "小贝", "小背")}

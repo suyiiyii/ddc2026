@@ -175,11 +175,12 @@ class WorldModel:
             for i, s in enumerate(segs):
                 # The uncovered end of an object the arm half hides lies on that object's last full mask
                 # (the overhead camera stands still): the same object, however far from its centre.
+                # Only while something stands in front of it: otherwise a far piece is a new object.
                 if out[i] is not None or s.name is not None or s.mask is None:
                     continue
                 k = max((k for k, t in free.items() if t.present and t.mask is not None and t.mask.shape == s.mask.shape),
                         key=lambda k: _overlap(free[k], s), default=None)
-                if k is not None and _overlap(free[k], s) >= 0.5:
+                if k is not None and hidden is not None and hidden(free[k]) and _overlap(free[k], s) >= 0.5:
                     out[i] = k
                     self._update(free.pop(k), s, source, now, moved=False, hidden=lambda t: True)  # a piece: keep the geometry
             for i, s in enumerate(segs):
