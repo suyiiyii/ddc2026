@@ -9,7 +9,7 @@ import numpy as np
 from . import poses, robot
 from .geometry import invert, make_transform, top_down_rotation
 from .interfaces import Arm, Camera, RGBDFrame
-from .perception import Detection, Detector, Located, locate
+from .perception import SCAN_QUERY, Detection, Detector, Located, locate
 
 FINGERTIP_BELOW_TCP = robot.FINGERTIP_Z - robot.T_FLANGE_TCP[2, 3]  # fingertips are this far below the TCP
 
@@ -69,14 +69,27 @@ class Skills:
         Parks the arm out of the camera's view first: with only a box from a VLM, arm pixels inside
         the box would otherwise be taken for the object.
         """
-        if park and "park" in self.poses and np.max(np.abs(self.arm.joint_angles() - self.poses["park"])) > 0.05:
-            self.go_pose("park")
-        frame = self.overhead.read()
+        frame = self._overhead_frame(park)
         for det in self.detector.detect(frame.rgb, query):
             loc = locate(det, frame, self.T_base_overhead)
             if loc is not None:
                 return FindResult(det, loc, frame)
         return None
+
+    def scan(self, park: bool = True) -> list[FindResult]:
+        """Every graspable-looking object in the overhead view, localised; detector order (best first)."""
+        frame = self._overhead_frame(park)
+        out = []
+        for det in self.detector.detect(frame.rgb, SCAN_QUERY):
+            loc = locate(det, frame, self.T_base_overhead)
+            if loc is not None:
+                out.append(FindResult(det, loc, frame))
+        return out
+
+    def _overhead_frame(self, park: bool) -> RGBDFrame:
+        if park and "park" in self.poses and np.max(np.abs(self.arm.joint_angles() - self.poses["park"])) > 0.05:
+            self.go_pose("park")
+        return self.overhead.read()
 
     # -- motion ----------------------------------------------------------------------------------
     def tcp_pose(self) -> np.ndarray:

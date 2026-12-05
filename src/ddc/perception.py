@@ -31,6 +31,9 @@ class Detection:
         return ((x0 + x1 - 1) / 2, (y0 + y1 - 1) / 2)
 
 
+SCAN_QUERY = "桌面上所有可以抓取的物体"  # Detector.detect(rgb, SCAN_QUERY) lists everything it can see
+
+
 class Detector(Protocol):
     def detect(self, rgb: np.ndarray, query: str) -> list[Detection]:
         """Detections matching ``query``, best first. Empty list if nothing matches."""
@@ -67,22 +70,21 @@ class ColorDetector:
         return None
 
     def detect(self, rgb: np.ndarray, query: str) -> list[Detection]:
-        colour = self._colour(query)
-        if colour is None:
-            return []
+        colours = list(_HUES) if query == SCAN_QUERY else [c for c in [self._colour(query)] if c]
         hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
         h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
-        mask = np.zeros(h.shape, bool)
-        for lo, hi in _HUES[colour]:
-            mask |= (h >= lo) & (h <= hi)
-        mask &= (s >= self.min_saturation) & (v >= self.min_value)
-        n, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
         out = []
-        for i in range(1, n):
-            x, y, w, hh, area = stats[i]
-            if area < self.min_area:
-                continue
-            out.append(Detection(label=colour, bbox=(x, y, x + w, y + hh), score=float(area), mask=labels == i))
+        for colour in colours:
+            mask = np.zeros(h.shape, bool)
+            for lo, hi in _HUES[colour]:
+                mask |= (h >= lo) & (h <= hi)
+            mask &= (s >= self.min_saturation) & (v >= self.min_value)
+            n, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+            for i in range(1, n):
+                x, y, w, hh, area = stats[i]
+                if area < self.min_area:
+                    continue
+                out.append(Detection(label=colour, bbox=(x, y, x + w, y + hh), score=float(area), mask=labels == i))
         out.sort(key=lambda d: d.score, reverse=True)
         return out
 

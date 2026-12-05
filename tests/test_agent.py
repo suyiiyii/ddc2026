@@ -166,3 +166,15 @@ def test_find_result_is_json(make_agent):
     make_agent(s).handle("红色方块在哪")
     (res,) = tool_results(s)  # the tool message was JSON-encoded, so numpy types did not leak
     assert res["ok"] is True and res["reachable"] is True
+
+
+def test_look_lists_objects_then_pick_by_id(world, make_agent):
+    s = Script({"tool_calls": [call("look")]}, {"tool_calls": [call("pick", cid="c2", query="B")]}, {"content": "拿起来了。"})
+    agent = make_agent(s)
+    agent.handle("桌上有什么？把第二个拿起来")
+    listed, picked = tool_results(s)
+    assert listed["ok"] and [o["id"] for o in listed["objects"]][:2] == ["A", "B"]
+    truth = {b: world.object_pose(b)[:2, 3] for b in ("red_block", "yellow_block", "green_block", "blue_cylinder")}
+    for o in listed["objects"]:  # every listed object sits on a real block, within 1 cm
+        assert min(np.linalg.norm(np.array(o["position_m"][:2]) - p) for p in truth.values()) < 0.01
+    assert picked == {"ok": True} and agent.skills.holding

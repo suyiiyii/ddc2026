@@ -1,0 +1,268 @@
+"""Web console for the workbench assistant: camera views, the agent's every step, text input, e-stop.
+
+    python -m ddc.console --backend sim --detector vlm            # http://127.0.0.1:8080/
+    DDC_CONSOLE_TOKEN=... python -m ddc.console --host 0.0.0.0    # LAN: open /?token=...
+
+One worker thread owns the rig (MuJoCo's GL contexts are bound to the thread that made them) and
+runs one utterance at a time; HTTP threads only queue text, read cached JPEGs and events, and call
+``arm.stop()`` / ``resume()``, which are thread-safe. Standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hmac
+import json
+import os
+import queue
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+import cv2
+
+FRAME_PERIOD = 3.0  # s between preview renders while the arm moves (one sim render costs ~1.1 s on the X5 CPU)
+
+
+class Console:
+    def __init__(self, build):
+        """``build()`` -> Agent, called inside the worker thread."""
+        self._build = build
+        self.inbox: queue.Queue[str] = queue.Queue()
+        self.events: list[dict] = []
+        self.frames: dict[str, bytes] = {}
+        self.busy = False
+        self.agent = None
+        self._lock = threading.Lock()
+        self._last_frame = 0.0
+        self._world = None
+        self._preview: dict = {}
+        self.ready = threading.Event()
+
+    # -- worker thread -----------------------------------------------------------------------------
+    def emit(self, kind: str, **data) -> None:
+        with self._lock:
+            self.events.append({"seq": len(self.events), "t": time.time(), "kind": kind, **data})
+
+    def _grab(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_frame < FRAME_PERIOD:
+            return
+        self._last_frame = now
+        skills = self.agent.skills
+        for name, cam in (("overhead", skills.overhead), ("wrist", skills.wrist)):
+            if cam is None:
+                continue
+            if name in self._preview:  # sim: small RGB-only render; a full RGB-D read costs >1 s on the X5 CPU
+                r = self._preview[name]
+                r.update_scene(self._world.data, camera=name)
+                rgb = r.render()
+            else:
+                rgb = cam.read().rgb
+            ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 70])
+            if ok:
+                self.frames[name] = jpg.tobytes()
+
+    def run(self) -> None:
+        self.agent = agent = self._build()
+        agent.on_think = lambda text: self.emit("think", text=text)
+        agent.on_tool_start = lambda name, args: self.emit("tool_start", name=name, args=args)
+        agent.on_tool = lambda name, args, res: (self.emit("tool", name=name, args=args, result=res), self._grab(force=True))
+        world = self._world = getattr(agent.skills.arm, "world", None)
+        if world is not None:  # sim: refresh the preview while the arm moves
+            import mujoco
+
+            self._preview = {n: mujoco.Renderer(world.model, 240, 426) for n in ("overhead", "wrist")}
+            world.add_step_hook(self._grab)
+        self._grab(force=True)
+        self.ready.set()
+        while True:
+            try:
+                text = self.inbox.get(timeout=1.0)
+            except queue.Empty:
+                self._grab(force=True)  # idle: keep the views current (cheap at this rate)
+                continue
+            self.busy = True
+            self.emit("user", text=text)
+            t0 = time.monotonic()
+            try:
+                reply = agent.handle(text)
+            except Exception as e:  # noqa: BLE001 - LLM/network failure: show it, keep serving
+                reply = f"出错了：{type(e).__name__}: {e}"
+            self.emit("reply", text=reply, seconds=round(time.monotonic() - t0, 1))
+            self.busy = False
+            self._grab(force=True)
+
+    # -- called from HTTP threads ------------------------------------------------------------------
+    def estop(self) -> None:
+        if self.agent is not None:
+            self.agent.skills.arm.stop()
+            self.emit("estop")
+
+    def resume(self) -> None:
+        if self.agent is not None:
+            self.agent.skills.arm.resume()
+            self.emit("resume")
+
+    def state(self) -> dict:
+        a = self.agent
+        if a is None:
+            return {"ready": False}
+        objects = [{"id": k, "position_m": [round(float(v), 3) for v in loc.position]} for k, loc in a._scene.items()]
+        return {"ready": True, "busy": self.busy, "halted": bool(a.skills.arm.halted), "holding": bool(a.m.holding), "objects": objects}
+
+    def events_after(self, after: int) -> list[dict]:
+        with self._lock:
+            return self.events[after + 1 :]
+
+
+def make_handler(console: Console, token: str | None):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):  # quiet
+            pass
+
+        def _authorised(self) -> bool:
+            if not token:
+                return True
+            got = self.headers.get("X-Token") or parse_qs(urlparse(self.path).query).get("token", [""])[0]
+            return hmac.compare_digest(got, token)
+
+        def _send(self, code: int, body: bytes, ctype: str) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, obj, code: int = 200) -> None:
+            self._send(code, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
+        def do_GET(self):
+            if not self._authorised():
+                return self._json({"error": "token"}, 401)
+            url = urlparse(self.path)
+            if url.path == "/":
+                return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+            if url.path == "/api/state":
+                return self._json(console.state())
+            if url.path == "/api/events":
+                after = int(parse_qs(url.query).get("after", ["-1"])[0])
+                return self._json(console.events_after(after))
+            if url.path.startswith("/api/frame/"):
+                jpg = console.frames.get(url.path.rsplit("/", 1)[-1].removesuffix(".jpg"))
+                return self._send(200, jpg, "image/jpeg") if jpg else self._json({"error": "no frame"}, 404)
+            return self._json({"error": "not found"}, 404)
+
+        def do_POST(self):
+            if not self._authorised():
+                return self._json({"error": "token"}, 401)
+            path = urlparse(self.path).path
+            if path == "/api/estop":
+                console.estop()
+                return self._json({"ok": True})
+            if path == "/api/resume":
+                console.resume()
+                return self._json({"ok": True})
+            if path == "/api/say":
+                n = int(self.headers.get("Content-Length") or 0)
+                text = (json.loads(self.rfile.read(n) or b"{}").get("text") or "").strip()
+                if not text:
+                    return self._json({"ok": False, "error": "empty"}, 400)
+                if console.busy or not console.inbox.empty():
+                    return self._json({"ok": False, "error": "机械臂正忙，等这一句做完"}, 409)
+                console.inbox.put(text)
+                return self._json({"ok": True})
+            return self._json({"error": "not found"}, 404)
+
+    return Handler
+
+
+PAGE = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>有求臂应 控制台</title>
+<style>
+:root{--bg:#f6f6f4;--card:#fff;--ink:#1d1d1f;--mute:#6b6b70;--line:#dcdce0;--accent:#3b6fd8;--ok:#2f9a57;--bad:#c0392b}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--bg:#121214;--card:#1c1c20;--ink:#ececf0;--mute:#9a9aa3;--line:#34343a;--accent:#6d95ea;--ok:#5cc283;--bad:#ff7a6b}}
+:root[data-theme="dark"]{--bg:#121214;--card:#1c1c20;--ink:#ececf0;--mute:#9a9aa3;--line:#34343a;--accent:#6d95ea;--ok:#5cc283;--bad:#ff7a6b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+header{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--line)}
+h1{font-size:18px;margin:0;flex:1}#status{color:var(--mute);font-size:14px}
+button{font:inherit;border:0;border-radius:8px;padding:8px 14px;cursor:pointer}
+#estop{background:var(--bad);color:#fff;font-weight:700;padding:10px 22px}#resume{background:var(--line);color:var(--ink)}
+main{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:14px;padding:14px 16px}
+@media (max-width:820px){main{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px}
+.cams{display:grid;grid-template-columns:2fr 1fr;gap:10px}.cams img{width:100%;border-radius:6px;background:#000;display:block}
+.cams p{margin:0 0 4px;font-size:13px;color:var(--mute)}
+#log{height:56vh;overflow-y:auto;font-size:14px}#log div{padding:5px 2px;border-bottom:1px dashed var(--line);overflow-wrap:anywhere}
+.user{font-weight:600}.reply{color:var(--accent)}.think{color:var(--mute);font-style:italic}.bad{color:var(--bad)}.okc{color:var(--ok)}
+form{display:flex;gap:8px;margin-top:10px}input{flex:1;font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);min-width:0}
+#send{background:var(--accent);color:#fff}#objs{font-size:13px;color:var(--mute);margin-top:8px}
+</style></head><body>
+<header><h1>有求臂应 · 控制台</h1><span id="status">连接中…</span><button id="resume">恢复</button><button id="estop">急停</button></header>
+<main>
+<section class="card"><div class="cams"><div><p>俯拍</p><img id="overhead" alt="俯拍画面"></div><div><p>腕部</p><img id="wrist" alt="腕部画面"></div></div>
+<div id="objs"></div></section>
+<section class="card"><div id="log" aria-live="polite"></div>
+<form id="f"><input id="t" placeholder="对机械臂说点什么，例如：桌上有什么？把红色方块递给我" autocomplete="off"><button id="send">发送</button></form></section>
+</main>
+<script>
+const token=new URLSearchParams(location.search).get('token')||'';
+const H={'X-Token':token,'Content-Type':'application/json'};
+const q=s=>token?s+(s.includes('?')?'&':'?')+'token='+encodeURIComponent(token):s;
+let after=-1;const log=document.getElementById('log');
+function line(cls,text){const d=document.createElement('div');d.className=cls;d.textContent=text;log.appendChild(d);log.scrollTop=log.scrollHeight}
+const fmt=o=>JSON.stringify(o);
+function show(e){const t=new Date(e.t*1000).toLocaleTimeString();
+ if(e.kind==='user')line('user',t+' 你：'+e.text);
+ else if(e.kind==='think')line('think','想法：'+e.text);
+ else if(e.kind==='tool_start')line('','→ 调用 '+e.name+' '+fmt(e.args));
+ else if(e.kind==='tool')line(e.result&&e.result.ok?'okc':'bad','← '+e.name+' '+fmt(e.result));
+ else if(e.kind==='reply')line('reply',t+' 机械臂：'+e.text+'（'+e.seconds+' s）');
+ else if(e.kind==='estop')line('bad',t+' 已急停');else if(e.kind==='resume')line('okc',t+' 已恢复');}
+async function poll(){try{const ev=await (await fetch(q('/api/events?after='+after),{headers:H})).json();
+ if(Array.isArray(ev))for(const e of ev){show(e);after=e.seq}
+ const s=await (await fetch(q('/api/state'),{headers:H})).json();
+ document.getElementById('status').textContent=!s.ready?'启动中…':s.halted?'已急停':s.busy?'执行中…':'空闲'+(s.holding?' · 手里有东西':'');
+ document.getElementById('objs').textContent=s.objects&&s.objects.length?'物品清单：'+s.objects.map(o=>o.id+' '+o.position_m.join(',')).join('　'):'';
+ for(const n of ['overhead','wrist'])document.getElementById(n).src=q('/api/frame/'+n+'.jpg?'+Date.now());
+}catch(e){document.getElementById('status').textContent='连接断开'}}
+setInterval(poll,700);poll();
+document.getElementById('f').onsubmit=async ev=>{ev.preventDefault();const i=document.getElementById('t');const text=i.value.trim();if(!text)return;
+ const r=await (await fetch(q('/api/say'),{method:'POST',headers:H,body:JSON.stringify({text})})).json();if(r.ok)i.value='';else line('bad',r.error)};
+document.getElementById('estop').onclick=()=>fetch(q('/api/estop'),{method:'POST',headers:H});
+document.getElementById('resume').onclick=()=>fetch(q('/api/resume'),{method:'POST',headers:H});
+</script></body></html>
+"""
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--backend", choices=["sim", "real"], default="sim")
+    ap.add_argument("--detector", choices=["vlm", "color"], default="vlm")
+    ap.add_argument("--scene", choices=["default", "tools"], default="default")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8080)
+    args = ap.parse_args(argv)
+    token = os.environ.get("DDC_CONSOLE_TOKEN") or None
+    if args.host not in ("127.0.0.1", "localhost", "::1") and not token:
+        ap.error("listening beyond localhost moves a real arm: set DDC_CONSOLE_TOKEN first")
+
+    def build():
+        from .assistant import build_agent
+        from .backend import open_rig
+
+        return build_agent(open_rig(args.backend, scene=args.scene), args.detector)
+
+    console = Console(build)
+    threading.Thread(target=console.run, name="rig", daemon=True).start()
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(console, token))
+    print(f"console: http://{args.host}:{args.port}/" + ("?token=<DDC_CONSOLE_TOKEN>" if token else ""), flush=True)
+    server.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

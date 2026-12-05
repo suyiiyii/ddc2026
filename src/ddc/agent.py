@@ -19,6 +19,7 @@ import numpy as np
 
 from . import poses
 from .drawers import DrawerSkills
+from .manipulator import Manipulator
 from .perception import Located
 from .skills import Skills
 from .vlm import Transport, _http_post
@@ -27,6 +28,7 @@ SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，队友�
 你能用工具在桌面上找东西、用夹爪指给人看、用腕部相机拍特写、抓起来递给人、放回原处，还能查队友刚才的对话记录。
 规则：
 - 涉及桌上物体时必须调用工具，不要凭空回答位置。工具参数里用简短的中文描述物体（颜色、形状、用途），例如"红色方块""螺丝刀"。
+- 不确定桌上有什么、或要从几样东西里挑时，先调用 look 看物品清单，再用清单里的编号（如 "A"）作为 query 调用 point / photo / pick。
 - 一次只处理用户这句话要求的事；需要几步就依次调用几个工具。
 - 工具失败时如实告诉用户原因，不要编造成功。
 - 回复会被语音播报：一到两句中文，口语化，不要列表、不要 markdown、不要报坐标数字。"""
@@ -36,10 +38,11 @@ OVERHEAR = f"""
 - 你在持续收音，会听到队友之间的闲聊，转写可能有错字。只有当这句话是对你说的（叫了"小臂"，或明显是要机械臂做事、在问你问题）才处理；否则不要调用工具，只回复 {IGNORE}"""
 
 TOOLS = [
+    ("look", "看一眼整个工作台，列出能看到的所有物体（编号、名称、位置、大小、够不够得着）。只看不动。", {}),
     ("find", "在工作台上找某个物体，返回是否找到、位置和大小。只看不动。", {"query": "物体描述"}),
-    ("point", "找到物体并把夹爪悬停在它正上方，指给用户看。", {"query": "物体描述"}),
-    ("photo", "找到物体，用腕部相机近距离拍一张照片并保存。", {"query": "物体描述"}),
-    ("pick", "找到物体并用夹爪抓起来（宽度 8 厘米以内）。", {"query": "物体描述"}),
+    ("point", "找到物体并把夹爪悬停在它正上方，指给用户看。", {"query": "物体描述，或 look 清单里的编号"}),
+    ("photo", "找到物体，用腕部相机近距离拍一张照片并保存。", {"query": "物体描述，或 look 清单里的编号"}),
+    ("pick", "找到物体并用夹爪抓起来（宽度 8 厘米以内）。", {"query": "物体描述，或 look 清单里的编号"}),
     ("put_back", "把手里的物体放回它被抓起的位置。", {}),
     ("hand_over", "把手里的物体递到交接位置并松开，让人接过去。", {}),
     ("put_in_slot", "把手里的物体放进工具盒的某个示教格位（如 slot_1）。可用格位见 recall 返回的 slots。", {"slot": "格位名，如 slot_1"}),
@@ -105,6 +108,7 @@ class Event:
 class Agent:
     skills: Skills
     llm: LLM
+    manip: Manipulator | None = None  # L1: grasp/place; None = the Skills motions (sim, option A)
     memory: Callable[[str], str] | None = None  # team-conversation recall (alldayrec), optional
     photo_dir: Path = Path("recordings/photos")
     max_steps: int = 6
@@ -114,9 +118,15 @@ class Agent:
     _held: tuple[str, np.ndarray] | None = None  # (query, original position) of the held object
     on_tool: Callable[[str, dict, dict], None] | None = None  # UI hook: (name, args, result)
     on_tool_start: Callable[[str, dict], None] | None = None  # e.g. say "好，我找一下" while it runs
+    on_think: Callable[[str], None] | None = None  # UI hook: the LLM's text alongside its tool calls
     overhear: bool = False  # continuous listening: the LLM decides whether it was addressed
     timings: list[tuple[str, float]] = field(default_factory=list)  # last handle(): (step, seconds)
     drawers: DrawerSkills | None = None  # the drawer parts box, when it is on the bench
+    _scene: dict[str, Located] = field(default_factory=dict)  # last look(): id -> object
+
+    @property
+    def m(self) -> Manipulator:
+        return self.manip or self.skills
 
     def handle(self, utterance: str) -> str:
         """Reply to speak; "" when overhearing and the utterance was not for us."""
@@ -133,6 +143,8 @@ class Agent:
             msg = self.llm.chat(messages, tool_schemas(tools))
             self.timings.append(("llm", time.monotonic() - t0))
             calls = msg.get("tool_calls") or []
+            if calls and msg.get("content") and self.on_think:
+                self.on_think(msg["content"])
             messages.append({"role": "assistant", "content": msg.get("content") or "", **({"tool_calls": calls} if calls else {})})
             if not calls:
                 reply = (msg.get("content") or "").strip() or "好的。"
@@ -188,8 +200,26 @@ class Agent:
         self.log.append(Event(time.time(), action, query, ok, pos))
 
     def _find(self, query: str) -> Located | None:
+        if query.strip().upper() in self._scene:  # an id from the last look()
+            return self._scene[query.strip().upper()]
         res = self.skills.find(query)
         return None if res is None else res.located
+
+    def _t_look(self) -> dict:
+        found = self.skills.scan()
+        self._scene = {chr(ord("A") + i): r.located for i, r in enumerate(found[:26])}
+        self._record("look", f"{len(self._scene)} 个物体", True)
+        objects = [
+            {
+                "id": k,
+                "name": r.detection.label,
+                "position_m": [round(float(v), 3) for v in r.located.position],
+                "size_cm": [round(r.located.length * 100, 1), round(r.located.width * 100, 1)],
+                "reachable": bool(self.skills.ws.contains_xy(r.located.position)),
+            }
+            for k, r in zip(self._scene, found)
+        ]
+        return {"ok": True, "objects": objects} if objects else {"ok": False, "error": "桌面上没看到物体"}
 
     def _t_find(self, query: str) -> dict:
         loc = self._find(query)
@@ -206,7 +236,7 @@ class Agent:
 
     def _t_point(self, query: str) -> dict:
         loc = self._find(query)
-        ok = loc is not None and self.skills.point_at(loc)
+        ok = loc is not None and self.m.point_at(loc)
         self._record("point", query, ok, loc)
         if loc is None:
             return {"ok": False, "error": "没有在桌面上找到"}
@@ -227,7 +257,7 @@ class Agent:
         return {"ok": True, "saved": str(path)}
 
     def _t_pick(self, query: str) -> dict:
-        if self.skills.holding:
+        if self.m.holding:
             return {"ok": False, "error": "手里已经拿着东西了，先放下或递出去"}
         d = self.drawers
         if d:
@@ -243,7 +273,7 @@ class Agent:
         if loc is None:
             self._record("pick", query, False)
             return {"ok": False, "error": "没有在桌面上找到"}
-        ok = self.skills.pick(loc)
+        ok = self.m.pick(loc)
         self._record("pick", query, ok, loc)
         if ok:
             self._held = (query, loc.position.copy())
@@ -251,10 +281,10 @@ class Agent:
         return {"ok": False, "error": "没抓住（可能太宽、够不到或滑落）"}
 
     def _t_put_back(self) -> dict:
-        if not self.skills.holding or self._held is None:
+        if not self.m.holding or self._held is None:
             return {"ok": False, "error": "手里没有东西"}
         query, pos = self._held
-        ok = self.skills.place(pos[:2])
+        ok = self.m.place(pos[:2])
         self._record("put_back", query, ok)
         if ok:
             self._held = None
@@ -263,10 +293,10 @@ class Agent:
     def _t_hand_over(self) -> dict:
         query = self._held[0] if self._held else "物体"
         try:
-            if not self.skills.holding:
+            if not self.m.holding:
                 poses.require_handover(self.skills.poses)
                 return {"ok": False, "error": "手里没有东西"}
-            ok = self.drawers.hand_over() if self.drawers else self.skills.hand_over()
+            ok = self.drawers.hand_over() if self.drawers else self.m.hand_over()
         except poses.MissingHandover as e:
             self._record("hand_over", query, False)
             return {"ok": False, "error": str(e), "stop": True}
@@ -276,7 +306,7 @@ class Agent:
         return {"ok": ok}
 
     def _t_put_in_slot(self, slot: str) -> dict:
-        if not self.skills.holding:
+        if not self.m.holding:
             return {"ok": False, "error": "手里没有东西"}
         if slot not in self.skills.poses:
             return {"ok": False, "error": f"没有示教过 {slot}", "slots": self._slots()}
@@ -291,7 +321,7 @@ class Agent:
         return sorted(k for k in self.skills.poses if k.startswith("slot"))
 
     def _t_go_home(self) -> dict:
-        return {"ok": self.skills.go_ready()}
+        return {"ok": self.m.go_ready()}
 
     def _t_drawer_lookup(self, query: str = "") -> dict:
         inv = self.drawers.inventory
