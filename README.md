@@ -48,3 +48,7 @@ Agent 每轮把世界模型清单放进系统提示，`look` 直接读它，不�
 python -m ddc.trace runs/20261205-203956          # 每句话和耗时汇总
 python -m ddc.trace runs/20261205-203956 u002     # 这句话的完整时间线
 ```
+
+## 许可证
+
+AGPL-3.0-only，见 `LICENSE`（选它是因为快层用的 YOLOE 权重和导出代码来自 Ultralytics，是 AGPL-3.0）。第三方组件和素材各自的许可证见 `THIRD_PARTY.md`：模型权重不随仓库分发，由脚本从官方来源获取。

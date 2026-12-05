@@ -2,6 +2,7 @@
 name = "ddc"
 version = "0.1.0"
 description = "DDC 2026 workbench robot-arm assistant"
+license = "AGPL-3.0-only"
 requires-python = ">=3.10,<3.11"
 dependencies = [
     "numpy>=1.26,<2",
