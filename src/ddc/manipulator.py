@@ -23,7 +23,9 @@ class Manipulator(Protocol):
     def grasp(self, point, width: float, yaw: float = 0.0, force: float = 1.0) -> bool:
         """Open, align over ``point`` (top-centre of the object), close across ``width`` m along
         base-frame ``yaw`` (the footprint's short axis, from perception) with ``force`` N (SDK
-        ``move_gripper_m`` force), lift. True if held."""
+        ``move_gripper_m`` force), lift. True if held. ``yaw`` and ``yaw + pi`` grip the same (symmetric
+        fingers): L1 takes whichever has a feasible vertical approach / descent / lift line
+        (``ddc.feasibility``; ``Skills`` drives to the checked joints with ``move_j``)."""
         ...
 
     def release_at(self, point) -> bool:

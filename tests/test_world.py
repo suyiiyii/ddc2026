@@ -259,7 +259,7 @@ def test_look_reads_the_world_model_and_the_prompt_lists_it(world, world_agent):
     assert sorted(o["name"] for o in res["objects"]) == sorted(NAMES.values())
     assert all(o["name_confidence"] == 0.9 and len(o["size_cm"]) == 3 for o in res["objects"])
     system = s.requests[0]["messages"][0]["content"]
-    assert "世界模型（版本" in system and "红色方块" in system and "够得着" in system
+    assert "世界模型（版本" in system and "红色方块" in system and "能抓" in system
 
 
 def test_unmatched_description_is_resolved_once_and_written_back(world, world_agent):

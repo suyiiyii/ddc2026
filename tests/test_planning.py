@@ -1,0 +1,140 @@
+"""Planning layer: feasibility (θ / θ+π), grasp candidates on masks, covered / too wide / out of reach, placing."""
+
+import numpy as np
+import pytest
+
+from ddc import poses, robot
+from ddc.feasibility import Approach, Feasibility, Infeasible, wrap
+from ddc.perception import ColorDetector
+from ddc.planning import REGRASP_MARGIN, Failure, GraspCandidate, plan_grasp, plan_place
+from ddc.skills import Skills, Workspace, grasp_heights
+
+
+@pytest.fixture
+def feas(world):
+    return Feasibility(world.arm.fk, Workspace())
+
+
+def flat(xy_fn, z=0.015, step=0.002, x=(0.2, 0.45), y=(-0.15, 0.15)):
+    """Top-face points of a flat object whose outline is ``xy_fn(x, y) -> bool``."""
+    g = np.mgrid[x[0] : x[1] : step, y[0] : y[1] : step].reshape(2, -1).T
+    g = g[xy_fn(g[:, 0], g[:, 1])]
+    return np.column_stack([g, np.full(len(g), z)])
+
+
+def box(cx, cy, lx, ly, z=0.015):
+    return flat(lambda x, y: (abs(x - cx) <= lx / 2) & (abs(y - cy) <= ly / 2), z, x=(cx - lx, cx + lx), y=(cy - ly, cy + ly))
+
+
+def test_yaw_falls_back_to_yaw_plus_pi(world, feas):
+    """Joint 6 (±2.967) rules out one of θ / θ+π at some points; the fingers grip the same either way."""
+    xy = (0.30, 0.10)
+    yaw = np.arctan2(xy[1], xy[0]) - np.pi / 2 - 3.05  # joint 6 would need ±3.05 rad
+    assert feas.ik((*xy, 0.14), yaw) is None
+    ap = feas.top_down(xy, grasp_heights(0.02)[0], yaw)
+    assert isinstance(ap, Approach) and abs(wrap(ap.yaw - yaw - np.pi)) < 1e-9
+    tcp = world.arm.fk(ap.low) @ robot.T_FLANGE_TCP  # the joints it hands over are the checked pose
+    np.testing.assert_allclose(tcp[:3, 3], (*xy, grasp_heights(0.02)[0]), atol=1e-3)
+    assert feas.top_down(xy, grasp_heights(0.02)[0], yaw) is ap  # L1 re-checks: the very same solution
+
+
+def test_grasp_at_a_yaw_joint6_cannot_reach(world, tmp_path):
+    """Before: move_p at this yaw was NO_SOLUTION (run 20261205-213942). Now L1 turns the wrist by pi."""
+    world.settle(0.3)
+    cam = world.cameras["overhead"]
+    sk = Skills(world.arm, cam, cam.true_pose(), ColorDetector(), poses=poses.load(tmp_path / "p.json"))
+    loc = sk.find("red").located
+    yaw = np.arctan2(loc.position[1], loc.position[0]) - np.pi / 2 - 3.05
+    assert sk.grasp(loc.position, loc.width, yaw)
+    world.settle(0.3)
+    assert world.object_pose("red_block")[2, 3] > 0.06
+
+
+def test_out_of_reach_and_too_low_say_so(feas):
+    assert feas.top_down((0.50, 0.0), 0.05, 0.0).reason == "out_of_reach"
+    assert feas.top_down((0.30, 0.0), 0.0, 0.0).reason == "too_low"
+
+
+def test_dumbbell_is_gripped_at_its_narrow_neck(feas):
+    """Scissors / pliers: wide ends (rings, handles) and a narrow middle. The grip goes on the neck."""
+    pts = flat(lambda x, y: ((abs(x - 0.30) <= 0.01) & (abs(y) <= 0.07)) | ((abs(y) >= 0.05) & (abs(y) <= 0.10) & (abs(x - 0.30) <= 0.05)))
+    plan = plan_grasp(pts, {}, feas)
+    assert isinstance(plan, list) and plan
+    best = plan[0]
+    assert abs(best.point[0] - 0.30) < 0.012 and abs(best.point[1]) < 0.03, best.point  # on the neck, near the middle
+    assert best.width < 0.03 and best.approach is not None
+
+
+def test_u_shape_is_gripped_on_one_arm_not_across_the_gap(feas):
+    """An open U 10 cm across (pliers handles apart): across both arms is too wide, one arm is not."""
+    pts = flat(lambda x, y: (((abs(y) >= 0.03) & (abs(y) <= 0.05)) & (abs(x - 0.30) <= 0.05)) | ((x >= 0.34) & (x <= 0.35) & (abs(y) <= 0.05)))
+    plan = plan_grasp(pts, {}, feas)
+    assert isinstance(plan, list)
+    for c in plan:
+        assert c.width <= 0.03, c
+        d = np.linalg.norm(pts[:, :2] - c.point[:2], axis=1).min()
+        assert d < 0.005, c.point  # on the object, not in the gap
+
+
+def test_covered_object_is_reported_with_who_covers_it(feas):
+    a = box(0.30, 0.0, 0.06, 0.06, z=0.01)
+    b = box(0.30, 0.01, 0.03, 0.03, z=0.03)
+    a = a[np.linalg.norm(a[:, :2] - (0.30, 0.01), axis=1) > 0.02]  # B hides part of A from the camera
+    plan = plan_grasp(a, {"B": b}, feas)
+    assert isinstance(plan, Failure) and plan.reason == "covered" and plan.detail["by"] == "B"
+    d = plan.to_dict()
+    assert d["ok"] is False and "B" in d["error"] and "B" in d["suggestion"]
+    # The lower one lying in a U's gap does not cover the U.
+    u = flat(lambda x, y: (((abs(y) >= 0.03) & (abs(y) <= 0.045)) & (abs(x - 0.30) <= 0.05)) | ((x >= 0.34) & (x <= 0.35) & (abs(y) <= 0.045)), z=0.02)
+    assert isinstance(plan_grasp(u, {"S": box(0.30, 0.0, 0.02, 0.02, z=0.005)}, feas), list)
+
+
+def test_too_wide_and_out_of_reach_failures(feas):
+    wide = plan_grasp(box(0.30, 0.0, 0.10, 0.10), {}, feas)
+    assert isinstance(wide, Failure) and wide.reason == "too_wide" and wide.detail["width_cm"] > 8.8
+    far = plan_grasp(box(0.48, 0.0, 0.03, 0.03), {}, feas)
+    assert isinstance(far, Failure) and far.reason == "out_of_reach"
+    assert {"reason", "error", "suggestion"} <= set(far.to_dict())
+
+
+def test_too_flat_for_the_fingertips(feas):
+    """Tweezers 3 mm thick: the fingertips stop 5 mm above the table, so it is not a grasp at all."""
+    res = plan_grasp(box(0.30, 0.0, 0.12, 0.01, z=0.003), {}, feas)
+    assert isinstance(res, Failure) and res.reason == "too_flat" and "3.0" in res.to_dict()["error"]
+
+
+def test_crowded_fingers_have_nowhere_to_land(feas):
+    """A 3 cm block with taller blocks tight on both sides along every direction: no finger room."""
+    target = box(0.30, 0.0, 0.03, 0.03)
+    ring = flat(lambda x, y: (np.hypot(x - 0.30, y) > 0.025) & (np.hypot(x - 0.30, y) < 0.06), z=0.03)
+    plan = plan_grasp(target, {"R": ring}, feas)
+    assert isinstance(plan, Failure) and plan.reason == "crowded" and plan.detail["by"] == "R"
+
+
+def test_placed_object_can_be_picked_up_again(feas):
+    """The spots near the reach edge are skipped: the chosen one is re-graspable 2 cm either way."""
+    shape = box(0, 0, 0.06, 0.03)[:, :2]
+    spots = np.array([[0.415, 0.0], [0.405, 0.0], [0.39, 0.0], [0.38, 0.0]])
+    xy, ap = plan_place(spots, 0.02, 0.0, shape, 0.0, 0.03, {}, feas)
+    r = np.hypot(*xy)
+    assert r <= feas.ws.r_max - REGRASP_MARGIN
+    for s in (-1, 0, 1):
+        assert isinstance(feas.top_down(xy + s * REGRASP_MARGIN * xy / r, grasp_heights(0.02)[0], ap.yaw), Approach)
+
+
+def test_place_keeps_the_footprint_and_fingers_off_others(feas):
+    other = {"B": box(0.30, 0.0, 0.04, 0.04)}
+    shape = box(0, 0, 0.03, 0.06)[:, :2]  # 6 cm along y, gripped across its 3 cm (yaw 0: fingers along x)
+    xy, _ = plan_place(np.array([[0.30, 0.0], [0.30, 0.05], [0.30, 0.10]]), 0.02, 0.0, shape, 0.0, 0.03, other, feas)
+    np.testing.assert_allclose(xy, (0.30, 0.10))  # 5 cm off: its 3 cm half-length would reach 1 cm of B
+    res = plan_place(np.array([[0.30, 0.0]]), 0.02, 0.0, shape, 0.0, 0.03, other, feas)
+    assert isinstance(res, Failure) and res.reason == "no_spot"
+
+
+def test_candidates_are_ranked_and_feasible(feas):
+    pts = box(0.30, 0.05, 0.08, 0.02)
+    plan = plan_grasp(pts, {}, feas)
+    assert all(isinstance(c, GraspCandidate) and isinstance(c.approach, Approach) for c in plan)
+    assert [c.score for c in plan] == sorted(c.score for c in plan)
+    assert abs(np.cos(plan[0].yaw)) < 0.3  # closes across the 2 cm side (along x... the bar's short axis is x)
+    assert not isinstance(feas.top_down((0.30, 0.05), 0.03, 0.0), Infeasible)

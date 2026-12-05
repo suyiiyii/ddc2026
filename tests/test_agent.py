@@ -76,8 +76,10 @@ def test_hand_over_lands_on_the_table_near_the_user_then_recall(world, make_agen
     world.settle(0.5)
     p = world.object_pose("yellow_block")[:3, 3]
     assert p[0] > 0.33 and abs(p[2] - 0.025) < 3e-3  # on the table, on the user's side (image bottom = +x)
-    for other in ("red_block", "green_block", "blue_cylinder"):
-        assert np.linalg.norm(world.object_pose(other)[:2, 3] - p[:2]) > 0.055
+    for o in world.cfg.objects:  # footprints kept apart (the planner checks outlines, not centres), nothing knocked
+        if o.name != "yellow_block":
+            assert np.linalg.norm(world.object_pose(o.name)[:2, 3] - p[:2]) > 0.04, o.name
+            np.testing.assert_allclose(world.object_pose(o.name)[:2, 3], o.xy, atol=0.005, err_msg=o.name)
     agent.handle("黄色方块去哪了？")
     mem = tool_results(s)[0]
     assert any("place:user" in line and "yellow" in line and "成功" in line for line in mem["robot_log"])
@@ -103,7 +105,8 @@ def test_pick_then_place_back(world, make_agent):
     make_agent(s).handle("拿起绿色的再放回去")
     assert [r["ok"] for r in tool_results(s)] == [True, True]
     world.settle(0.5)
-    np.testing.assert_allclose(world.object_pose("green_block")[:2, 3], p0[:2], atol=0.01)
+    # It came from r = 0.40: back is the nearest spot that stays re-graspable (2 cm inside the 0.42 m ring).
+    np.testing.assert_allclose(world.object_pose("green_block")[:2, 3], p0[:2], atol=0.02)
 
 
 def test_failures_are_reported_not_raised(make_agent):
@@ -193,7 +196,7 @@ def test_look_query_filters_and_result_is_json(make_agent):
     s = Script({"tool_calls": [call("look", query="红色方块")]}, {"content": "在桌上。"})
     make_agent(s).handle("红色方块在哪")
     (res,) = tool_results(s)  # the tool message was JSON-encoded, so numpy types did not leak
-    assert res["ok"] and [o["name"] for o in res["objects"]] == ["red"] and res["objects"][0]["reachable"] is True
+    assert res["ok"] and [o["name"] for o in res["objects"]] == ["red"] and res["objects"][0]["can_pick"] == "能抓"
 
 
 def test_ids_stay_stable_across_looks_and_moves(world, make_agent):
@@ -284,19 +287,22 @@ def test_where_resolution(make_agent):
     agent = make_agent(Script())
     agent.run_tool("look", {})
     scene = {t.id: t.position[:2].copy() for t in agent.world.objects()}
+    others = np.concatenate([q[:, :2] for q in agent._others(None).values()])
     held, origin = "Z", np.array([0.3, 0.0, 0.04])
 
-    def where(w):
-        return agent._where(w, held, origin)
-
-    def clear(p):
-        return min(np.linalg.norm(p[:2] - q) for q in scene.values()) >= 0.06 - 1e-9
+    def where(w):  # the region's candidate spots, then the planner's pick among them
+        target = agent._where(w, held, origin)
+        if isinstance(target, (str, dict)):
+            return target
+        spot = agent._spot(target[0], held, origin)
+        return spot if isinstance(spot, dict) else spot
 
     ws = agent.skills.ws
     for w in ["user", "我这里", "右上", "我的右上角", "我的左上", "我这边的左下", "左下", "中间", "下", "0.3,0.0", "next_to:A", "back"]:
         p = where(w)
         r = np.hypot(p[0], p[1])
-        assert ws.r_min + 0.01 - 1e-9 <= r <= ws.r_max - 0.01 + 1e-9 and clear(p) and p[2] == 0.04, w
+        assert ws.r_min + 0.02 - 1e-9 <= r <= ws.r_max - 0.02 + 1e-9 and p[2] == 0.04, w  # re-graspable margin
+        assert np.linalg.norm(others - p[:2], axis=1).min() >= 0.01, w  # off every other object's outline
     # Image right = base +y and image down = base +x (away from the arm, where people sit).
     assert where("右上")[1] > 0.05 and where("右上")[0] < 0.25
     assert where("左下")[1] < -0.05 and where("左下")[0] > 0.3
@@ -304,13 +310,17 @@ def test_where_resolution(make_agent):
     for w in ["user", "我的", "我面前", "我的右上角", "我的右上", "我的左上", "我的左下", "我这边的右下", "我右下角", "我这边的右上", "我面前的左边"]:
         assert where(w)[0] > 0.3, w
     assert where("我的右上")[1] > where("我的左上")[1] + 0.1  # image-right of it
-    assert where("我的右上")[0] < where("我的右下")[0]  # image-up of 我的右下, still in the zone
     for same in ("我的右上角", "我右上角", "我这边的右上", "我面前的右上"):
         np.testing.assert_allclose(where(same)[:2], where("我的右上")[:2])
     np.testing.assert_allclose(where("我面前的左边")[:2], where("我的左")[:2])
     assert where("右上")[0] < 0.25  # the whole-table upper right, far from the user
-    assert 0.06 - 1e-9 <= np.linalg.norm(where("next_to:A")[:2] - scene["A"]) < 0.075
-    np.testing.assert_allclose(where("0.9, 0")[:2], (0.9, 0))  # exact spot out of reach: passed on for L1 to refuse
+    assert np.linalg.norm(where("next_to:A")[:2] - scene["A"]) < 0.09
+    np.testing.assert_allclose(where("0.3,0.0")[:2], (0.3, 0.0))  # free exact spot: exactly there
+    far = where("0.9, 0")  # exact spot out of reach: an honest failure, never moved
+    assert far["ok"] is False and far["reason"] == "out_of_reach"
+    a = scene["A"]
+    taken = where(f"{a[0]},{a[1]}")  # exact spot on another object
+    assert taken["ok"] is False and taken["reason"] == "no_spot"
     assert where("slot_9")["ok"] is False and where("天花板")["ok"] is False and where("next_to:Q")["ok"] is False
     agent.world.tracks.clear()
     np.testing.assert_allclose(where("back")[:2], origin[:2], atol=0.003)
@@ -322,7 +332,8 @@ def test_failed_place_says_why_from_arm_status(make_agent):
     reply = agent.handle("把红色方块放到 x=0.9,y=0")
     pick, place = tool_results(s)
     assert pick["ok"] is True
-    assert place == {"ok": False, "error": "够不着或这个朝向做不到", "arm_status": "NO_SOLUTION"}
+    assert place["ok"] is False and place["reason"] == "out_of_reach" and place["r_m"] == 0.9
+    assert "够不着" in place["error"] and place["suggestion"]
     # The turn ended with it in the hand: the agent put it down itself (asked spot again, then near the user).
     assert not agent.m.state()["holding"] and "放到你面前的桌上" in reply
     assert [(e.action, e.ok) for e in agent.log][-2:] == [("place:0.9, 0", False), ("place:user", True)]
@@ -384,16 +395,18 @@ def test_user_zone_is_an_area_but_exact_spots_are_not(make_agent):
     assert not agent.run_tool("place", {"where": "0.30,0.05"})["ok"] and len(tries) == 1  # an exact spot: no search
 
 
-def test_free_spot_keeps_off_long_objects(make_agent):
+def test_place_keeps_off_long_objects(make_agent):
     """Scissors 19 cm long: centre distance alone put a tape on the blade (sim, 2026-12-05)."""
     from ddc.perception import Located
     from ddc.world import Segment
 
     agent = make_agent(Script())
+    agent.world.tracks.clear()
     scissors = Segment(Located(np.array([0.37, 0.0, 0.015]), 0.015, 100, 0.19, 0.06, 0.0), (0, 0, 1, 1), None, np.zeros(14), area=1e-3)
     agent.world.observe([scissors], "t", full=False)  # short axis along x: x 0.34-0.40, y -0.095-0.095
-    spot = agent._free_spot(np.array([0.36, -0.06]), skip="Z")
-    assert spot[0] <= 0.30 + 1e-9 or abs(spot[1]) >= 0.135 - 1e-9, spot
+    target = agent._where("next_to:A", "Z", np.array([0.36, -0.06, 0.02]))
+    spot = agent._spot(target[0], "Z", np.array([0.36, -0.06, 0.02]))
+    assert spot[0] <= 0.33 or abs(spot[1]) >= 0.105, spot
 
 
 def test_settle_stops_on_an_arm_fault_and_never_raises(world, make_agent):

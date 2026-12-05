@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import poses, robot
+from .feasibility import Approach, Feasibility, Infeasible
 from .geometry import invert, make_transform, matrix_to_pose6, top_down_rotation
 from .interfaces import Arm, Camera, RGBDFrame
 from .perception import SCAN_QUERY, Detection, Detector, Located, locate
@@ -17,6 +18,18 @@ FINGERTIP_BELOW_TCP = robot.FINGERTIP_Z - robot.T_FLANGE_TCP[2, 3]  # fingertips
 
 
 MAX_GRASP_WIDTH = robot.GRIPPER_MAX_WIDTH - 0.01  # leave 1 cm for aiming error
+
+
+def grasp_heights(top_z: float) -> tuple[float, float]:
+    """(TCP z at the grip, TCP z of the pre-grasp hover) for an object whose top face is at ``top_z``:
+    fingertips 1.5 cm below the top (half the height for flat things), never into the table."""
+    tip_z = max(top_z - min(0.015, top_z / 2), 0.005)
+    return tip_z + FINGERTIP_BELOW_TCP, top_z + 0.03 + FINGERTIP_BELOW_TCP
+
+
+def release_height(top_z: float) -> float:
+    """TCP z to let go at: as deep as for the grasp, plus 5 mm so the object drops, not pushes."""
+    return grasp_heights(top_z)[0] + 0.005
 
 
 @dataclass(frozen=True)
@@ -66,6 +79,8 @@ class Skills:
         self.wrist = wrist
         self.poses = poses or {"ready": robot.READY_JOINTS, "park": np.zeros(6)}
         self.holding = False
+        self.feas = Feasibility(lambda q: arm.fk(q), self.ws)  # the planning layer checks with this same instance (read-only arms have no fk)
+        self.infeasible: Infeasible | None = None  # why the last refused move could not be done
         # This action's own verdict, set when L1 refuses without (fully) asking the arm: NO_SOLUTION
         # for a target outside the workspace, NORMAL for a non-arm reason (already holding, too wide...)
         # so a previous action's NO_SOLUTION is not reported. Cleared at the start of every action.
@@ -138,19 +153,28 @@ class Skills:
         x = self.tcp_pose()[:3, 0]
         return float(np.arctan2(x[1], x[0]))
 
+    def _over(self, xy, z_low: float, yaw: float, z_high: float | None = None) -> Approach | None:
+        """Check the vertical line over ``xy`` down to ``z_low`` (``Feasibility.top_down``: yaw or yaw + pi),
+        then rise in place and cross to its top on exactly the checked joints. None (nothing moved) if
+        the line is infeasible; ``self.infeasible`` says why."""
+        ap = self.feas.top_down(xy, z_low, yaw, z_high)
+        if isinstance(ap, Infeasible):
+            self.infeasible = ap
+            self._refuse()
+            return None
+        here = self.tcp_pose()[:3, 3]
+        if here[2] < self.ws.transit_z - 0.01 and not self.move_tcp((here[0], here[1], self.ws.transit_z), self._yaw()):
+            return None
+        return ap if self.arm.move_j(ap.above) else None
+
     def _travel(self, xy, z: float, yaw: float) -> bool:
         """Rise in place, cross at transit height, descend to ``z``: never sweep low over the table."""
-        transit_z = max(self.ws.transit_z, z)
-        here = self.tcp_pose()[:3, 3]
-        steps = []
-        if here[2] < transit_z - 0.01:
-            steps.append((here[0], here[1], transit_z))
-        steps += [(xy[0], xy[1], transit_z), (xy[0], xy[1], z)]
-        return all(self.move_tcp(s, yaw) for s in steps)
+        ap = self._over(xy, z, yaw)
+        return ap is not None and self.move_tcp((xy[0], xy[1], z), ap.yaw, line=True)
 
     def move_to(self, target) -> bool:
         """L1 ``move_to``: a taught pose by name, or hover the fingertips at a base-frame point."""
-        self._refused = None
+        self._refused = self.infeasible = None
         if isinstance(target, str):
             return self.go_pose(target)
         p = np.asarray(target, float)
@@ -162,7 +186,7 @@ class Skills:
         """Top-down grasp of the object whose top-centre is ``point``, fingers closing along ``yaw``
         across ``width`` with ``force`` N; True if something is held after lifting. Descent and lift
         are straight lines (``move_l``)."""
-        self._refused = None
+        self._refused = self.infeasible = None
         p = np.asarray(point, float)
         if self.holding or width > max_width or not force >= 0:  # force: the SDK raises on < 0
             return self._refuse("NORMAL")
@@ -171,18 +195,17 @@ class Skills:
         return self._grasp(p, width, yaw, force)
 
     def _grasp(self, p, width, yaw, force) -> bool:
-        top_z = p[2]
         open_w = min(width + 0.03, robot.GRIPPER_MAX_WIDTH)
         self._open_w = open_w  # release opens at least this wide again
-        # Fingertips 1.5 cm below the top face (or half the height for flat things), never into the table.
-        tip_z = max(top_z - min(0.015, top_z / 2), 0.005)
-        pre_z = top_z + 0.03 + FINGERTIP_BELOW_TCP
-        if not (self._travel(p, max(pre_z, self.ws.transit_z), yaw) and self.arm.set_gripper(open_w)):
+        grip_z, pre_z = grasp_heights(p[2])
+        ap = self._over(p, grip_z, yaw, max(pre_z, self.ws.transit_z))  # the whole down-and-up line, checked first
+        if ap is None or not self.arm.set_gripper(open_w):
             return False
-        if not (self.move_tcp((p[0], p[1], pre_z), yaw, line=True) and self.move_tcp((p[0], p[1], tip_z + FINGERTIP_BELOW_TCP), yaw, line=True)):
+        yaw = ap.yaw
+        if not (self.move_tcp((p[0], p[1], pre_z), yaw, line=True) and self.move_tcp((p[0], p[1], grip_z), yaw, line=True)):
             return False
         self.arm.set_gripper(0.0, force)
-        lifted = self.move_tcp((p[0], p[1], self.ws.transit_z), yaw, line=True)
+        lifted = self.move_tcp((p[0], p[1], max(pre_z, self.ws.transit_z)), yaw, line=True)
         self._held_w = self.arm.gripper_width()  # fingers stopped on the object: its width between them
         self.holding = self._held_w > 0.003
         return lifted and self.holding
@@ -190,7 +213,7 @@ class Skills:
     def release_at(self, target) -> bool:
         """Put the held object down with its top-centre at base-frame ``target`` and let go; a taught
         pose name (``slot_*``) releases at that pose and backs out upwards."""
-        self._refused = None
+        self._refused = self.infeasible = None
         if not self.holding:
             return self._refuse("NORMAL")
         if isinstance(target, str):
@@ -201,18 +224,20 @@ class Skills:
         return self._release_at_point(p)
 
     def _release_at_point(self, p) -> bool:
-        yaw = self._yaw()
-        # Fingertips as deep below the top as when grasped (see _grasp), plus 5 mm so it drops, not pushes.
-        tip_z = max(p[2] - min(0.015, p[2] / 2), 0.005) + 0.005
-        down = tip_z + FINGERTIP_BELOW_TCP
-        if not self._travel(p, self.ws.transit_z, yaw):
+        down = release_height(p[2])
+        ap = self._over(p, down, self._yaw())
+        if ap is None:
             return False
+        yaw = ap.yaw
         if not self.move_tcp((p[0], p[1], down), yaw, line=True):
             # The held object touched down early (it slid in the fingers while carried): that is "placed".
             # Anything else (no IK, e-stop, still far above) is a real failure.
             if self.arm.status()["arm_status"] != "NORMAL" or self.tcp_pose()[2, 3] - down > 0.03:
                 return False
         released = self._open()
+        if not released:  # fingers pinned by the object pressed on the table (sim: pliers): ease up 1 cm, open again
+            here = self.tcp_pose()[:3, 3]
+            released = self.move_tcp((p[0], p[1], here[2] + 0.01), yaw, line=True) and self._open()
         self.move_tcp((p[0], p[1], self.ws.transit_z), yaw, line=True)
         return released
 

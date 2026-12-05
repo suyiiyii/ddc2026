@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import poses
+from . import planning, poses
 from .drawers import DrawerSkills
 from .manipulator import Manipulator
 from .perception import SCAN_QUERY, Detection
@@ -38,6 +38,7 @@ SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，队友�
 - pick 返回 need_confirm 时不要硬抓：先 inspect 这个编号；inspect 确认了再 pick；还不确定就问用户是不是它，等用户下一句确认后再带 confirmed=true 调 pick（同一轮里带了也无效）。
 - 一次只处理用户这句话要求的事；需要几步就依次调用几个工具。
 - 工具失败时如实告诉用户原因，不要编造成功。
+- pick / place 背后有规划层：它按真实关节限位和桌面几何自己挑抓取部位和朝向、找放得下且放下后还能再抓起来的空位，失败了会自己换下一个候选。工具返回 reason 和 suggestion 时照 suggestion 做（比如先把压着它的东西挪开），不要原样重试同一个动作。只有规划层判定做不到时才请用户帮忙，并说清具体原因（被谁压着、太宽、够不着）。世界模型清单里每个物体的「能抓 / 不能抓」就是规划层的判断；被问「你能做什么」时以工具和这些判断为准。
 - 回复会被语音播报：一到两句中文，口语化，不要列表、不要 markdown、不要报坐标数字。"""
 
 IGNORE = "<忽略>"
@@ -48,13 +49,13 @@ OVERHEAR = f"""
 
 TARGET = "look 清单里的编号（如 A），或物体描述"
 TOOLS = [
-    ("look", "看一眼工作台，列出物体（编号、名称、名字置信度、位置、大小、够不够得着）。query 不填列出全部，填了只列匹配的。只看不动。",
+    ("look", "看一眼工作台，列出物体（编号、名称、名字置信度、位置、大小、能不能抓及原因）。query 不填列出全部，填了只列匹配的。只看不动。",
      {"query": {"type": "string", "description": "可选：物体描述，如 红色方块"}}),
-    ("pick", "抓起物体（宽度 8.8 厘米以内）。认得不确定时不动，返回 need_confirm。",
+    ("pick", "抓起物体：自动挑夹得住的部位（最窄处 8.8 厘米以内）和朝向，没抓住会自动换下一个。认得不确定时不动，返回 need_confirm；做不到时返回 reason 和 suggestion。",
      {"target": TARGET, "confirmed": {"type": "boolean", "description": "可选：上一轮问过用户、用户回答确认就是它时填 true"}}),
-    ("place", ("把手里的东西放到桌上并松开，会自动挪到够得着、离别的物体至少 6 厘米的空位。where 写法：user（桌上靠近用户的一侧，递给用户用它）；"
+    ("place", ("把手里的东西放到桌上并松开，会在那一带自动找放得下、不压别的东西、放下后还能再抓起来的空位。where 写法：user（桌上靠近用户的一侧，递给用户用它）；"
      "我的右上/我的左下…（靠近用户那条区域里的九宫格方位，用户说\"我的…\"时原样带上\"我的\"）；左上/上/右上/左/中/右/左下/下/右下（整张桌面的九宫格方位）；方位都按俯拍画面；back（放回抓起的位置）；slot_N（工具盒格位，可用格位见 recall 的 slots）；"
-     "next_to:编号（放到某物体旁边）；x,y（基座坐标，米；精确点位，够不着就失败、不自动挪）。"), {"where": "放置位置，写法见说明"}),
+     "next_to:编号（放到某物体旁边）；x,y（基座坐标，米；精确点位，放不了就失败并说明原因、不自动挪）。"), {"where": "放置位置，写法见说明"}),
     ("point", "把夹爪悬停在物体正上方，指给用户看。", {"target": TARGET}),
     ("inspect", "用腕部相机凑近看物体并再认一次，返回看到的名字和是否确认（confirmed）。会移动机械臂。", {"target": TARGET}),
     ("go_home", "机械臂回到待命姿态。", {}),
@@ -79,7 +80,7 @@ CONFIDENT = 0.5  # pick refuses an object whose name_confidence is below this un
 # CONFIDENT and let pick's confirm path (inspect / ask) run; names below it may be overwritten by resolve.
 RESOLVED_CONFIDENCE = 0.4
 LOOK_WAIT_S = 8.0  # look() waits this long for the slow layer to name new objects, then lists them as 命名中
-CLEARANCE_M = 0.06  # place() keeps the object's centre this far from every other object's centre
+PLACE_STEP_M = 0.01  # pitch of the candidate spots place() hands the planner
 GRID_STEP_M = 0.10  # pitch of the 3x3 placing grid on the table
 GRID = {"左上": (-1, -1), "上": (0, -1), "右上": (1, -1), "左": (-1, 0), "中": (0, 0), "右": (1, 0), "左下": (-1, 1), "下": (0, 1), "右下": (1, 1)}
 # (column, row) in the overhead image. People sit at its bottom edge: the sim camera at x=0.55 looks
@@ -182,7 +183,9 @@ class Agent:
     _asked_where: str | None = None  # this utterance: the last place the model asked for (where to put a leftover)
     _pointed: bool = False  # this utterance ended pointing at something: leave the arm there
     _stopped: bool = False  # a tool asked to stop: nothing more may move
-    _zone_note: str | None = None  # set by _where when the user zone had no room
+    _held_shape: tuple | None = None  # (outline relative to the grip point, gripper yaw, width) of what pick took
+    _pts_cache: dict = field(default_factory=dict)  # id -> (frame key, its 3D points): one deprojection per frame
+    _pick_notes: dict = field(default_factory=dict)  # (id, frame_seq, held) -> the planner's 能抓 / 不能抓 for the world note
 
     @property
     def m(self) -> Manipulator:
@@ -363,7 +366,7 @@ class Agent:
         for t in objs:
             x, y, _ = t.position
             name = "命名中" if t.pending else f"{t.name} 名字置信{t.name_confidence:.2f}"
-            where = "在手里" if t.id == self.world.held else f"位置({x:.2f},{y:.2f}) {'够得着' if self.skills.ws.contains_xy(t.position) else '够不着'}"
+            where = "在手里" if t.id == self.world.held else f"位置({x:.2f},{y:.2f}) {self._can_pick(t)}"
             lines.append(f"{t.id} {name} {where} 大小{'x'.join(f'{v:g}' for v in t.size_cm())}cm")
         held = self.world.held or "无"
         return (f"\n- 世界模型（版本 {self.world.version}，只描述现在）：{'；'.join(lines) or '桌上没看到物体'}。"
@@ -463,7 +466,7 @@ class Agent:
     def _describe(self, t: Track) -> dict:
         out = {"id": t.id, "name": t.name or "命名中", "name_confidence": round(float(t.name_confidence), 2),
                "position_m": [round(float(v), 3) for v in t.position], "size_cm": t.size_cm(),
-               "reachable": bool(self.skills.ws.contains_xy(t.position))}  # numpy bool is not JSON
+               "can_pick": self._can_pick(t)}
         if t.pending:
             out["naming"] = True
         return out
@@ -546,15 +549,77 @@ class Agent:
             return {"ok": False, "need_confirm": True, "id": k, "name": seen.name, "name_confidence": round(seen.name_confidence, 2),
                     "reason": f"名字置信度 {seen.name_confidence:.2f} 低于 {CONFIDENT}：先 inspect 凑近确认；还不确定就问用户，"
                               "等用户下一句确认后再带 confirmed=true 调 pick（同一轮里带 confirmed=true 无效）"}
-        ok = self.m.grasp(loc.position, loc.width, loc.grasp_yaw)  # default force: the SDK's 1 N
-        self._record("pick", target, ok, loc.position)
-        if ok:
-            self.world.hold(k)
-            self._last = k
-            return {"ok": True, "id": k}
-        if self.m.state()["holding"]:  # closed on it but the lift failed: still in the hand, place() must work
-            self.world.hold(k)
-        return self._failed("没抓住（可能太宽或滑落）")
+        tried: list[planning.GraspCandidate] = []
+        for attempt in range(1, 4):  # the planner's candidates, best first; a miss looks again and moves on
+            plan = self._grasp_plan(seen, n=3 + len(tried))
+            cand = plan if isinstance(plan, planning.Failure) else next(
+                (c for c in plan if not any(planning.same_grip(c, q) for q in tried)), None)
+            if not isinstance(cand, planning.GraspCandidate):
+                self._record("pick", target, False, loc.position)
+                return self._why(cand) if cand else {"ok": False, "reason": "grasp_missed", "attempts": attempt - 1,
+                                                     "error": "换了几个抓取点都没抓住", "suggestion": "请用户看一下它是不是卡住了或形状特殊"}
+            tried.append(cand)
+            pts = self._points(seen)
+            ok = self.m.grasp(cand.point, cand.width, cand.yaw)  # default force: the SDK's 1 N
+            if ok and not self._still_there(k):
+                self._record("pick", target, True, cand.point)
+                self.world.hold(k)
+                self._last = k
+                self._held_shape = (planning.held_shape(pts, cand.point), self.m.state()["tcp_pose"][5], cand.width)
+                return {"ok": True, "id": k, **({"attempts": attempt} if attempt > 1 else {})}
+            if ok:  # post-condition: it is still on the table, so the fingers took something else: put that back
+                self.m.release_at(cand.point)
+            elif self.m.state()["holding"]:  # closed on it but the lift failed: still in the hand, place() must work
+                self._record("pick", target, False, cand.point)
+                self.world.hold(k)
+                return self._failed("夹住了但没能抬起来")
+            elif self.m.state()["arm_status"] not in ("NORMAL", "NO_SOLUTION"):
+                break  # e-stop, collision...: never try again on our own
+            self._perceive("pick")
+            if (seen := self.world.get(k)) is None:
+                break
+        self._record("pick", target, False, loc.position)
+        return self._failed("没抓住")
+
+    def _points(self, t: Track) -> np.ndarray:
+        key = (t.id, self.world.frame_seq, t.frame_seq, tuple(np.round(t.position, 4)))
+        if self._pts_cache.get(t.id, (None,))[0] != key:
+            self._pts_cache[t.id] = (key, planning.track_points(t, self.world.frame, self.skills._T_overhead(), self.world.frame_seq))
+        return self._pts_cache[t.id][1]
+
+    def _others(self, skip: str | None) -> dict[str, np.ndarray]:
+        """Points of every object on the table except ``skip`` and the held one."""
+        return {t.id: self._points(t) for t in self.world.objects() if t.id not in (skip, self.world.held)}
+
+    def _grasp_plan(self, t: Track, n: int = 3):
+        return planning.plan_grasp(self._points(t), self._others(t.id), self.skills.feas, n)
+
+    def _can_pick(self, t: Track) -> str:
+        """The planner's verdict for the world note and look(): 能抓, or 不能抓 and why. Cached per frame."""
+        if self.readonly:  # no motion, no planner: only whether it lies in the reach ring
+            return "够得着" if self.skills.ws.contains_xy(t.position) else "够不着"
+        key = (t.id, self.world.frame_seq, self.world.held)
+        if key not in self._pick_notes:
+            if any(k[1:] != key[1:] for k in self._pick_notes):  # a new frame: the old verdicts are stale
+                self._pick_notes.clear()
+            plan = self._grasp_plan(t, n=1)
+            self._pick_notes[key] = "能抓" if not isinstance(plan, planning.Failure) else "不能抓：" + self._why(plan)["error"]
+        return self._pick_notes[key]
+
+    def _why(self, f: planning.Failure) -> dict:
+        """A planner failure for the LLM, with object ids spelled out with their names."""
+        if (by := self.world.get(str(f.detail.get("by", "")))) is not None and by.name:
+            f = planning.Failure(f.reason, {**f.detail, "by": f"{by.id}（{by.name}）"})
+        return f.to_dict()
+
+    def _still_there(self, k: str) -> bool:
+        """Post-condition of a grasp (world mode): a fresh look still sees ``k`` on the table."""
+        t = self.world.get(k)
+        if self.fast is None or t is None:
+            return False
+        before = t.last_seen
+        self._perceive("pick")
+        return t.present and t.last_seen > before and t.missed == 0
 
     def _t_place(self, where: str) -> dict:
         where = where.strip()
@@ -581,15 +646,23 @@ class Agent:
         target = self._where(where, k, origin)
         if isinstance(target, dict):
             return target
-        ok = self.m.release_at(target)
-        if not ok and not isinstance(target, str) and _is_area(where):
-            # "user" / "我的右上" name an area, not a point: try other free spots in it, nearest first.
-            for xy in self._zone_spots(target[:2], skip=k):
-                if self.m.state()["arm_status"] != "NO_SOLUTION":
+        note = None
+        if isinstance(target, str):
+            ok = self.m.release_at(target)
+        else:
+            spots, zone = target
+            for _ in range(4):  # the planner's spot; one L1 still refuses (it is not ours) drops out, next one
+                target = self._spot(spots, k, origin)
+                if isinstance(target, dict):
+                    self._failed_where.add(where)
+                    self._record(f"place:{where}", k, False)
+                    return target
+                if (ok := self.m.release_at(target)) or self.m.state()["arm_status"] != "NO_SOLUTION":
                     break
-                target = np.array([xy[0], xy[1], target[2]])
-                if ok := self.m.release_at(target):
-                    break
+                spots = spots[np.linalg.norm(spots - target[:2], axis=1) >= 0.025]
+            if zone is not None and not any(np.allclose(target[:2], q) for q in zone):  # say so: it is not where the user asked
+                cell = min(GRID, key=lambda c: np.linalg.norm(self._grid(GRID[c]) - target[:2]))
+                note = f"用户区已满，改放在桌面{ {'中': '中间', '左': '左边', '右': '右边', '上': '上边', '下': '下边'}.get(cell, cell)}一带"
         t = self.world.get(k)
         name = f"{k}（{t.name}）" if t is not None and t.name else k
         self._record(f"place:{where}", name, ok, None if isinstance(target, str) else target)
@@ -601,13 +674,26 @@ class Agent:
             self.world.release(k, None)
             return {"ok": True, "id": k}
         self.world.release(k, target)
+        self._held_shape = None
         out = {"ok": True, "id": k, "position_m": [round(float(v), 3) for v in target]}
-        if self._zone_note and _is_area(where):
-            out["note"] = self._zone_note  # say so: it is not where the user asked
+        if note:
+            out["note"] = note
         return out
 
-    def _where(self, where: str, held: str, origin: np.ndarray) -> np.ndarray | str | dict:
-        """``place`` target: a base-frame top-centre point on the table, a taught slot name, or an error."""
+    def _spot(self, spots: np.ndarray, held: str, origin: np.ndarray) -> np.ndarray | dict:
+        """The planner's first spot of ``spots`` where the held object fits and can be picked up again."""
+        t = self.world.get(held)
+        if self._held_shape is None:  # not picked by pick() (e.g. a lift that failed): its footprint at the grip
+            pts = self._points(t) if t is not None else origin[None]
+            self._held_shape = (planning.held_shape(pts, origin), self.m.state()["tcp_pose"][5], t.located.width if t else 0.05)
+        shape, shape_yaw, width = self._held_shape
+        res = planning.plan_place(spots, float(origin[2]), self.m.state()["tcp_pose"][5], shape, shape_yaw, width,
+                                  self._others(held), self.skills.feas)
+        return self._why(res) if isinstance(res, planning.Failure) else np.array([res[0][0], res[0][1], origin[2]])
+
+    def _where(self, where: str, held: str, origin: np.ndarray) -> tuple[np.ndarray, np.ndarray | None] | str | dict:
+        """``place`` target: candidate spots for the planner (N x 2, preferred first, plus the user-zone part
+        of them for an area, else None), a taught slot name, or an error."""
         w = where.lower()
         if w in USER_WORDS:
             xy = self._grid((0, 0), user=True)
@@ -628,19 +714,20 @@ class Agent:
                 assert xy.shape == (2,)
             except (ValueError, AssertionError):
                 return {"ok": False, "error": f"看不懂位置 {where!r}：用 user、我的右上 这类靠近用户的方位、九宫格方位（如 右上）、back、slot_N、next_to:编号 或 x,y"}
-            if not self.skills.ws.contains_xy(xy):  # an exact spot out of reach: L1 refuses it and says why
-                return np.array([xy[0], xy[1], origin[2]])
+            return xy[None], None  # an exact spot: that one or an honest failure, never moved silently
         xy = np.asarray(xy, float)
-        # Near the user means in the user zone: its nearest free point, before anything else on the table.
-        zone = self._zone_spots(xy, skip=held, n=1, gap=0.0) if _is_area(where) else []
-        spot = zone[0] if zone else self._free_spot(xy, skip=held)
-        self._zone_note = None
-        if _is_area(where) and not zone and spot is not None:
-            cell = min(GRID, key=lambda c: np.linalg.norm(self._grid(GRID[c]) - spot))
-            self._zone_note = f"用户区已满，改放在桌面{ {'中': '中间', '左': '左边', '右': '右边', '上': '上边', '下': '下边'}.get(cell, cell)}一带"
-        if spot is None:
-            return {"ok": False, "error": "桌上够得着的地方都没空位了"}
-        return np.array([spot[0], spot[1], origin[2]])  # the top stays as high above the table as when picked
+        ws = self.skills.ws
+        g = np.mgrid[0 : ws.r_max : PLACE_STEP_M, -ws.r_max : ws.r_max : PLACE_STEP_M].reshape(2, -1).T
+        table = np.vstack([xy, g[np.argsort(np.linalg.norm(g - xy, axis=1))]])
+        if not _is_area(where):
+            return table, None
+        # Near the user means in the user zone: its spots nearest first, then the rest of the table.
+        R = self.skills._T_overhead()[:3, :3]
+        right, down = (v[:2] / np.linalg.norm(v[:2]) for v in (R[:, 0], R[:, 1]))
+        a, b = np.meshgrid(np.arange(-1.5, 1.51, 0.1) * GRID_STEP_M, np.arange(-1.5, 1.51, 0.25) * USER_ROW_M)
+        zone = self._grid((0, 0), user=True) + a.reshape(-1, 1) * right + b.reshape(-1, 1) * down
+        zone = np.vstack([xy, zone[np.argsort(np.linalg.norm(zone - xy, axis=1))]])
+        return np.vstack([zone, table]), zone
 
     def _grid(self, cell: tuple[int, int], user: bool = False) -> np.ndarray:
         """Centre of a 3x3 grid cell over the whole table, or over the user zone (``user``), laid out
@@ -651,44 +738,6 @@ class Agent:
         centre = np.array([(ws.r_min + ws.r_max) / 2, 0.0]) + (USER_ZONE_M * down if user else 0)
         return centre + GRID_STEP_M * cell[0] * right + (USER_ROW_M if user else GRID_STEP_M) * cell[1] * down
 
-    def _free(self, g: np.ndarray, skip: str) -> np.ndarray:
-        """Which of the points ``g`` are 1 cm inside the reach ring, CLEARANCE_M from every other object's
-        centre and clear of its footprint by the held object's radius + 1 cm. Centres alone let a tape
-        land on the blade of 19 cm scissors whose centre was 7 cm away (sim, 2026-12-05)."""
-        ws, edge = self.skills.ws, 0.01
-        r = np.hypot(g[:, 0], g[:, 1])
-        ok = (r >= ws.r_min + edge) & (r <= ws.r_max - edge) & (g[:, 0] >= ws.min_x + edge)
-        held = self.world.get(skip)
-        reach = (np.hypot(held.located.length, held.located.width) / 2 if held is not None else 0.03) + 0.01
-        for t in self.world.objects():
-            if t.id != skip:
-                d = g - t.position[:2]
-                u = np.array([np.cos(t.located.grasp_yaw), np.sin(t.located.grasp_yaw)])  # short axis
-                off_short = np.abs(d @ u) - t.located.width / 2
-                off_long = np.abs(d @ np.array([-u[1], u[0]])) - t.located.length / 2
-                ok &= (np.linalg.norm(d, axis=1) >= CLEARANCE_M) & (np.hypot(np.maximum(off_short, 0), np.maximum(off_long, 0)) >= reach)
-        return ok
-
-    def _free_spot(self, xy: np.ndarray, skip: str) -> np.ndarray | None:
-        """Nearest point to ``xy`` that is free (see ``_free``)."""
-        ws = self.skills.ws
-        g = np.mgrid[0 : ws.r_max : 0.005, -ws.r_max : ws.r_max : 0.005].reshape(2, -1).T
-        g = g[self._free(g, skip)]
-        return g[np.argmin(np.linalg.norm(g - xy, axis=1))] if len(g) else None
-
-    def _zone_spots(self, xy: np.ndarray, skip: str, n: int = 8, gap: float = 0.03) -> list[np.ndarray]:
-        """Up to ``n`` free points of the user zone other than ``xy``, nearest first, ``gap`` apart."""
-        R = self.skills._T_overhead()[:3, :3]
-        right, down = (v[:2] / np.linalg.norm(v[:2]) for v in (R[:, 0], R[:, 1]))
-        a, b = np.meshgrid(np.arange(-1.5, 1.51, 0.1) * GRID_STEP_M, np.arange(-1.5, 1.51, 0.25) * USER_ROW_M)
-        g = self._grid((0, 0), user=True) + a.reshape(-1, 1) * right + b.reshape(-1, 1) * down
-        g = g[self._free(g, skip)]
-        out: list[np.ndarray] = []
-        for p in g[np.argsort(np.linalg.norm(g - xy, axis=1))]:
-            if len(out) < n and all(np.linalg.norm(p - q) >= gap for q in [xy, *out]):
-                out.append(p)
-        return out
-
     def _slots(self) -> list[str]:
         return sorted(k for k in self.skills.poses if k.startswith("slot"))
 
@@ -698,7 +747,10 @@ class Agent:
     def _failed(self, fallback: str) -> dict:
         """Tool error for a failed L1 action: the reason from arm_status, else ``fallback``."""
         status = self.m.state()["arm_status"]
-        return {"ok": False, "error": fallback if status == "NORMAL" else ARM_STATUS_ZH.get(status, f"机械臂报 {status}"), "arm_status": status}
+        out = {"ok": False, "error": fallback if status == "NORMAL" else ARM_STATUS_ZH.get(status, f"机械臂报 {status}"), "arm_status": status}
+        if status == "NO_SOLUTION" and (why := getattr(self.m, "infeasible", None)) is not None:
+            out.update(why.to_dict())  # L1's own feasibility check: out_of_reach / no_ik, with r and z
+        return out
 
     def _t_drawer_lookup(self, query: str = "") -> dict:
         inv = self.drawers.inventory
