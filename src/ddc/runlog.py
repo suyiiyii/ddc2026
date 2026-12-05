@@ -71,7 +71,7 @@ class RunLog:
         with self._lock:
             self._n += 1
             uid = f"u{self._n:03d}"
-            self._stats[uid] = {"t0": time.monotonic(), "calls": {}, "tools": {}, "wait_naming": 0.0, "perceive": 0.0}
+            self._stats[uid] = {"t0": time.monotonic(), "calls": {}, "tools": {}, "wait_naming": 0.0, "perceive": 0.0, "log_frame": 0.0}
         _utterance.set(uid)
         self.event("user", text=text)
         return uid
@@ -82,7 +82,7 @@ class RunLog:
             st = self._stats[uid]
             if step == "tool":
                 st["tools"].setdefault(data["name"], []).append(data["seconds"])
-            elif step in ("wait_naming", "perceive"):
+            elif step in ("wait_naming", "perceive", "log_frame"):
                 st[step] += data["seconds"]
         self._write("events", {"ts": time.time(), "utterance_id": uid, "step": step, **data})
 
@@ -90,12 +90,13 @@ class RunLog:
         """Write the reply and this utterance's timing summary; returns the summary (``text`` is for people)."""
         uid = _utterance.get()
         self.event("reply", text=reply)
-        st = self._stats.pop(uid, None) or {"t0": time.monotonic(), "calls": {}, "tools": {}, "wait_naming": 0.0, "perceive": 0.0}
+        st = self._stats.pop(uid, None) or {"t0": time.monotonic(), "calls": {}, "tools": {}, "wait_naming": 0.0, "perceive": 0.0, "log_frame": 0.0}
         calls = {p: {"n": len(v), "seconds": round(sum(v), 2)} for p, v in st["calls"].items()}
         tools = {k: {"n": len(v), "seconds": round(sum(v), 2)} for k, v in st["tools"].items()}
         action = sum(sum(v) for k, v in st["tools"].items() if k in MOTION_TOOLS)
         s = {"total_s": round(time.monotonic() - st["t0"], 2), "llm": calls, "tools": tools,
-             "action_s": round(action, 2), "wait_naming_s": round(st["wait_naming"], 2), "perceive_s": round(st["perceive"], 2)}
+             "action_s": round(action, 2), "wait_naming_s": round(st["wait_naming"], 2), "perceive_s": round(st["perceive"], 2),
+             "log_frames_s": round(st["log_frame"], 2)}
         parts = [f"耗时 {s['total_s']:.1f} s"]
         parts += [f"{_PURPOSE.get(p, p)} {c['n']} 次 {c['seconds']:.1f} s" for p, c in calls.items()]
         if st["wait_naming"]:
@@ -103,6 +104,8 @@ class RunLog:
         if st["perceive"]:
             parts.append(f"快层 {s['perceive_s']:.1f} s")
         parts.append(f"动作 {s['action_s']:.1f} s")
+        if st["log_frame"]:
+            parts.append(f"日志截图 {s['log_frames_s']:.1f} s")
         s["text"] = "，".join(parts)
         self.event("summary", **s)
         _utterance.set(None)

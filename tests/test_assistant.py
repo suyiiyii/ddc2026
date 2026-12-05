@@ -61,7 +61,7 @@ def test_drawer_startup_handover(tmp_path, monkeypatch, backend, pick, hand_over
     monkeypatch.setenv("DDC_LLM_API_KEY", "test")
     monkeypatch.delenv("ALLDAYREC_URL", raising=False)
     monkeypatch.delenv("LIVE_RECORD_URL", raising=False)
-    args = ["--backend", backend, "--drawers", "--detector", "color"]
+    args = ["--backend", backend, "--drawers", "--perception", "color"]
 
     if backend == "real":
         args.append("--confirm-drawer-start")

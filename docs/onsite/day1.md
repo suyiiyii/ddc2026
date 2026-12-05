@@ -263,7 +263,7 @@ python3 -m ddc.drawers list                    # 看这一格 items 是否为空
 python3 -m ddc.drawers put r1c1 红色方块
 
 # 4) 整链：开 → 取 → 交接 → 关
-python3 -m ddc.assistant --backend real --drawers --confirm-drawer-start --detector color --text
+python3 -m ddc.assistant --backend real --drawers --confirm-drawer-start --perception color --text
 # 输入：把红色方块拿出来放到交接区
 ```
 
@@ -290,11 +290,11 @@ python3 -m ddc.assistant --backend real --drawers --confirm-drawer-start --detec
 ## 12. 语音与视觉大模型联调
 
 ```bash
-python3 -m ddc.assistant --backend real --detector color -c "红色的方块在哪？指一下"
+python3 -m ddc.assistant --backend real --perception color -c "红色的方块在哪？指一下"
 python3 -m ddc.assistant --backend real --voice --tts
 ```
 
-**注意：不能承诺断网跑通。** `--detector color` 只把「识别物体」这一步换成本地颜色阈值；`assistant` 启动时仍会 `LLM.from_env()`（`src/ddc/assistant.py`），没有 `DDC_LLM_BASE_URL`／`DDC_LLM_API_KEY`（或 `DDC_VLM_*`）会直接抛 `RuntimeError`，有键但没网时第一句指令就会失败。所以：
+**注意：不能承诺断网跑通。** `--perception color` 只把「识别物体」这一步换成本地颜色阈值；`assistant` 启动时仍会 `LLM.from_env()`（`src/ddc/assistant.py`），没有 `DDC_LLM_BASE_URL`／`DDC_LLM_API_KEY`（或 `DDC_VLM_*`）会直接抛 `RuntimeError`，有键但没网时第一句指令就会失败。所以：
 
 - 能跑 assistant 的前提是第 3 步的 env 里配好了大模型，且现场网络通（或走手机热点）。
 - 断网时可用的是 `selfcheck --only board,imports,can,arm,cameras,audio`（**不含 `llm`**，`llm` 要联网查模型列表）、`calibrate`、`poses`、`drawers run`，演示改走「抽屉 CLI + 人工解说」。

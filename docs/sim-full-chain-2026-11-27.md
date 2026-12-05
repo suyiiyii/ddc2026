@@ -69,7 +69,7 @@ python -m ddc.drawers put r1c3 黄色方块
 运行命令（凭据仅由进程环境载入，未进入命令、日志或文件）：
 
 ```bash
-python -m ddc.assistant --backend sim --drawers --detector color \
+python -m ddc.assistant --backend sim --drawers --perception color \
   --record drawer-demo.mp4 \
   -c '小臂，红色方块在哪？取出来放到交接区。' \
   -c '把蓝色方块也拿出来。' \
@@ -108,7 +108,7 @@ python -m ddc.assistant --backend sim --drawers --detector color \
 备选表中的螺丝刀和镊子不在默认 MuJoCo 场景中，因此保持“找、指、递”的动作合同，改用场景已有的红色方块和蓝色圆柱。检测器为真实 `gpt-6.2-sol` VLM，没有触发颜色检测降级。
 
 ```bash
-python -m ddc.assistant --backend sim --detector vlm \
+python -m ddc.assistant --backend sim --perception vlm \
   --record desktop-vlm.mp4 \
   -c '小臂，红色方块在哪？' \
   -c '指给我看红色方块。' \

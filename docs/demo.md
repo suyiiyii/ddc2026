@@ -18,7 +18,7 @@
 
 ```bash
 set -a; . ~/ddc.env; set +a
-python3 -m ddc.assistant --backend real --drawers --confirm-drawer-start --detector color --text
+python3 -m ddc.assistant --backend real --drawers --confirm-drawer-start --perception color --text
 ```
 
 抽屉模式不运行桌面识别和 `park`。若抽屉卡住、夹空或急停，不转去下一格；停下并由操作者检查，故障后人工复位再重启。**备选桌面模式只在移走箱子并重新检查工作区后启用**；不方便移动时，直接讲解仿真。
@@ -54,7 +54,7 @@ python3 -m ddc.assistant --backend real --voice --tts
 默认桌面仍是原来的四色基本体。只有显式传 `--scene tools` 才加载 2026-11-27 视频里的黄柄尖嘴钳、蓝柄斜口剪钳、红／黑电工胶带、白轴焊锡丝、镊子和绿边洞洞板；估计尺寸、误差和现场优先测量项见[尺寸表](sim-dimensions.md)。
 
 ```bash
-python -m ddc.assistant --backend sim --scene tools --detector vlm --record recordings/tools.mp4 \
+python -m ddc.assistant --backend sim --scene tools --perception vlm --record recordings/tools.mp4 \
   -c "找一下黄色尖嘴钳、红色胶带和焊锡丝分别在哪" \
   -c "指一下红色胶带" \
   -c "拿起黄色尖嘴钳递给我" \
@@ -98,7 +98,7 @@ python -m ddc.assistant --backend sim --scene tools --detector vlm --record reco
    - 可选：`ready`（待命）、`park`（让开俯拍视野；默认是全零姿态）
    - 可选动作：`record-path wave --seconds 8`，用 `play wave` 回放
    - 检查：`python3 -m ddc.poses list --backend real`，用 `goto <点位> --backend real` 逐个确认安全
-5. **真机联调（C17）**：先跑 `python3 -m ddc.assistant --backend real --detector color -c "红色的方块在哪？指一下"`（不依赖网络），再换成 VLM 和语音。
+5. **真机联调（C17）**：先跑 `python3 -m ddc.assistant --backend real --perception color -c "红色的方块在哪？指一下"`（不依赖网络），再换成 VLM 和语音。
 
 ## 4. 环境变量
 

@@ -207,7 +207,7 @@ cd "$(mktemp -d "${TMPDIR:-/tmp}/ddc-drawer-demo.XXXXXXXX")"
 uv run --project "$REPO" python -m ddc.sim.drawer_plan write --x-front 0.40 --rows 1
 uv run --project "$REPO" python -m ddc.drawers put r1c2 红色方块
 uv run --project "$REPO" python -m ddc.drawers run r1c2 cycle --backend sim
-uv run --project "$REPO" python -m ddc.assistant --backend sim --detector color --drawers --text
+uv run --project "$REPO" python -m ddc.assistant --backend sim --perception color --drawers --text
 ```
 
 - `cycle` 在同一仿真进程依次开和关，会打印由 MuJoCo 测得的毫米数。`assistant --drawers` 建的是**空抽屉场景**；`put` 仅登记清单，不生成物体。要复现取物与交接，用上面的物理检查脚本。

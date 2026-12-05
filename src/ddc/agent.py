@@ -73,7 +73,9 @@ READONLY = """
 - 物体名字由大模型从检测框里挑选，画面里没有要找的东西时也可能硬挑一个；name_confidence 是名字的置信度（0-1）。低于 0.5 或名字和要找的东西对不上时，说"不太确定"。"""
 
 CONFIDENT = 0.5  # pick refuses an object whose name_confidence is below this until inspect or the user confirms (ColorDetector scores are pixel areas, >1000 in sim)
-RESOLVED_CONFIDENCE = 0.7  # name_confidence of a name that came from resolve (the model picked it for the user's description)
+# name_confidence of a name that came from resolve: the pick prompt gives no confidence, so stay under
+# CONFIDENT and let pick's confirm path (inspect / ask) run; names below it may be overwritten by resolve.
+RESOLVED_CONFIDENCE = 0.4
 LOOK_WAIT_S = 8.0  # look() waits this long for the slow layer to name new objects, then lists them as 命名中
 CLEARANCE_M = 0.06  # place() keeps the object's centre this far from every other object's centre
 GRID_STEP_M = 0.10  # pitch of the 3x3 placing grid on the table
@@ -195,7 +197,7 @@ class Agent:
         return reply
 
     def _handle(self, utterance: str) -> str:
-        self._perceive("utterance")  # the world as it is when the user speaks
+        self._perceive("utterance", fresh=False)  # the world as it is when the user speaks
         system = SYSTEM + (OVERHEAR if self.overhear else "")
         tools = TOOLS
         if self.drawers:
@@ -261,19 +263,25 @@ class Agent:
         self._history = (self._history + [{"role": "user", "content": utterance}, {"role": "assistant", "content": reply}])[-2 * self.history_turns :]
         return reply
 
-    def _perceive(self, why: str) -> None:
-        if self.fast is not None:
-            self.fast.step()
+    def _perceive(self, why: str, fresh: bool = True) -> None:
+        """Run the fast layer; ``fresh=False`` skips it when it ran within its period (console idle loop)."""
+        if self.fast is not None and (self.fast.step() if fresh else self.fast.maybe_step()) is not None:
             self.runlog.event("perceive", after=why, seconds=round(self.fast.seconds, 3), version=self.world.version)
 
     def _view(self):
-        """The overhead view now, for the run log (only read when logging)."""
+        """The overhead view for the run log (only when logging). World mode reuses the fast layer's last
+        frame, no render; otherwise the camera is read and the time counted as log_frames in the summary."""
         if not self.runlog.enabled:
             return None
+        if self.fast is not None:
+            return self.world.frame.rgb if self.world.frame is not None else None
+        t0 = time.monotonic()
         try:
             return self.skills.overhead.read().rgb
         except Exception:  # noqa: BLE001 - a log picture is never worth failing a tool
             return None
+        finally:
+            self.runlog.event("log_frame", seconds=round(time.monotonic() - t0, 3))
 
     def _world_note(self) -> str:
         objs = self.world.objects()
@@ -327,7 +335,8 @@ class Agent:
         frame = found[0].frame if found else None
         return self.world.observe(segs, source=f"detector@{frame.timestamp:.2f}" if frame else "detector", full=full, frame=frame, miss_limit=1)
 
-    def _find(self, target: str) -> tuple[str, Track] | None:
+    def _find(self, target: str) -> tuple[str, Track] | list[str] | None:
+        """(id, object) for an id or a description; a list of ids when a description fits several."""
         k = target.strip().upper()
         if (t := self.world.get(k)) is not None:
             return k, t
@@ -335,7 +344,7 @@ class Agent:
             return None
         if self.fast is not None:
             ids = self._resolve(target)
-            return (ids[0], self.world.get(ids[0])) if ids else None
+            return ids if len(ids) > 1 else (ids[0], self.world.get(ids[0])) if ids else None
         res = self.skills.find(target, park=not self.readonly)
         if res is None:
             return None
@@ -348,7 +357,7 @@ class Agent:
         objs = [t for t in self.world.objects() if t.id != self.world.held]
         q = query.strip()
         hits = [t.id for t in objs if t.name and not t.pending and (t.name in q or q in t.name)]
-        if hits or self.resolver is None:
+        if hits or self.resolver is None:  # several hits ("方块": red and yellow) go back as such, never just the first
             return hits
         w = self.world
         with w.changed:
@@ -359,10 +368,21 @@ class Agent:
         picks = self.resolver.pick(frame.rgb, [Detection(t.name, t.bbox, t.name_confidence, t.mask) for t in cands], q)
         for i, name in picks:
             t = cands[i]
-            if name and (t.pending or not t.name):  # the description named it before the namer did
+            if name and (t.pending or not t.name or t.name_confidence < RESOLVED_CONFIDENCE):  # before (or instead of) the namer
                 w.set_name(t.id, t.rev, name, confidence=RESOLVED_CONFIDENCE, by="resolve")
         self.runlog.event("resolve", query=q, ids=[cands[i].id for i, _ in picks])
         return [cands[i].id for i, _ in picks]
+
+    def _target(self, tool: str, target: str) -> tuple[str, Track] | dict:
+        """The object a tool acts on, or the tool's error answer (unknown, or several fit the description)."""
+        hit = self._find(target)
+        if isinstance(hit, tuple):
+            return hit
+        self._record(tool, target, False)
+        if hit:
+            return {"ok": False, "need_confirm": True, "candidates": [self._describe(t) for k in hit if (t := self.world.get(k))],
+                    "reason": "描述对得上好几个物体：问用户要哪一个，再用编号调用"}
+        return {"ok": False, "error": self._missing(target)}
 
     @staticmethod
     def _missing(target: str) -> str:
@@ -396,20 +416,18 @@ class Agent:
         return out
 
     def _t_point(self, target: str) -> dict:
-        hit = self._find(target)
-        if hit is None:
-            self._record("point", target, False)
-            return {"ok": False, "error": self._missing(target)}
+        hit = self._target("point", target)
+        if isinstance(hit, dict):
+            return hit
         loc = hit[1].located
         ok = self.m.move_to(np.array([*loc.position[:2], loc.top_z + self.skills.ws.hover_clearance]))
         self._record("point", target, ok, loc.position)
         return {"ok": True, "id": hit[0]} if ok else self._failed("找到了但没能移过去")
 
     def _t_inspect(self, target: str) -> dict:
-        hit = self._find(target)
-        if hit is None:
-            self._record("inspect", target, False)
-            return {"ok": False, "error": self._missing(target)}
+        hit = self._target("inspect", target)
+        if isinstance(hit, dict):
+            return hit
         k, seen = hit
         if self.skills.wrist is None:
             return {"ok": False, "error": "没有腕部相机"}
@@ -442,10 +460,9 @@ class Agent:
             return {"ok": False, "error": "没能从抽屉里夹起来"}
         if self.fast is None and not self._full_look:  # place() must know everything on the table to keep clear of it
             self._observe(self.skills.scan(), full=True)
-        hit = self._find(target)
-        if hit is None:
-            self._record("pick", target, False)
-            return {"ok": False, "error": self._missing(target)}
+        hit = self._target("pick", target)
+        if isinstance(hit, dict):
+            return hit
         k, seen = hit
         loc = seen.located
         # The model fills confirmed=true itself: it counts only if we asked in an earlier turn, i.e. the user has answered.

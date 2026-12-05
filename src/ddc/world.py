@@ -160,19 +160,30 @@ class WorldModel:
                 # the arm hiding most of a tool leaves a piece far from its centre.
                 if out[i] is not None or t is None or d > max(ASSOC_M, math.hypot(t.located.length, t.located.width) / 2 + 0.01):
                     continue
-                if t.present or _alike(t, segs[i]):
+                s = segs[i]
+                if t.present or _alike(t, s):
                     out[i] = k
-                    self._update(free.pop(k), segs[i], source, now, moved=d > MOVED_M, hidden=hidden)
+                    free.pop(k)
+                    # Fully in view at its spot but looking different: swapped for another object
+                    # (red tape out, black tape in). Same id, but the old name no longer holds.
+                    if s.name is None and t.present and not _occluded(t, s, hidden) and not _alike(t, s):
+                        t.pending, t.rev = True, t.rev + 1
+                        self._update(t, s, source, now, moved=False, force=True)
+                        self._emit("changed", t, source=source, pending=True)
+                    else:
+                        self._update(t, s, source, now, moved=d > MOVED_M, hidden=hidden)
             for i, s in enumerate(segs):
                 if out[i] is not None:
                     continue
                 # Far from every known object: one that left its spot and looks the same moved here.
-                k = max((k for k, t in free.items() if _alike(t, s)), key=lambda k: _similarity(free[k].appearance, s.appearance), default=None)
+                # Not one the arm hides right now: it is still where it was, a look-alike must not take its id.
+                k = max((k for k, t in free.items() if _alike(t, s) and not (hidden and hidden(t))),
+                        key=lambda k: _similarity(free[k].appearance, s.appearance), default=None)
                 if k is not None and s.name is None:
                     out[i] = k
                     t = free.pop(k)
                     t.pending, t.rev = True, t.rev + 1  # moved by someone else: check the name again
-                    self._update(t, s, source, now, moved=True, far=True)
+                    self._update(t, s, source, now, moved=True, force=True)
                 else:
                     out[i] = self._add(s, source, now)
             if full:
@@ -194,12 +205,12 @@ class WorldModel:
         self._emit("new", t, source=source, pending=t.pending)
         return k
 
-    def _update(self, t: Track, s: Segment, source: str, now: float, moved: bool, far: bool = False,
+    def _update(self, t: Track, s: Segment, source: str, now: float, moved: bool, force: bool = False,
                 hidden: Callable[[Track], bool] | None = None) -> None:
+        """``force``: take the new geometry even if the view looks partial (moved far, swapped)."""
         back = not t.present
         t.present, t.missed, t.last_seen, t.source = True, 0, now, source
-        shrunk = s.area < OCCLUDED * t.area or (s.area < 0.9 * t.area and hidden is not None and hidden(t))
-        if shrunk and not (back or far):
+        if _occluded(t, s, hidden) and not (back or force):
             return  # partly hidden (the arm in front of it): keep the geometry from the full view
         t.located, t.bbox, t.mask, t.area, t.appearance, t.frame_seq = s.located, s.bbox, s.mask, s.area, s.appearance, self.frame_seq
         if s.crop is not None and (t.pending or t.crop is None):
@@ -249,6 +260,11 @@ class WorldModel:
             self._emit("placed", t)
 
 
+def _occluded(t: Track, s: Segment, hidden: Callable[[Track], bool] | None) -> bool:
+    """``s`` is a partial view of ``t``: much smaller, or a bit smaller with something in front."""
+    return s.area < OCCLUDED * t.area or (s.area < 0.9 * t.area and hidden is not None and hidden(t))
+
+
 def _similarity(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.minimum(a, b).sum())
 
@@ -259,10 +275,13 @@ def _alike(t: Track, s: Segment) -> bool:
 
 
 def appearance(rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    """Normalised hue x saturation histogram (12 x 4) of the masked pixels."""
-    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-    h = cv2.calcHist([hsv], [0, 1], mask.astype(np.uint8), [12, 4], [0, 180, 0, 256]).ravel()
-    return h / max(h.sum(), 1.0)
+    """Normalised 14-bin colour histogram of the masked pixels: 12 hue bins for coloured pixels, then
+    dark and light for grey ones. Hue only, no brightness: the arm's shadow must not change it
+    (a 12 x 4 hue x saturation histogram flipped a green block's bins under the arm, 2026-12-05)."""
+    h, s, v = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)[mask.astype(bool)].T.astype(int)
+    colour = (s >= 60) & (v >= 40)
+    hist = np.concatenate([np.bincount(h[colour] * 12 // 180, minlength=12)[:12], [(~colour & (v < 100)).sum(), (~colour & (v >= 100)).sum()]])
+    return hist / max(hist.sum(), 1)
 
 
 def crop(rgb: np.ndarray, mask: np.ndarray, bbox, margin: int = 12) -> np.ndarray:
@@ -355,9 +374,11 @@ class FastPerception:
         self.seconds = self._last - t0
         return ids
 
-    def maybe_step(self) -> None:
+    def maybe_step(self) -> list[str] | None:
+        """``step()`` unless it ran within ``period`` s; None when skipped."""
         if time.monotonic() - self._last >= self.period:
-            self.step()
+            return self.step()
+        return None
 
 
 NAME_PROMPT = """You are the eyes of a robot arm on a workbench. The image is a grid of {n} tiles numbered 1 to {n}.
@@ -421,6 +442,10 @@ class Namer:
         self.calls += 1
         text = self.vlm._ask(mosaic([c for _, _, c in batch]), NAME_PROMPT.format(n=len(batch)))
         names = parse_names(text, len(batch))
+        if not names:  # not an answer (network hiccup, prose): keep them pending, _loop retries
+            from .vlm import VLMError
+
+            raise VLMError(f"namer reply has no names: {text[:200]!r}")
         by = f"namer:{self.vlm.model}"
         for i, (tid, rev, _) in enumerate(batch):
             it = names.get(i)

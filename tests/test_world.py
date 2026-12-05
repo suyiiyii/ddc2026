@@ -19,7 +19,7 @@ NAMES = {"red_block": "红色方块", "blue_cylinder": "蓝色圆柱", "green_bl
 
 
 def seg(x, y, colour=0, area=400):
-    app = np.zeros(48)
+    app = np.zeros(14)
     app[colour] = 1.0
     mask = np.zeros((20, 20), bool)
     mask.flat[:area] = True
@@ -48,6 +48,29 @@ def test_tracking_keeps_ids_moves_adds_and_drops():
     assert w.observe([seg(0.20, 0.20, 9)], "i", full=False) == ["C"]  # carried far by hand: found by appearance
     assert w.get("C").pending and events[-1]["kind"] == "moved"  # and its name is checked again
     assert w.set_name("C", 0, "旧名字") is False  # a name for the object as it was is dropped
+
+
+def test_object_swapped_in_place_is_named_again():
+    w = WorldModel()
+    events = []
+    w.listeners.append(events.append)
+    w.observe([seg(0.30, 0.10, 0)], "f1")
+    w.set_name("A", 0, "红色胶带", confidence=0.95)
+    assert w.observe([seg(0.30, 0.10, 7)], "f2") == ["A"]  # red tape out, black tape in, same spot
+    t = w.get("A")
+    assert t.pending and t.rev == 1 and events[-1]["kind"] == "changed"
+    assert w.set_name("A", 0, "红色胶带") is False  # the old name cannot come back
+    w.set_name("A", 1, "黑色胶带", confidence=0.9)
+    assert w.observe([seg(0.30, 0.10, 7, area=100)], "f3") == ["A"] and not w.get("A").pending  # partly hidden: no false alarm
+
+
+def test_hidden_object_keeps_its_id_from_a_look_alike():
+    w = WorldModel()
+    w.observe([seg(0.30, 0.10, 0)], "f1")
+    w.set_name("A", 0, "黑色螺丝刀", confidence=0.95)
+    assert w.observe([seg(0.10, -0.20, 0)], "f2", hidden=lambda t: True) == ["B"]  # A behind the arm, a twin elsewhere
+    np.testing.assert_allclose(w.get("A").position[:2], (0.30, 0.10))
+    assert w.observe([seg(0.30, 0.10, 0), seg(0.10, -0.20, 0)], "f3") == ["A", "B"]
 
 
 def test_partly_hidden_object_keeps_its_geometry():
@@ -143,6 +166,21 @@ def test_namer_names_only_pending_objects_in_one_call(fast):
     assert len(vlm.calls) == 1
 
 
+def test_unparsable_namer_reply_keeps_objects_pending(fast):
+    from ddc.vlm import VLMError
+
+    w, fp = fast
+    fp.step()
+
+    class Hiccup(FakeNamer):
+        def _ask(self, rgb, prompt):
+            return "sorry, network hiccup"
+
+    with pytest.raises(VLMError):
+        Namer(w, Hiccup([])).name_batch([(t.id, t.rev, t.crop) for t in w.pending()])
+    assert len(w.pending()) == 4 and all(t.name == "" for t in w.objects())  # Namer._loop retries them
+
+
 def name_from_truth(world, w):
     for t in w.pending():
         truth = min(BODIES, key=lambda b: np.linalg.norm(world.object_pose(b)[:2, 3] - t.position[:2]))
@@ -211,11 +249,34 @@ def test_unmatched_description_is_resolved_once_and_written_back(world, world_ag
 
     r = Resolver(blue)
     agent = world_agent(Script(), resolver=r)
+    cyl = next(t for t in agent.world.objects() if t.name == "蓝色圆柱")
+    cyl.pending, cyl.rev = True, cyl.rev + 1  # the namer has not got to it yet
     res = agent.run_tool("look", {"query": "圆的那个"})
     assert r.queries == ["圆的那个"] and [o["name"] for o in res["objects"]] == ["蓝色圆柱"]
     assert agent.run_tool("look", {"query": "红色方块"})["objects"][0]["name"] == "红色方块"  # a name match needs no call
     assert r.queries == ["圆的那个"]
     assert agent.run_tool("point", {"target": "圆的那个"})["ok"] and len(r.queries) == 2
+    blue_id = res["objects"][0]["id"]
+    assert agent.world.get(blue_id).name_confidence < 0.5  # the pick prompt gives no confidence: stay under the gate
+    assert agent.run_tool("pick", {"target": "圆的那个"})["need_confirm"]
+
+
+def test_description_fitting_several_objects_asks_which(world, world_agent):
+    agent = world_agent(Script())  # resolve must not be called: the names already say there are two
+    q0 = world.arm.joint_angles().copy()
+    res = agent.run_tool("pick", {"target": "方块"})
+    assert res["need_confirm"] and not res["ok"]
+    assert sorted(c["name"] for c in res["candidates"]) == ["红色方块", "绿色长方块", "黄色方块"]
+    np.testing.assert_allclose(world.arm.joint_angles(), q0)  # did not move
+    assert len(agent.run_tool("look", {"query": "方块"})["objects"]) == 3
+
+
+def test_resolve_overwrites_a_name_nobody_was_sure_of(world, world_agent):
+    agent = world_agent(Script(), resolver=Resolver(lambda dets: [(0, "电烙铁")]))
+    t = agent.world.objects()[0]
+    agent.world.set_name(t.id, t.rev, "没认出的物体", confidence=0.0)
+    assert agent.run_tool("look", {"query": "烙铁"})["objects"][0]["id"] == t.id
+    assert agent.world.get(t.id).name == "电烙铁"
 
 
 def test_hand_over_then_place_keeps_the_world_model_true(world, world_agent):
@@ -249,6 +310,7 @@ def test_run_log_files_and_trace(world, world_agent, tmp_path, capsys):
     rl = RunLog(tmp_path / "run")
     s = Script({"content": "看看", "tool_calls": [call("look")]}, {"content": "有四样。"})
     agent = world_agent(s, runlog=rl)
+    agent.fast.period = 0  # the fixture just ran the fast layer; this utterance must run it again
     agent.world.tracks["A"].pending, agent.world.tracks["A"].rev = True, 1  # one still being named
     namer = Namer(agent.world, FakeNamer(["新名字"], delay=1.5)).start()
     agent.handle("桌上有什么")

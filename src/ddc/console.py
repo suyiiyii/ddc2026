@@ -322,7 +322,7 @@ document.getElementById('resume').onclick=()=>fetch(q('/api/resume'),{method:'PO
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", choices=["sim", "real", "ros-readonly"], default="sim")
-    ap.add_argument("--perception", "--detector", dest="perception", choices=["world", "color", "vlm", "yoloe", "hybrid"],
+    ap.add_argument("--perception", choices=["world", "color", "vlm", "yoloe", "hybrid"],
                     help="world (sim default: world model) | color | vlm (board default) | yoloe | hybrid")
     ap.add_argument("--scene", choices=["default", "tools", "real"], default="default")
     ap.add_argument("--host", default="127.0.0.1")

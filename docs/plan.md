@@ -75,7 +75,7 @@ Agent / 识别 / 坐标换算 / 手眼标定        ← 只写一份
 ### C. 现场（12-05）
 15. 逐个验设备：`python3 -m ddc.selfcheck`（臂、夹爪、两台相机、声卡、标定文件、大模型）
 16. 固定底座 → 两次手眼标定（`ddc.calibrate`）→ 录交接位和格位示教点（`ddc.poses`）
-17. 先用 `--backend real --detector color` 离线跑"找 → 指"，再接视觉大模型、语音，最后加抓取。逐步命令见 [demo.md](demo.md) 第 3 节
+17. 先用 `--backend real --perception color` 离线跑"找 → 指"，再接视觉大模型、语音，最后加抓取。逐步命令见 [demo.md](demo.md) 第 3 节
 
 ## 6. 机器与存储
 

@@ -11,7 +11,7 @@
 
 E-stop while the arm moves: say "停" (with --voice), or Ctrl+C. Say or type "恢复" to move again.
 
---perception (alias --detector): world = 世界模型 (MuJoCo segmentation fast layer + background naming,
+--perception: world = 世界模型 (MuJoCo segmentation fast layer + background naming,
 sim only for now); color / vlm / yoloe / hybrid = the detector looks on demand when the Agent asks.
 Every run logs to runs/<time>/ (see ddc.runlog; replay with ``python -m ddc.trace runs/<time>``).
 
@@ -216,7 +216,7 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", choices=["sim", "real", "ros-readonly"], default="sim")
-    ap.add_argument("--perception", "--detector", dest="perception", choices=PERCEPTIONS,
+    ap.add_argument("--perception", choices=PERCEPTIONS,
                     help="world (sim default: world model) | color | vlm (board default) | yoloe | hybrid")
     ap.add_argument("--scene", choices=["default", "tools", "real"], default="default", help="sim tabletop: default blocks, detailed 2026-11-27 tools, or real-object meshes")
     ap.add_argument("-c", "--command", action="append", default=[], help="utterance to run (repeatable)")

@@ -1,7 +1,7 @@
 # 仿真真实物品场景（`--scene real`）
 
 ```bash
-uv run python -m ddc.assistant --backend sim --scene real --detector vlm -c "把红色电工胶带递给我"
+uv run python -m ddc.assistant --backend sim --scene real --perception vlm -c "把红色电工胶带递给我"
 ```
 
 `default`（色块）和 `tools`（primitive 拼的 11-27 工具）不变。`real` 放 9 件物品，外观用网上的真实模型或自建网格，碰撞用凸分解或沿用 `tools` 的 primitive 代理（geom group 3，相机看不到）。素材、许可和修改见 `assets/sim/real/<物品>/SOURCE.md`，合计约 3.7 MB。
