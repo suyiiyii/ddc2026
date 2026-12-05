@@ -49,6 +49,24 @@ python -m ddc.trace runs/20261205-203956          # 每句话和耗时汇总
 python -m ddc.trace runs/20261205-203956 u002     # 这句话的完整时间线
 ```
 
+## 量子算力（数耀量生 metis）
+
+用在跨对话声纹归并，说明见 [docs/quantum-usage.md](docs/quantum-usage.md)。客户端在 `ddc.qubo`：`metis()` 只用 SA（`qubo.solve(..., "metis")` 和对照表走这里，不扣额度）；CIM 会扣团队额度，只能显式调用 `submit(M, "cim")`，例如下面的 `--submit cim`。凭据只从环境变量读，仓库里没有：
+
+| 变量 | 含义 |
+|---|---|
+| `METIS_API_KEY` | 必填。metis 控制台「API 密钥」页新建的团队密钥；不设时 `qubo.solve(..., "metis")` 自动改用经典解，原因写「metis 未接入」 |
+| `METIS_BASE_URL` | 可选，默认 `https://metis.quantsparkle.cn` |
+
+```bash
+uv run python scripts/metis_voice.py               # 离线复现：核对已记录的 CIM 任务，不联网
+export METIS_API_KEY=...                           # 下面两条会真的调用平台
+uv run python scripts/metis_voice.py --submit sa   # 同一道题交给 metis SA
+uv run python scripts/metis_voice.py --submit cim  # 交给 CIM Fast，扣 10 次采样
+```
+
+测试不会碰真平台：`tests/conftest.py` 在每个测试前清掉 `METIS_API_KEY` 和 `METIS_BASE_URL`。
+
 ## 许可证
 
 AGPL-3.0-only，见 `LICENSE`（选它是因为快层用的 YOLOE 权重和导出代码来自 Ultralytics，是 AGPL-3.0）。第三方组件和素材各自的许可证见 `THIRD_PARTY.md`：模型权重不随仓库分发，由脚本从官方来源获取。

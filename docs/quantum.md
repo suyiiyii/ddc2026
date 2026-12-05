@@ -1,6 +1,6 @@
 # 量子算力（数耀量生 Metis）：赛前草稿
 
-> 状态：赛前草稿（2026-12-03，按 SU-455 评审修订）。兑换码要到比赛开始才发，**Metis 还没接入**：下面所有结果都来自经典求解器，Metis 的截图位置先留空。代码在 `src/ddc/qubo/`，对照表由 `uv run python -m ddc.qubo.compare` 生成，测试是 `uv run pytest tests/test_qubo.py`。
+> 状态：赛前草稿，写于拿到兑换码之前。**2026-12-06 已真实调用 metis**（CIM Fast，真实声纹 400 变量），提交用的说明和结果见 [quantum-usage.md](quantum-usage.md)。本文下面的「Metis 还没接入」、第四节接入清单、第五节未定事项都是赛前状态，以 quantum-usage.md 为准。合成数据对照表由 `uv run python -m ddc.qubo.compare` 生成，测试是 `uv run pytest tests/test_qubo.py`。
 
 ## 一、《量子计算使用说明》草稿
 
