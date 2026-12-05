@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlparse
 
 import cv2
 
-FRAME_PERIOD = 3.0  # s between preview renders while the arm moves (one sim render costs ~1.1 s on the X5 CPU)
+FRAME_PERIOD = 1 / float(os.environ.get("DDC_CONSOLE_FPS", "10"))  # preview refresh; set DDC_CONSOLE_FPS=0.3 on slow boards (a sim render costs ~1.1 s on the X5 CPU)
 
 
 class Console:
@@ -39,6 +39,7 @@ class Console:
         self._last_frame = 0.0
         self._world = None
         self._preview: dict = {}
+        self._anchor = None  # (wall, sim) time pair for _pace
         self._annotated = None  # the skills.last_view already drawn into frames["detect"]
         self.ready = threading.Event()
 
@@ -68,6 +69,16 @@ class Console:
             ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 70])
             if ok:
                 self.frames[name] = jpg.tobytes()
+
+    def _pace(self) -> None:
+        """Hold the sim to wall-clock speed. After an idle gap (LLM thinking) re-anchor instead of catching up."""
+        now, t = time.monotonic(), self._world.data.time
+        if self._anchor is None or (now - self._anchor[0]) - (t - self._anchor[1]) > 0.1:
+            self._anchor = (now, t)
+            return
+        ahead = (t - self._anchor[1]) - (now - self._anchor[0])
+        if ahead > 0.005:
+            time.sleep(ahead)
 
     def _annotate(self, tool: str) -> None:
         """Draw the last find/look detections (mask outline, box, look id and score) into frames["detect"]."""
@@ -100,13 +111,14 @@ class Console:
         if world is not None:  # sim: refresh the preview while the arm moves
             import mujoco
 
-            self._preview = {n: mujoco.Renderer(world.model, 240, 426) for n in ("overhead", "wrist")}
+            self._preview = {n: mujoco.Renderer(world.model, 360, 640) for n in ("overhead", "wrist")}
+            world.add_step_hook(self._pace)  # before _grab: play motions at real speed so the preview is smooth
             world.add_step_hook(self._grab)
         self._grab(force=True)
         self.ready.set()
         while True:
             try:
-                text = self.inbox.get(timeout=1.0)
+                text = self.inbox.get(timeout=FRAME_PERIOD)
             except queue.Empty:
                 self._grab(force=True)  # idle: keep the views current (cheap at this rate)
                 continue
@@ -258,10 +270,11 @@ async function poll(){try{const ev=await (await fetch(q('/api/events?after='+aft
  if(s.readonly){document.getElementById('overhead-label').textContent='腕部相机（实时，只读模式下当桌面相机用）';
   for(const id of ['estop','resume'])document.getElementById(id).hidden=true;document.getElementById('ronote').hidden=false}
  document.getElementById('objs').textContent=s.objects&&s.objects.length?'物品清单：'+s.objects.map(o=>o.id+' '+o.position_m.join(',')).join('　'):'';
- for(const n of ['overhead','wrist','detect'])document.getElementById(n).src=q('/api/frame/'+n+'.jpg?'+Date.now());
+ document.getElementById('detect').src=q('/api/frame/detect.jpg?'+Date.now());
 }catch(e){document.getElementById('status').textContent='连接断开'}}
 for(const n of ['overhead','wrist','detect']){const i=document.getElementById(n);i.onerror=()=>{i.parentElement.hidden=true};i.onload=()=>{i.parentElement.hidden=false}}
 setInterval(poll,700);poll();
+for(const n of ['overhead','wrist']){const el=document.getElementById(n);el.onload=el.onerror=()=>setTimeout(()=>el.src=q('/api/frame/'+n+'.jpg?'+Date.now()),100);el.src=q('/api/frame/'+n+'.jpg?'+Date.now())}
 document.getElementById('f').onsubmit=async ev=>{ev.preventDefault();const i=document.getElementById('t');const text=i.value.trim();if(!text)return;
  const r=await (await fetch(q('/api/say'),{method:'POST',headers:H,body:JSON.stringify({text})})).json();if(r.ok)i.value='';else line('bad',r.error)};
 document.getElementById('estop').onclick=()=>fetch(q('/api/estop'),{method:'POST',headers:H});
