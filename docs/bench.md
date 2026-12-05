@@ -102,3 +102,41 @@ python scripts/bench_matrix.py --report bench/results/matrix-<时间>           
 dev54（48 核、无 GPU）是共享构建机，只用 `/root/dev/ddc-bench/`：`ddc2026/`（从 MBA rsync，不带 `.venv` / `runs`），`models/`（YOLOE ONNX，sha256 校验），`.venv`（Python 3.10：`uv python install 3.10`，装在该目录下，`uv pip install -e './ddc2026[sim]'`，阿里云源）。渲染用 `MUJOCO_GL=egl`（Mesa llvmpipe；osmesa 没装）。密钥只在运行时：该目录下 chmod 600 的 env 文件，跑完删掉。
 
 `user` 区域按 main `01a37e5` 的 Agent 常量换算；用户区的定义改了要同步改 `REGIONS`。
+
+## 对照结果
+
+2026-12-06 凌晨，三台机器（dev54 / 7840h / sumini-m4）分着跑，结果 JSON 在 MBA `~/code/ddc2026/bench/results/matrix-20261206-{r1-models,r2-fast,r3-closeup}/`（`--report` 可重算）。共约 1600 次模型调用。每格是「成功句次 / 总句次」。
+
+### 第一轮：对话模型 × 视觉模型（main `705a348`，各 1 次）
+
+网关 `/models` 只有 6 个模型、不给单价；`glm-5.3` 不收图（400），其余都能看图、都能调工具。后 4 个场景只跑了前 3 名（为第二轮腾时间）。
+
+排名 | 对话 + 命名/解析 | 总成功 | 每句 s | 轮数 | 备注
+---|---|---|---|---|---
+1 | deepseek-v4-flash + qwen3.8-flash | 10/28 | 16.5 | 3.4 |
+2 | deepseek-v4-flash + qwen4-max（现状） | 9/28 | 16.2 | 3.3 |
+3 | deepseek-v4-pro + qwen4-max | 9/28 | 18.0 | 2.8 | 轮数最少
+4 | qwen4-max + qwen4-max | 4/16 | 23.9 | 2.9 | 只跑了前 4 个场景
+5 | glm-5.3 + qwen4-max | 4/16 | 29.5 | 3.2 | 同上
+6 | deepseek-v4-flash + glm-5.3-flash | 4/16 | 54.3 | 4.8 | 9 次视觉调用超时
+
+差距都在 1 句以内：模型不是主要瓶颈。`clutter-2` / `clutter-7` / `irregular-clutter-2` 所有组合都是 0。注意：这一轮 dev54 上的乱桌是 Linux 重新落定的布局（见上文「乱桌布局」，修正前），seed 7 和仓库布局不同，组合之间仍可比。
+
+### 第二轮：快层 `DDC_FAST`（main `a5f2f55`，deepseek-v4-pro + qwen4-max，各 2 次）
+
+方案 | 总成功 | real-owner | irregular-real | clutter-2 | clutter-7 | world-real | 每句 s
+---|---|---|---|---|---|---|---
+yoloe | 15/38 | 6/12 | 4/8 | 1/6 | 0/6 | 4/6 | 17.4
+geometry | 12/38 | 2/12 | 6/8 | 0/6 | 0/6 | 4/6 | 19.7
+
+两次重复几乎逐句一致。geometry 两次都拿到了剪刀（yoloe 两次都没有），但 real-owner 第 2 句黑胶带、第 5 句两卷胶带都没进用户区。两者都拿不到 real 场景的尖嘴钳，开发板都认成「黑色包装盒」后放在区外。
+
+### 第三轮：抓前近景复检 / 腕部全局视角（main `bfe9212`，yoloe，各 2 次）
+
+方案 | 总成功 | real-owner | irregular-real | clutter-2 | clutter-7 | world-real | 每句 s
+---|---|---|---|---|---|---|---
+`DDC_CLOSEUP=off` | 18/38 | 7/12 | 6/8 | 1/6 | 0/6 | 4/6 | 24.7
+`DDC_CLOSEUP=on`（默认） | 17/38 | 6/12 | 4/8 | 3/6 | 0/6 | 4/6 | 25.2
+`DDC_OVERVIEW=wrist` | 7/38 | 2/12 | 4/8 | 0/6 | 0/6 | 1/6 | 22.8
+
+复检开 / 关打平（乱桌 clutter-2 上复检好 2 句，irregular-real 上差 2 句）；腕部当全局视角明显更差。这一轮网关 429 由传输层重试吸收（29 次，每次按 Retry-After 等约 60 s），所以每句耗时整体偏高、方案间耗时不可比。
