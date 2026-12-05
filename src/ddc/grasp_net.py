@@ -10,11 +10,11 @@ through ``planning.plan_grasp``'s width / finger-spot / covered / reach checks.
 
 Planning uses it only with ``DDC_GRASP_NET`` set (a model file in models/ or a path): the
 Jacquard depth network on a top-down depth view rendered from the points planning already has,
-re-ranking the geometric candidates near the object's middle. Off by default because it did not beat
-geometry in the sim (``scripts/grasp_net_eval.py``, 2026-12-06, 133 direct grasps each): geometry 62;
-re-ranking every candidate 64 lifted but held tape rings by the wall, so placing them missed (bench
-real-owner 3/6 -> 0/6); re-ranking near the middle only 60. Overhead RGB-D view about the same, wrist
-view no better and 2-3 s slower, Grasp-Anything's RGB weights worse (alone 17 of 64), oblique crop worst.
+re-ranking the geometric candidates near the object's middle. Off by default: no variant beat
+geometry in the sim without hurting tapes or regular objects (docs/grasp-net.md, 132 direct grasps
+each after the angle-decode fix): geometry 62 (irregular 20 of 69); re-ranking near the middle 57-59;
+re-ranking every candidate 60-62 but tape rings held by the wall (placing them missed: bench
+real-owner 3/6 -> 0/6); network grips only: irregular 26 (+12 / -6) but regular 42 -> 31.
 No model file or an error: None, planning is geometry only (logged once).
 
 Models: ``scripts/fetch_grasp_net_onnx.sh`` (exported from the official weights; not in git).
