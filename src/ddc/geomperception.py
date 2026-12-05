@@ -39,8 +39,7 @@ from .occupancy import ELEVATED_M, HeightMap, above, arm_line, base_xyz, fit_pla
 from .world import APPEARANCE_SAME, Segment, Track, YoloeFastPerception, _hidden, _similarity, appearance, segment_of
 
 MIN_OBJECT_M2 = 1.5e-4  # a standing region smaller than 1.5 cm² is noise (a depth speck, a cable edge)...
-SMALL_OBJECT_M2 = 0.3e-4  # ...unless it is 0.3 cm² or more and tall (TALL_M) or on a YOLOE mask (a screw, a pin)
-TALL_M = 0.015
+SMALL_OBJECT_M2 = 0.3e-4  # ...unless it is 0.3 cm² or more and a YOLOE mask is about it (a screw, a nut)
 MIN_CHANGED = 8  # changed cells (after a 3 x 3 erosion: single-cell flicker at edges is not a change)
 FULL_EVERY_S = 10.0  # a full pass at least this often, changed or not
 GAP_FILL_PX = 6  # depth holes inside / beside an object (edges, sensor blobs) join it up to this far
@@ -155,10 +154,10 @@ class GeometryFastPerception(YoloeFastPerception):
             m = lab[sl] == i
             up = m & standing[sl]
             m2 = self._m2(frame.depth_m[sl][m], frame)
-            # small: kept when tall, or when a YOLOE mask is about it (most of the mask's standing part lies here,
-            # not a thin tool's tip cut off from its body)
-            if m2 < MIN_OBJECT_M2 and not (m2 >= SMALL_OBJECT_M2 and (np.nanpercentile(hmap[sl][up], 80) >= TALL_M
-                                                                    or any((Y[sl] & up).sum() >= SEED_SHARE * max(ups, 1) for Y, ups in yolo))):
+            # small: kept when a YOLOE mask is about it (most of the mask's standing part lies here, not a thin
+            # tool's tip cut off from its body). Height alone does not do: slivers of a tall mug's rim, cut off by
+            # depth holes, stand 8 cm tall too (clutter seed 2).
+            if m2 < MIN_OBJECT_M2 and not (m2 >= SMALL_OBJECT_M2 and any((Y[sl] & up).sum() >= SEED_SHARE * max(ups, 1) for Y, ups in yolo)):
                 continue
             cell = np.full(m.shape, -1)
             cell[up] = self.map.index(xyz[sl][up][:, :2])
@@ -173,7 +172,7 @@ class GeometryFastPerception(YoloeFastPerception):
                 ys = Y[sl] & m
                 if (ys & up).sum() >= max(self.min_area, SEED_SHARE * ups) and (ys & taken).sum() < 0.5 * ys.sum():
                     seeds.append((None, ys & ~taken))
-            for piece in (self._split(frame.rgb[sl], hmap[sl], m, seeds) if len(seeds) >= 2 else [m]):
+            for piece in (self._split(frame.rgb[sl], hmap[sl], m, seeds, frame.depth_m[sl], frame) if len(seeds) >= 2 else [m]):
                 full = np.zeros((H, W), bool)
                 full[sl] = piece
                 regions.append(full)
@@ -206,10 +205,12 @@ class GeometryFastPerception(YoloeFastPerception):
         """m² that depth readings ``d`` cover (holes count nothing)."""
         return float(np.sum(d * d) / (frame.intrinsics.fx * frame.intrinsics.fy))
 
-    def _split(self, rgb: np.ndarray, hmap: np.ndarray, m: np.ndarray, seeds: list[tuple[str | None, np.ndarray]]) -> list[np.ndarray]:
+    def _split(self, rgb: np.ndarray, hmap: np.ndarray, m: np.ndarray, seeds: list[tuple[str | None, np.ndarray]],
+               depth: np.ndarray, frame) -> list[np.ndarray]:
         """One standing region holding several seeds (known objects' footprints, YOLOE masks): watershed on height
         (mm) from them, so the cut runs along the valley or step between them; then neighbouring pieces are
-        joined unless they are two things (``_two``). Two known objects stay two unless the smaller was born
+        joined unless they are two things: a valley, a step, a neck, else a colour difference; a piece below
+        ``MIN_OBJECT_M2`` always joins. Two known objects stay two unless the smaller was born
         next to unknown pixels, looks the same and no valley separates them: then it was a piece (``absorbed``)."""
         img = np.clip(np.nan_to_num(hmap) * 1000, 0, 255).astype(np.uint8)
         markers = np.where(m, 0, 1).astype(np.int32)  # 1: outside the region
@@ -233,7 +234,11 @@ class GeometryFastPerception(YoloeFastPerception):
                 bh = float(np.median(bh[~np.isnan(bh)])) if (~np.isnan(bh)).any() else 0.0
                 valley = bh <= min(top, topq) - VALLEY_M
                 alike = _similarity(app, appq) >= APPEARANCE_SAME
-                if ka is not None and kb is not None:  # two known objects: only a piece born at unknown pixels joins
+                if self._m2(depth[p], frame) < MIN_OBJECT_M2:  # too small to be an object of its own (a label, a rim)
+                    join = True
+                    if ka is not None and kb is not None:
+                        self.absorbed.add(ka)
+                elif ka is not None and kb is not None:  # two known objects: only a piece born at unknown pixels joins
                     join = ka in self.partial and alike and not valley
                     if join:
                         self.absorbed.add(ka)
