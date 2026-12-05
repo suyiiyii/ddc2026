@@ -126,5 +126,6 @@ def test_default_source_runs_the_model(feas, monkeypatch):
     pts = bar(0.30, 0.0, 0.02, 0.08)
     h = gn.candidate_source(pts, {"B": bar(0.30, 0.08, 0.03, 0.03, z=0.04)})
     assert isinstance(h, gn.Hint) and h.view.maps[0].shape == (gn.N, gn.N)
+    assert h.grid and not h.seeds  # re-ranks geometry's own candidates (the evaluated default)
     plan = plan_grasp(pts, {}, feas, 2)
     assert isinstance(plan, list) and plan[0].width < 0.035  # across the 2 cm bar, maybe at a slant

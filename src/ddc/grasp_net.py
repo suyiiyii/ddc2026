@@ -4,10 +4,16 @@ The network sees a 224 x 224 image and gives, per pixel, a grasp quality (0..1),
 (as cos 2a / sin 2a: a parallel gripper is the same turned 180 degrees) and the jaw opening. We feed
 it a *virtual top-down view*: the RGB-D points (overhead camera, or the wrist camera) re-projected
 orthographically onto the table around the object, the highest point per cell, so a pixel is a fixed
-size on the table and the angle is a yaw. Its peaks inside the object become extra grip candidates
-and its quality re-ranks the geometric ones (``Hint``); every candidate still goes through
-``planning.plan_grasp``'s width / finger-spot / covered / reach checks. No model file, no RGB-D
-view, or an error: ``candidate_source`` returns None and planning is geometry only (logged once).
+size on the table and the angle is a yaw. Its peaks inside the object can become extra grip
+candidates and its quality re-ranks the geometric ones (``Hint``); every candidate still goes
+through ``planning.plan_grasp``'s width / finger-spot / covered / reach checks.
+
+Planning's default (``candidate_source``): the Jacquard depth network on a top-down depth view
+rendered from the points planning already has, re-ranking the geometric candidates. Chosen by
+``scripts/grasp_net_eval.py`` (2026-12-06, 128 direct grasps in the sim): geometry 61, this 63
+(irregular tools 20 -> 23 of 67); the overhead RGB-D view did the same (62), the wrist view no
+better and 2-3 s slower, Grasp-Anything's RGB weights worse (alone 17 of 64), the oblique crop worst.
+No model file or an error: None, planning is geometry only (logged once).
 
 Models: ``scripts/fetch_grasp_net_onnx.sh`` (exported from the official weights; not in git).
 """
@@ -29,7 +35,7 @@ log = logging.getLogger(__name__)
 N = 224  # network input / output size
 WIDTH_SCALE = N / 2  # training labels: opening in pixels clipped to N/2, divided by N/2
 MODELS = Path(__file__).resolve().parents[2] / "models"
-DEFAULT_MODEL = "jacquard-grconvnet3-d.onnx"
+DEFAULT_MODEL = "jacquard-grconvnet3-d.onnx"  # depth only: the view is rendered from points
 VIEW_FILL = 0.5  # the object spans this share of the view (Jacquard / Grasp-Anything objects fill about half)
 VIEW_MIN_M, VIEW_MAX_M = 0.10, 0.30
 NET_WEIGHT = 2.0  # combined score = geometric score - NET_WEIGHT * quality (geometric: ~1 per 2 cm off the centroid)
@@ -216,13 +222,15 @@ def model() -> GraspNet | None:
             if name == "off":
                 raise FileNotFoundError("DDC_GRASP_NET=off")
             _net = GraspNet(path)
+            if _net.channels != 1:
+                raise ValueError(f"{path.name} wants RGB; planning's view is depth only")
         except Exception as e:  # no model / no onnxruntime: geometry only
-            _failed = True
+            _net, _failed = None, True
             log.warning("grasp net unavailable (%s): grip candidates from geometry only", e)
     return _net
 
 
-def candidate_source(pts: np.ndarray, others: dict[str, np.ndarray], use: str = "merge") -> Hint | None:
+def candidate_source(pts: np.ndarray, others: dict[str, np.ndarray], use: str = "rescore") -> Hint | None:
     """Planning's default: a depth-only virtual top-down view rendered from the object's and its
     neighbours' base-frame points (what ``plan_grasp`` gets; the table is height 0)."""
     net = model()

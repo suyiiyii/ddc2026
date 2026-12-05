@@ -354,4 +354,6 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
     return Failure("no_spot", {"why": last.reason} if last else {})
 
 
-candidate_source = None  # (pts, others) -> grasp_net.Hint | None; None = geometry only
+from . import grasp_net  # noqa: E402
+
+candidate_source = grasp_net.candidate_source  # the grasp network re-ranks by default; None without its model (DDC_GRASP_NET=off)

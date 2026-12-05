@@ -61,6 +61,10 @@ SCRIPTS_ALLOWED = {
     "clutter_execute.py": {"mujoco"},
     "clutter_trials.py": {"mujoco"},
     "tool_grasp_trace.py": {"mujoco"},
+    # Grasp-network comparison: ground-truth masks so every variant sees the same objects, turns objects for the
+    # scene variants, restores the physics state between trials, judges the lift on true poses; the wrist view's
+    # extrinsics are the camera's true pose (a perfect hand-eye result). The planning code it calls sees none of it.
+    "grasp_net_eval.py": {SIM, "mujoco", "object_pose", "read_segmented", "true_pose"},
     "tool_grasp_web.py": {"mujoco"},
     # Tidy-desk QUBO demo: clutter layout from the scene generator, overlay drawn with the true camera pose.
     "arrange_demo.py": {"ddc.sim", "true_pose"},
