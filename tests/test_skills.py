@@ -155,3 +155,12 @@ def test_descent_ends_slowly_and_the_wrist_stays_locked_while_carrying(world, sk
     assert len(free) == 2 and skills.feas.yaws(xy, 0.3, j6=0.0) == [pytest.approx(0.3)]
     held = skills.feas.top_down(xy, 0.05, 0.3, j6=0.0)
     assert held.yaw == pytest.approx(0.3)
+
+
+def test_grasp_gives_up_when_the_fingers_hit_something_above_the_slow_part(world, skills, monkeypatch):
+    loc = skills.find("red").located
+    calls = []
+    move_j = world.arm.move_j
+    monkeypatch.setattr(world.arm, "move_j", lambda q, **kw: (calls.append(q), len(calls) != 2 and move_j(q, **kw))[1])  # 2nd = to near
+    assert not grasp(skills, loc)
+    assert len(calls) == 2 and not skills.holding  # never pushed on down to the grip depth

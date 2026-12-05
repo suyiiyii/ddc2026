@@ -14,9 +14,10 @@ E-stop while the arm moves: say "停" (with --voice), or Ctrl+C. Say or type "�
 
 --perception: world = 世界模型 (YOLOE fast layer + background naming); color / vlm / yoloe / hybrid = the
 detector looks on demand when the Agent asks.
---overview (env DDC_OVERVIEW, default wrist): which camera the world model's global view comes from. wrist =
-the arm's wrist camera from the taught "scan" pose at the start of every utterance (until the overhead 335's
-mount arrives); overhead = the fixed overhead camera with the arm parked out of its view.
+--overview (env DDC_OVERVIEW): which camera the world model's global view comes from. wrist = the arm's wrist
+camera from the taught "scan" pose at the start of every utterance, the real rig's stopgap until the overhead
+335's mount arrives (default on the real / ros backends); overhead = the fixed overhead camera with the arm
+parked out of its view (default on sim). DDC_CLOSEUP=on|off (default on): the close-up look before each grasp.
 Every run logs to runs/<time>/ (see ddc.runlog; replay with ``python -m ddc.trace runs/<time>``).
 
 Env: DDC_LLM_* / DDC_VLM_* (LLM + vision), DDC_NAMER_MODEL (slow-layer model, default qwen4-max),
@@ -164,14 +165,19 @@ class FallbackDetector:
 
 def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, runlog: RunLog | None = None,
                 overview: str | None = None) -> Agent:
-    """``perception``: one of PERCEPTIONS. ``overview``: one of OVERVIEWS (default env DDC_OVERVIEW, else wrist);
-    wrist applies to the world model on an arm that may move (not read-only, not drawer mode).
-    Model calls go through ``runlog`` (llm.jsonl), tagged by purpose."""
-    overview = overview or os.environ.get("DDC_OVERVIEW", "wrist")
+    """``perception``: one of PERCEPTIONS. ``overview``: one of OVERVIEWS (else env DDC_OVERVIEW, else overhead on
+    sim and wrist on the hardware backends: 主人 2026-12-06「我们还是会用 335 看全局，…现在是让臂上的摄像头去看一下」,
+    a stopgap for the real rig until the overhead mount arrives); wrist applies to the world model on an arm that
+    may move (not read-only, not drawer mode). Model calls go through ``runlog`` (llm.jsonl), tagged by purpose."""
+    overview = overview or os.environ.get("DDC_OVERVIEW") or ("overhead" if rig.backend == "sim" else "wrist")
     if overview not in OVERVIEWS:
         raise ValueError(f"overview must be one of {OVERVIEWS}, got {overview!r}")
-    scan = (perception == "world" and overview == "wrist" and "wrist" in rig.cameras and drawer_routines is None
-            and rig.backend != "ros-readonly")
+    close_up = os.environ.get("DDC_CLOSEUP", "on")
+    if close_up not in ("on", "off"):
+        raise ValueError(f"DDC_CLOSEUP must be on or off, got {close_up!r}")
+    wrist_cam = rig.cameras.get("wrist")
+    moving = rig.backend != "ros-readonly"
+    scan = perception == "world" and overview == "wrist" and wrist_cam is not None and drawer_routines is None and moving
     rl = runlog or RunLog()
     if perception in ("world", "vlm", "hybrid"):
         from .vlm import VLMDetector
@@ -194,10 +200,16 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
         det = ColorDetector()
     if arm_poses is None:
         arm_poses = poses.load(include_sim_handover=rig.backend == "sim")
-    # The global view: the overhead camera, or (scan) the wrist camera with its pose from the flange on every frame.
-    view, T_view = (rig.cameras["wrist"], rig.T_base_wrist()) if scan else (rig.cameras["overhead"], rig.T_base_overhead())
-    T_wrist = rig.T_base_wrist() if perception == "world" and "wrist" in rig.cameras and rig.backend != "ros-readonly" else None
-    skills = Skills(rig.arm, view, T_view, det, wrist=rig.cameras.get("wrist"), poses=arm_poses, T_base_wrist=T_wrist)
+    if scan and "scan" not in arm_poses:
+        raise SystemExit(f"{poses.DEFAULT_PATH} 缺少示教点 scan（腕部相机当全局时每句话先到这里看桌面）：先在真机上示教"
+                         "（python -m ddc.poses record scan），或用 --overview overhead")
+    # The global view: the overhead camera, or the wrist camera (scan; or a rig with no overhead camera, the ros ones),
+    # its pose from the flange on every frame (Rig.T_base_wrist).
+    wrist_global = wrist_cam is not None and (scan or "overhead" not in rig.cameras)
+    T_wrist = rig.T_base_wrist() if wrist_cam is not None and (wrist_global or (perception == "world" and moving)) else None
+    view, T_view = (wrist_cam, T_wrist) if wrist_global else (rig.cameras["overhead"], rig.T_base_overhead())
+    skills = Skills(rig.arm, view, T_view, det, wrist=wrist_cam if moving else None, poses=arm_poses,
+                    T_base_wrist=T_wrist if perception == "world" and moving else None)
     memory = None
     try:
         from .memory import AlldayrecMemory
@@ -205,7 +217,8 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
         memory = AlldayrecMemory.from_env()
     except (ImportError, RuntimeError):
         pass
-    agent = Agent(skills, LLM.from_env(transport=rl.transport("agent")), memory=memory, readonly=rig.backend == "ros-readonly", runlog=rl)
+    agent = Agent(skills, LLM.from_env(transport=rl.transport("agent")), memory=memory, readonly=rig.backend == "ros-readonly", runlog=rl,
+                  close_up=close_up == "on")
     agent.world.listeners.append(rl.world)
     if perception == "world":
         from .world import Namer, YoloeFastPerception
@@ -248,7 +261,7 @@ def main(argv=None) -> int:
     ap.add_argument("--scene", choices=["default", "tools", "real", "clutter"], default="default", help="sim tabletop: default blocks, detailed 2026-11-27 tools, real-object meshes, or a messy desk of 26 real objects")
     ap.add_argument("--seed", type=int, help="--scene clutter layout (default fixed)")
     ap.add_argument("--table", choices=["wood", "black"], help="sim table colour; black = the venue desk (default for clutter)")
-    ap.add_argument("--overview", choices=OVERVIEWS, help="global view for --perception world: wrist (default, env DDC_OVERVIEW) | overhead")
+    ap.add_argument("--overview", choices=OVERVIEWS, help="global view for --perception world (env DDC_OVERVIEW; default overhead on sim, wrist on hardware)")
     ap.add_argument("-c", "--command", action="append", default=[], help="utterance to run (repeatable)")
     ap.add_argument("-w", "--wav", action="append", default=[], type=Path, help="16 kHz mono WAV to transcribe as a command")
     mode = ap.add_mutually_exclusive_group()

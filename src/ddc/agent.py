@@ -26,7 +26,7 @@ from .runlog import MOTION_TOOLS, RunLog
 from .skills import FindResult, Skills
 from .vlm import Transport, _http_post
 from .geometry import invert, transform_points
-from .world import ASSOC_M, FastPerception, Segment, Track, WorldModel, _alike, appearance, box_mask, metric_area, segment_of
+from .world import FastPerception, Segment, Track, WorldModel, _alike, appearance, box_mask, metric_area, segment_of
 
 log = logging.getLogger(__name__)
 
@@ -184,6 +184,9 @@ class Agent:
     namer: object | None = None  # 慢层 world.Namer (background thread), with ``fast``
     resolver: object | None = None  # VLMDetector: with ``fast``, picks the object a description means from the numbered view
     scan_pose: str | None = None  # --overview wrist: the fast layer's camera rides on the arm; every look is taken from this pose
+    close_up: bool = True  # DDC_CLOSEUP: look again close up before each grasp (_close_up)
+    _utterance: str = ""  # the one being handled (a stop word in it: the arm never moves to look)
+    _look_due: bool = False  # scan mode, overhearing: the utterance's look waits until a tool shows it was for us
     runlog: RunLog = field(default_factory=RunLog)
     summary: dict = field(default_factory=dict)  # last handle(): RunLog timing summary
     _turn: int = 0  # handle() calls so far: confirmed=true counts only after the user has spoken again
@@ -224,8 +227,12 @@ class Agent:
 
     def _handle(self, utterance: str) -> str:
         self._asked_where, self._pointed, self._stopped = None, False, False
-        self._failed_where = set()
-        self._perceive("utterance", fresh=bool(self.scan_pose))  # the world as it is when the user speaks
+        self._failed_where, self._utterance = set(), utterance
+        # The world as it is when the user speaks. Overheard chatter must not move the arm to the scan pose:
+        # then the look waits for the first tool call (the model took it as meant for us).
+        self._look_due = bool(self.scan_pose and self.overhear)
+        if not self._look_due:
+            self._perceive("utterance", fresh=bool(self.scan_pose))
         system = SYSTEM + (OVERHEAR if self.overhear else "")
         tools = TOOLS
         if self.drawers:
@@ -264,6 +271,9 @@ class Agent:
                 # The view before a tool is the one after the previous tool; only the first needs its own.
                 view = view or self.runlog.frame(f"{n:02d}-{name}-before", self._view())
                 self.runlog.event("tool_start", name=name, args=args, frame=view)
+                if self._look_due and name != "recall":
+                    self._look_due = False
+                    self._perceive("utterance")
                 t0 = time.monotonic()
                 result = self.run_tool(name, args)
                 dt = time.monotonic() - t0
@@ -360,13 +370,25 @@ class Agent:
             return
         extra = {}
         if self.scan_pose:
+            if (why_not := self._scan_blocked()) is not None:
+                self.runlog.event("perceive_skipped", after=why, why=why_not)
+                return
             t0 = time.monotonic()
             if not self.m.move_to(self.scan_pose):
-                self.runlog.event("perceive", after=why, ok=False, error="没能到扫描位")
+                self.runlog.event("perceive_skipped", after=why, why="没能到扫描位")
                 return
             extra["scan_s"] = round(time.monotonic() - t0, 3)
         if (self.fast.step() if fresh else self.fast.maybe_step()) is not None:
             self.runlog.event("perceive", after=why, seconds=round(self.fast.seconds, 3), version=self.world.version, **extra)
+
+    def _scan_blocked(self) -> str | None:
+        """Why the arm must not go to the scan pose to look now, or None: stopped (e-stop, a stop word, a tool said
+        stop), an arm fault, or something in the hand (the scan pose tilts the wrist ~35 deg and turns joint 6 round)."""
+        if self.skills.arm.halted or self._stopped or any(w in self._utterance for w in STOP_WORDS):
+            return "停"
+        if (why := self._fault()) is not None:
+            return why
+        return "手里拿着东西" if self.m.state()["holding"] else None
 
     def _view(self):
         """The overhead view for the run log (only when logging). World mode reuses the fast layer's last
@@ -465,7 +487,15 @@ class Agent:
             cands = [t for t in objs if t.present and t.mask is not None and t.frame_seq == w.frame_seq]
         if frame is None or not cands:
             return []
-        picks = self.resolver.pick(frame.rgb, [Detection(t.name, t.bbox, t.name_confidence, t.mask) for t in cands], q)
+        rgb, dets = frame.rgb, [Detection(t.name, t.bbox, t.name_confidence, t.mask) for t in cands]
+        if w.frame_T is not None and w.frame_T[:2, 1] @ self._user_axes()[1] < 0:
+            # A view turned round (the wrist scan pose has the camera in front of the gripper): show the model the table
+            # as the user sees it, or 「左边那个」 would be mirrored.
+            H, W = rgb.shape[:2]
+            rgb = np.ascontiguousarray(rgb[::-1, ::-1])
+            dets = [Detection(d.label, (W - d.bbox[2], H - d.bbox[3], W - d.bbox[0], H - d.bbox[1]), d.score,
+                              None if d.mask is None else d.mask[::-1, ::-1]) for d in dets]
+        picks = self.resolver.pick(rgb, dets, q)
         for i, name in picks:
             t = cands[i]
             if name and (t.pending or not t.name or t.name_confidence < RESOLVED_CONFIDENCE):  # before (or instead of) the namer
@@ -615,10 +645,10 @@ class Agent:
 
     def _close_up(self, t: Track) -> None:
         """抓前近景复检 (the teammate's grasp flow, step ③): the wrist camera ~19 cm over the object, one frame through
-        YOLOE only (no LLM), the same object found by where the global view's points of it project (else the segment
-        nearest it), and its close-up points and geometry replace the global view's for planning this grasp. Fixes
+        YOLOE only (no LLM), the same object found by where the global view's points of it project, and its close-up points and geometry replace the global view's for planning this grasp. Fixes
         the grip point jumping a few cm between global looks. Not found: the global view's, logged."""
-        if self.fast is None or self.skills.wrist is None or self.skills.T_base_wrist is None or not hasattr(self.fast, "masks"):
+        if (not self.close_up or self.fast is None or self.skills.wrist is None or self.skills.T_base_wrist is None
+                or not hasattr(self.fast, "masks")):
             return
         if self._close.get(t.id, (None,))[0] == self.world.frame_seq:
             return  # this global look's object was already seen close up
@@ -634,11 +664,9 @@ class Agent:
         # The fingers in view are 6 cm or more above its top.
         segs = [x for m in self.fast.masks(frame.rgb, CLOSE_SHARE) if m.sum() >= self.fast.min_area
                 and (x := segment_of(frame, T, m, with_crop=False)) is not None and x.located.top_z < loc.top_z + 0.03]
+        # Only where its own points project: the nearest segment could be a look-alike neighbour (a second tape),
+        # and the grasp would move onto it.
         best = _projected_match(segs, far, frame, T)
-        if best is None:  # the global view's points missed every mask (a big shift): the nearest segment, if near enough
-            best = min(segs, key=lambda s: np.linalg.norm(s.located.position[:2] - loc.position[:2]), default=None)
-            if best is not None and np.linalg.norm(best.located.position[:2] - loc.position[:2]) > max(ASSOC_M, np.hypot(loc.length, loc.width) / 2):
-                best = None
         if best is not None and not CLOSE_AREA[0] <= best.area / max(t.area, 1e-6) <= CLOSE_AREA[1]:
             return done(False, why="近景只认出一部分（或连着别的），用远景结果", area_ratio=round(best.area / max(t.area, 1e-6), 2))
         pts = None if best is None else planning.mask_points(best.mask, frame, T)
@@ -692,6 +720,11 @@ class Agent:
         if nothing like it is left. A box it lay on, now uncovered, does not count.
         shortcut: masks compared pixel for pixel, i.e. a fixed overhead camera; warp them for one on the arm."""
         if self.fast is None or before.mask is None:
+            return None
+        if self.scan_pose:
+            # shortcut: with the camera on the arm the check would mean carrying the object to the scan pose (wrist
+            # tilted, joint 6 turned round, 1 N grip); the gripper width alone (L1's grasp) says it is held. Compare with
+            # a look from the close-up pose if wrong grabs show up.
             return None
         self._perceive("pick")
         for t in self.world.objects():

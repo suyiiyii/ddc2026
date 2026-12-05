@@ -42,9 +42,12 @@ SIM_DEFAULTS = {
 
 
 def load(path: Path = DEFAULT_PATH, *, include_sim_handover: bool = True) -> dict[str, np.ndarray]:
+    """``include_sim_handover=False`` (the real arm): no sim default for the poses that must be taught on it,
+    ``hand_over`` and ``scan`` (the sim scan pose has joint 6 5 deg off its limit; never move the real arm there blind)."""
     data = dict(SIM_DEFAULTS)
     if not include_sim_handover:
         data.pop("hand_over")
+        data.pop("scan")
     if Path(path).exists():
         data.update(json.loads(Path(path).read_text()))
     return {k: np.array(v, float) for k, v in data.items()}

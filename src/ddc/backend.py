@@ -1,8 +1,9 @@
 """One switch between the MuJoCo sim and the hardware: ``open_rig("sim" | "real" | "ros-readonly" | "ros")``.
 
 ``ros-readonly`` reads the wrist camera and arm state from the teammate's ROS 2 topics on the S100P
-and never moves the arm (``ros_backend.ReadOnlyArm``); the wrist camera stands in for the overhead
-one, with extrinsics recomputed from the live flange pose on every look. ``ros`` is the same rig with
+and never moves the arm (``ros_backend.ReadOnlyArm``); its only camera is the wrist one (``T_base_wrist``: the
+live flange pose x calibrated ``T_flange_wrist`` on every look), which the agent then uses as the global view
+(``assistant.build_agent``: from the taught scan pose when the arm may move). ``ros`` is the same rig with
 an arm that moves (``ros_backend.RosArm``, through the agx_arm_ros driver); it needs
 ``confirm_motion=True`` (``--i-am-at-estop``: someone stands at the e-stop), see docs/real-arm.md.
 
@@ -36,15 +37,12 @@ class Rig:
     cameras: dict[str, Camera]
     world: object | None = None  # SimWorld for the sim backend (ground truth, stepping)
     _closers: list[Callable[[], None]] = field(default_factory=list)
-    live_extrinsics: Callable[[], np.ndarray] | None = None  # "overhead" camera rides on the arm
     _sim_T: np.ndarray | None = None  # sim: overhead extrinsics from the sim calibration run
 
-    def T_base_overhead(self, path: Path | None = None) -> np.ndarray | Callable[[], np.ndarray]:
+    def T_base_overhead(self, path: Path | None = None) -> np.ndarray:
         """Calibrated overhead extrinsics from ``path`` (default: calib/handeye.json on hardware). The sim,
         without a path, calibrates like the real rig (board in the gripper, once per rig), never reading the
-        camera's true pose. A camera on the arm gets a callable instead, evaluated per frame by ``Skills``."""
-        if self.live_extrinsics is not None:
-            return self.live_extrinsics
+        camera's true pose."""
         if path is None and self.world is not None:
             if self._sim_T is None:
                 from .sim.world import calibrated_overhead
@@ -202,7 +200,6 @@ def open_rig(backend: str, board: str | None = None, drawers: bool = False, scen
         except Exception:
             arm.close()
             raise
-        return Rig(backend, arm, {"overhead": cam}, None, [arm.close, cam.close],
-                   live_extrinsics=lambda: arm.flange_pose() @ T_flange_wrist)
+        return Rig(backend, arm, {"wrist": cam}, None, [arm.close, cam.close])  # extrinsics: Rig.T_base_wrist
 
     raise ValueError(f"backend must be 'sim', 'real', 'ros-readonly' or 'ros', got {backend!r}")

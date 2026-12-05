@@ -36,7 +36,7 @@ Agent 工具：`look`（编号 A、B、C… 跨轮不变）、`pick`（认不准
 
 YOLOE 的 ONNX 不进 git，自己导出：`scripts/fetch_yoloe_onnx.sh` 打印步骤——在一台装得了 PyTorch 的 Linux 机器上下载 Ultralytics 官方 `yoloe-11s-seg-pf.pt`，用 `scripts/export_yoloe_onnx.py` 导出（输出布局和板子 `.hbm` 一致），放到 `models/`。队内捷径：`scripts/fetch_yoloe_onnx.sh --fetch` 从队里的构建机直接拷（带 sha256 校验）。YOLOE 权重和导出脚本里改写自 Ultralytics 的部分是 AGPL-3.0，见 `THIRD_PARTY.md`。
 
-**全局视角**（`--overview` / `DDC_OVERVIEW`，默认 `wrist`）：335 俯拍支架到之前用腕部相机当全局——每句话开头机械臂走到示教的扫描位 `scan`（仿真默认关节 `[0,40,-60,80,0,-165]°`：相机在夹爪前方、离桌约 36 cm、偏竖直 18°），拍一帧进快层，相机位姿 = 当前法兰位姿 × 手眼标定的 `T_flange_wrist`（仿真也走标定，`sim.world.calibrated_wrist`），拍完直接去抓，句末照旧回 park；耗时记在 run log 的 `perceive.scan_s`。支架到了改 `overhead`。**抓前近景复检**：每次抓取前腕部相机移到目标上方约 19 cm 只跑 YOLOE 看一帧，按全局视角里该物体的点投影找回同一物体，用近景的点和几何规划这次抓取；找不回、只认出一部分就用全局的，记 `close_up`。搬运时手腕锁定抓起时的朝向，下降最后 3 cm 单独一段慢速。
+**全局视角**（`--overview` / `DDC_OVERVIEW`；没设时仿真默认 `overhead`，真机 `real` / `ros` 默认 `wrist`，显式设置优先）：真机在 335 俯拍支架到之前用腕部相机当全局——每句话开头机械臂走到示教的扫描位 `scan`（真机必须先示教 `python -m ddc.poses record scan`，没有就拒绝启动；仿真默认关节 `[0,40,-60,80,0,-165]°`：相机在夹爪前方、离桌约 36 cm、偏竖直 18°）。句子里有「停」、旁听到的闲聊、急停、机械臂报错、手里拿着东西时都不去扫描位，拍一帧进快层，相机位姿 = 当前法兰位姿 × 手眼标定的 `T_flange_wrist`（仿真也走标定，`sim.world.calibrated_wrist`），拍完直接去抓，句末照旧回 park；耗时记在 run log 的 `perceive.scan_s`。支架到了改 `overhead`。**抓前近景复检**（`DDC_CLOSEUP=on|off`，默认 on）：每次抓取前腕部相机移到目标上方约 19 cm 只跑 YOLOE 看一帧，按全局视角里该物体的点投影找回同一物体，用近景的点和几何规划这次抓取；找不回、只认出一部分就用全局的，记 `close_up`。搬运时手腕锁定抓起时的朝向，下降最后 3 cm 单独一段慢速。
 
 Agent 每轮把世界模型清单放进系统提示，`look` 直接读它，不再每次问视觉大模型；描述对不上名字时 `resolve` 让视觉大模型在当前编号图上挑一次。`--perception` 选项：`world`（仿真默认）、`color`、`vlm`（按需整图识别，留作对照）、`yoloe`、`hybrid`（板子）。
 

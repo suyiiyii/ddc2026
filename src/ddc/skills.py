@@ -173,13 +173,14 @@ class Skills:
             return None
         return ap if self.arm.move_j(ap.above) else None
 
-    def _down(self, ap: Approach) -> bool:
+    def _down(self, ap: Approach, placing: bool = False) -> bool:
         """Down the checked line: to ``ap.near`` in one move, then the last ``SLOW_M`` as a move of its own, which
-        starts and ends at rest, so the fingers meet the object (or set it down) slowly. Stopped short of ``near``
-        (a held object touching down early) it still goes on to ``low``, as one move would: the caller judges where it got.
+        starts and ends at rest, so the fingers meet the object (or set it down) slowly. Stopped short of ``near``:
+        going to grip, the open fingers hit something, so give up (False); ``placing``, the held object touched down
+        early, so go on to ``low`` as one move would and let the caller judge where it got.
         shortcut: the Arm interface has no per-move speed; a real L1 with one should slow this last move further."""
-        if ap.near is not None:
-            self.arm.move_j(ap.near)
+        if ap.near is not None and not self.arm.move_j(ap.near) and not placing:
+            return False
         return self.arm.move_j(ap.low)
 
     def _travel(self, xy, z: float, yaw: float) -> bool:
@@ -243,7 +244,7 @@ class Skills:
         if ap is None:
             return False
         yaw = ap.yaw
-        if not self._down(ap):
+        if not self._down(ap, placing=True):
             # The held object touched down early (it slid in the fingers while carried): that is "placed".
             # Anything else (no IK, e-stop, still far above) is a real failure.
             if self.arm.status()["arm_status"] != "NORMAL" or self.tcp_pose()[2, 3] - down > 0.03:

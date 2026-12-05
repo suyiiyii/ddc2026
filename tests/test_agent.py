@@ -593,3 +593,131 @@ def test_close_up_replaces_the_global_geometry_before_the_grasp():
         assert agent._points(t) is not agent._close[t.id][1]
     finally:
         rig.close()
+
+
+class CountingFast:
+    """Fast layer stand-in: records the joints of every look."""
+
+    seconds = 0.0
+
+    def __init__(self, arm):
+        self.arm, self.looks = arm, []
+
+    def step(self):
+        self.looks.append(self.arm.joint_angles())
+        return []
+
+    maybe_step = step
+
+
+def test_scan_mode_never_moves_the_arm_to_look_when_it_must_not(world, make_agent):
+    """Review R1: in wrist-scan mode the look (a move to the scan pose) is skipped for a stop word, overheard
+    chatter, an e-stop, an arm fault and anything in the hand; overheard speech looks once a tool shows it was for us."""
+    from ddc.agent import IGNORE
+
+    agent = make_agent(Script({"content": "好的，停了。"}, {"content": IGNORE},
+                              {"tool_calls": [call("look")]}, {"content": "桌上没东西。"}))
+    agent.scan_pose, agent.fast = "scan", CountingFast(world.arm)
+    q0 = world.arm.joint_angles()
+    agent.handle("停一下")
+    assert agent.fast.looks == [] and np.allclose(world.arm.joint_angles(), q0, atol=1e-3)
+    agent.overhear = True
+    agent.handle("他们在聊午饭")  # not for us
+    assert agent.fast.looks == [] and np.allclose(world.arm.joint_angles(), q0, atol=1e-3)
+    agent.handle("小臂，桌上有什么")  # the model calls look: meant for us, look first
+    assert len(agent.fast.looks) == 1
+    np.testing.assert_allclose(agent.fast.looks[0], agent.skills.poses["scan"], atol=0.01)
+    agent.overhear = False
+    for block, undo in ((lambda: world.arm.stop(), world.arm.resume),
+                        (lambda: setattr(world.arm, "arm_status", "COLLISION_OCCURRED"), lambda: setattr(world.arm, "arm_status", "NORMAL")),
+                        (lambda: setattr(agent.skills, "holding", True), lambda: setattr(agent.skills, "holding", False))):
+        block()
+        agent._perceive("test")
+        undo()
+    assert len(agent.fast.looks) == 1  # none of the three looked
+
+
+def test_scan_mode_post_grasp_check_does_not_carry_the_object_to_the_scan_pose(world, make_agent):
+    import copy
+
+    from ddc.perception import Located
+    from ddc.world import Segment
+
+    agent = make_agent(Script())
+    agent.scan_pose, agent.fast = "scan", CountingFast(world.arm)
+    m = np.zeros((10, 10), bool)
+    m[2:5, 2:5] = True
+    (k,) = agent.world.observe([Segment(Located(np.array([0.3, 0.1, 0.04]), 0.04, 100, 0.04, 0.04), (2, 2, 5, 5), m, np.ones(14) / 14, area=1e-3)], "t", full=False)
+    before = copy.copy(agent.world.get(k))
+    agent.world.hold(k)
+    assert agent._still_there(before) is None and agent.fast.looks == []  # gripper width (L1's grasp) only
+
+
+def test_close_up_never_takes_a_look_alike_neighbour(world, make_agent):
+    """Review R1: the close-up finds the object only where its own points project; a neighbour's mask (a second
+    tape) is not taken, the global view's geometry stays."""
+    from ddc.perception import Located
+    from ddc.world import Segment
+
+    agent = make_agent(Script())
+    wrist = agent.skills.wrist
+    agent.skills.T_base_wrist = wrist.true_pose  # the sim's own camera pose: this test is about matching, not calibration
+    offered = []
+
+    class NeighbourOnly(CountingFast):
+        min_area = 50
+
+        def masks(self, rgb, max_share=None):
+            frame, masks, names = wrist.read_segmented(names=True)
+            out = [mm for mm, n in zip(masks, names) if n != "red_block" and mm.sum() >= 50]
+            offered.extend(out)
+            return out
+
+    agent.fast = NeighbourOnly(world.arm)
+    p = world.object_pose("red_block")[:3, 3]
+    (k,) = agent.world.observe([Segment(Located(np.array([p[0], p[1], 0.04]), 0.04, 100, 0.04, 0.04), (0, 0, 1, 1), None,
+                                        np.ones(14) / 14, area=1.6e-3)], "t", full=False)
+    t = agent.world.get(k)
+    before = t.position.copy()
+    agent._close_up(t)
+    assert offered  # neighbours were in the close-up frame
+    assert k not in agent._close and np.allclose(t.position, before)
+
+
+def test_wrist_mode_user_axes_are_the_overhead_calibration_axes_and_a_turned_view_is_shown_upright(world, make_agent):
+    from ddc.backend import open_rig
+
+    rig = open_rig("sim")
+    try:
+        R = rig.T_base_overhead()[:3, :3]
+    finally:
+        rig.close()
+    agent = make_agent(Script())
+    agent.scan_pose = "scan"
+    for got, v in zip(agent._user_axes(), (R[:, 0], R[:, 1])):
+        np.testing.assert_allclose(got, v[:2] / np.linalg.norm(v[:2]), atol=0.05)
+    # The resolver sees the scan view turned round so left / right are the user's.
+    from ddc.perception import Located
+    from ddc.world import Segment
+
+    seen = {}
+
+    class Resolver:
+        def pick(self, rgb, dets, q):
+            seen.update(rgb=rgb, bbox=dets[0].bbox)
+            return [(0, "左边那个")]
+
+    rgb = np.zeros((40, 60, 3), np.uint8)
+    rgb[0, 0] = 255
+    m = np.zeros((40, 60), bool)
+    m[2:6, 3:9] = True
+    T = np.eye(4)
+    T[:3, :3] = [[0, -1, 0], [-1, 0, 0], [0, 0, -1]]  # image right = base -y, image down = base -x: turned round
+    from ddc.interfaces import CameraIntrinsics, RGBDFrame
+
+    frame = RGBDFrame(rgb, np.ones((40, 60), np.float32), CameraIntrinsics(60, 40, 50.0, 50.0, 29.5, 19.5), 0.0)
+    agent.world.observe([Segment(Located(np.array([0.3, 0.0, 0.02]), 0.02, 100, 0.04, 0.04), (3, 2, 9, 6), m, np.ones(14) / 14, area=1e-3)],
+                        "t", frame=frame, T_base_cam=T)
+    agent.resolver = Resolver()
+    assert agent._resolve("左边那个")
+    assert seen["rgb"][39, 59, 0] == 255 and seen["bbox"] == (51, 34, 57, 38)

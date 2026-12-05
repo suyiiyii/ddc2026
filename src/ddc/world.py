@@ -482,7 +482,7 @@ class YoloeFastPerception(FastPerception):
             pts = [np.array([0.0, 0.0, self.BASE_TOP_M]), flange[:3, 3], tcp]
             near = [_nearest_on(p[:2], a, b) for a, b in zip(pts, pts[1:])]
             # The gripper hangs from the flange down to the TCP whatever its tilt: its fingers in the wrist camera's view
-            # at the scan pose (tool 27 deg off vertical) lie below the flange-TCP line, not at its height.
+            # at the scan pose (tool 35 deg off vertical) lie below the flange-TCP line, not at its height.
             near[-1] = (near[-1][0], min(float(flange[2, 3]), float(tcp[2])))
             dist, z = min(near)
             return not (dist <= self.ARM_M + 0.03 and s.located.top_z >= z - self.HELD_DROP_M)
