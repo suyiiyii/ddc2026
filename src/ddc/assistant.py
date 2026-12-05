@@ -17,6 +17,7 @@ sim only for now); color / vlm / yoloe / hybrid = the detector looks on demand w
 Every run logs to runs/<time>/ (see ddc.runlog; replay with ``python -m ddc.trace runs/<time>``).
 
 Env: DDC_LLM_* / DDC_VLM_* (LLM + vision), DDC_NAMER_MODEL (slow-layer model, default qwen4-max),
+DDC_FAST (world-mode fast layer: yoloe, default, or geometry = depth occupancy first),
 DASHSCOPE_API_KEY (speech), ALLDAYREC_* (memory).
 """
 
@@ -196,8 +197,16 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
         from .world import Namer, YoloeFastPerception
         from .yoloe import YoloeDetector
 
-        # 快层: YOLOE on the board's BPU, the same model as ONNX in the sim (仿真只模拟硬件: no segmentation rendering)
-        agent.fast = YoloeFastPerception(agent.world, rig.cameras["overhead"], YoloeDetector(), skills.T_base_overhead, rig.arm, skills.ws)
+        # 快层: YOLOE on the board's BPU, the same model as ONNX in the sim (仿真只模拟硬件: no segmentation rendering);
+        # DDC_FAST=geometry: depth occupancy finds the objects, YOLOE only splits touching ones and adds flat ones.
+        fast = os.environ.get("DDC_FAST", "yoloe")
+        if fast == "geometry":
+            from .geomperception import GeometryFastPerception as fast_layer
+        elif fast == "yoloe":
+            fast_layer = YoloeFastPerception
+        else:
+            raise SystemExit(f"DDC_FAST must be geometry or yoloe, not {fast!r}")
+        agent.fast = fast_layer(agent.world, rig.cameras["overhead"], YoloeDetector(), skills.T_base_overhead, rig.arm, skills.ws)
         agent.resolver = vlm("resolve")
         namer = vlm("namer")
         namer.model = os.environ.get("DDC_NAMER_MODEL", "qwen4-max")
