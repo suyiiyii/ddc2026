@@ -674,11 +674,12 @@ def _add_drawer_box(spec: mujoco.MjSpec, b: DrawerBox, r1c1_handle_box: DrawerBo
         )
         if did in tab_offsets:
             y, z = tab_offsets[did]
-            # Rigid, folded-card proxy: glued foot on the panel, low horizontal shelf and a
-            # vertical fin ahead of the existing handle. Only the fin is a grasp surface.
+            # Rigid proxy of the printed tab (cad/parts.py su117_tab): glued foot on the panel, a shelf
+            # filled down to the foot's bottom edge, and a vertical fin ahead of the existing handle.
+            # Only the fin is a grasp surface.
             tab = {**handle, "rgba": [0.76, 0.36, 0.79, 1.0], "mass": 0.001}
             body.add_geom(name=f"{did}_tab_base", size=[.001, .014, .008], pos=[-.001, y, .009 + z], **tab)
-            body.add_geom(name=f"{did}_tab_shelf", size=[.024, .012, .001], pos=[-.026, y, .010 + z], **tab)
+            body.add_geom(name=f"{did}_tab_shelf", size=[.024, .012, .005], pos=[-.026, y, .006 + z], **tab)
             body.add_geom(name=f"{did}_tab_fin", size=[.007, .0015, .010], pos=[-.043, y, .021 + z], **tab)
 
 

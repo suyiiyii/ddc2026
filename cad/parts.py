@@ -63,6 +63,69 @@ def drawer_tab():
     return part + b.part
 
 
+# SU-117 competition-box tab: same base / fin as the sim proxy (src/ddc/sim/scene.py, {did}_tab_*).
+# Part frame: x out of the drawer front (toward the arm; sim -x), z up, z=0 = base bottom = sim z 1 mm
+# above the drawer's bottom edge. Only the shelf differs from the original 2 mm proxy: it fills down to
+# the bed (sim shelf z 1..11 mm), so the part prints upright without supports and the cantilever is stiff.
+TAB_BASE = (2.0, 28.0, 16.0)  # x, y, z: glued pad
+TAB_SHELF = (48.0, 24.0, 10.0)
+TAB_FIN = (14.0, 3.0, 20.0)  # gripper pinches its sides; SU-119 locates it by thickness / height
+TAPE_T = 0.5  # pocket depth = 3M VHB 4905 thickness, so the rim seats on the panel like the sim base
+
+
+def su117_tab():
+    """SU-117 removable pull tab for the competition box; see the constants above for the frame."""
+    bx, by, bz = TAB_BASE
+    sx, sy, sz = TAB_SHELF
+    fx, fy, fz = TAB_FIN
+    lo = (Align.MIN, Align.CENTER, Align.MIN)
+    with BuildPart() as p:
+        Box(bx, by, bz, align=lo)
+        with Locations(Pos(bx, 0, 0)):
+            Box(sx, sy, sz, align=lo)
+        with Locations(Pos(bx + sx - fx, 0, sz)):
+            Box(fx, fy, fz, align=lo)
+        # tape pocket on the glued face, 1.5 mm rim
+        with Locations(Pos(0, 0, bz / 2)):
+            Box(TAPE_T, by - 3, bz - 3, align=(Align.MIN, Align.CENTER, Align.CENTER), mode=Mode.SUBTRACT)
+    part = p.part
+    # centre-line V notches in the base's top and bottom edges (through its thickness) for hand alignment
+    with BuildPart() as n:
+        for z0, dz in ((bz, -1.0), (0.0, 1.0)):
+            with BuildSketch(Plane.YZ):
+                Polygon((-1.0, z0), (1.0, z0), (0.0, z0 + dz), align=None)
+            extrude(amount=bx)
+    return part - n.part
+
+
+def export_3mf(part, path: Path, at=(128.0, 128.0)) -> None:
+    """Single-object 3MF (mm) resting on z=0, centred at `at` (Bambu 256 mm plate centre)."""
+    import zipfile
+
+    verts, tris = part.tessellate(0.01, 0.2)
+    bb = part.bounding_box()
+    off = (at[0] - bb.center().X, at[1] - bb.center().Y, -bb.min.Z)
+    # tessellate() repeats vertices per face; slicers need them shared or every face edge counts as open
+    keys = [(round(v.X + off[0], 4), round(v.Y + off[1], 4), round(v.Z + off[2], 4)) for v in verts]
+    index = {k: i for i, k in enumerate(dict.fromkeys(keys))}
+    vx = "".join(f'<vertex x="{x}" y="{y}" z="{z}"/>' for x, y, z in index)
+    tx = "".join(f'<triangle v1="{index[keys[a]]}" v2="{index[keys[b]]}" v3="{index[keys[c]]}"/>' for a, b, c in tris)
+    model = ('<?xml version="1.0" encoding="UTF-8"?><model unit="millimeter" xml:lang="en-US" '
+             'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>'
+             f'<object id="1" name="{path.stem}" type="model"><mesh><vertices>{vx}</vertices>'
+             f'<triangles>{tx}</triangles></mesh></object></resources><build><item objectid="1"/></build></model>')
+    types = ('<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+             '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+             '<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>')
+    rels = ('<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Target="/3D/3dmodel.model" Id="rel0" '
+            'Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>')
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", types)
+        z.writestr("_rels/.rels", rels)
+        z.writestr("3D/3dmodel.model", model)
+
+
 def drawer_stop():
     """Stop taped under the shelf above a drawer; the rear wall hits its vertical face on pull-out.
     The ramp is for initial insertion if the wall/shelf can deflect enough to pass it.
@@ -132,14 +195,20 @@ def corner_block():
     return p.part
 
 
-PARTS = {"drawer_tab": drawer_tab, "drawer_stop": drawer_stop, "base_plate": base_plate, "corner_block": corner_block}
+PARTS = {"drawer_tab": drawer_tab, "drawer_stop": drawer_stop, "base_plate": base_plate, "corner_block": corner_block,
+         "su117_tab": su117_tab}
+PRINT_3MF = {"su117_tab"}  # already oriented for printing
+
 
 if __name__ == "__main__":
+    # usage: parts.py [out_dir [part ...]]
     out = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).parent / "out")
     out.mkdir(parents=True, exist_ok=True)
-    for name, fn in PARTS.items():
-        part = fn()
+    for name in sys.argv[2:] or PARTS:
+        part = PARTS[name]()
         export_step(part, str(out / f"{name}.step"))
         export_stl(part, str(out / f"{name}.stl"))
+        if name in PRINT_3MF:
+            export_3mf(part, out / f"{name}.3mf")
         bb = part.bounding_box()
         print(f"{name}: {bb.size.X:.1f} x {bb.size.Y:.1f} x {bb.size.Z:.1f} mm, volume {part.volume / 1000:.1f} cm3")
