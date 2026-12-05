@@ -34,7 +34,7 @@ Agent 工具：`look`（编号 A、B、C… 跨轮不变）、`pick`（认不准
 
 **仿真只模拟硬件**：应用代码只拿真机也给得出的东西——相机帧（彩色 + 对齐深度 + 内参）、机械臂状态、夹爪反馈。仿真相机按现场全览 335 的机位放（离桌 33.9 cm、光轴偏竖直 47.1°，从人这一侧斜看机械臂；`DDC_SIM_OVERHEAD="x,高度,倾角"` 可调，x=0.59 m 是按照片估的），深度加了真机那样的噪声和空洞（有效率约 86% / 腕部 91%）；俯拍外参在仿真里也走和真机一样的手眼标定（夹爪拿标定板，`sim.world.calibrated_overhead`）。MuJoCo 分割渲染、物体真实位姿、相机真值位姿只给测试和评测（`scripts/eval_perception.py`），`tests/test_sim_boundary.py` 守住这条线。
 
-YOLOE 的 ONNX 不进 git：`scripts/fetch_yoloe_onnx.sh` 从构建机取（带 sha256 校验），`--export` 打印在 Linux 上重新导出的步骤（`scripts/export_yoloe_onnx.py`，输出布局和板子 `.hbm` 一致）。YOLOE 权重来自 Ultralytics，许可证 AGPL-3.0。
+YOLOE 的 ONNX 不进 git，自己导出：`scripts/fetch_yoloe_onnx.sh` 打印步骤——在一台装得了 PyTorch 的 Linux 机器上下载 Ultralytics 官方 `yoloe-11s-seg-pf.pt`，用 `scripts/export_yoloe_onnx.py` 导出（输出布局和板子 `.hbm` 一致），放到 `models/`。队内捷径：`scripts/fetch_yoloe_onnx.sh --fetch` 从队里的构建机直接拷（带 sha256 校验）。YOLOE 权重和导出脚本里改写自 Ultralytics 的部分是 AGPL-3.0，见 `THIRD_PARTY.md`。
 
 Agent 每轮把世界模型清单放进系统提示，`look` 直接读它，不再每次问视觉大模型；描述对不上名字时 `resolve` 让视觉大模型在当前编号图上挑一次。`--perception` 选项：`world`（仿真默认）、`color`、`vlm`（按需整图识别，留作对照）、`yoloe`、`hybrid`（板子）。
 

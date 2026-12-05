@@ -421,6 +421,8 @@ class YoloeFastPerception(FastPerception):
     DUP = 0.6  # share of a mask inside a better one that makes it a duplicate (a part, a second name)
     BASE_M = 0.10  # within this radius of the base origin it is the arm (the reach ring starts at 0.15 m)
     ARM_M = 0.05  # xy half-width of the arm (and of a gripper down at the table)
+    BASE_TOP_M = 0.10  # height of the arm's base housing
+    HELD_DROP_M = 0.06  # a held object's top hangs this far below the arm line at most
     REACH_MARGIN_M = 0.2  # objects this far beyond the reach ring still count (to say "too far")
 
     def __init__(self, world: WorldModel, camera, detector, T_base_cam, arm, workspace, **kw):
@@ -454,20 +456,25 @@ class YoloeFastPerception(FastPerception):
         flange = self.arm.flange_pose()
         tcp = (flange @ robot.T_FLANGE_TCP)[:3, 3]
         if s.located.top_z >= HELD_Z:
-            # High up: the arm itself or what it holds if it lies along the arm (all links are in the vertical
-            # plane of joint 1, so in xy the arm is a line through the base), else the top of a pile.
-            d = flange[:2, 3] if np.linalg.norm(flange[:2, 3]) > 0.02 else tcp[:2]
-            d = d / max(float(np.linalg.norm(d)), 1e-9)
-            reach = max(float(np.linalg.norm(tcp[:2])), float(np.linalg.norm(flange[:2, 3]))) + self.ARM_M
-            return _dist_to_segment(p[:2], -0.2 * d, reach * d) > self.ARM_M + 0.03
+            # High up: the arm itself (or what it holds) if the arm passes over this spot at about this height, else
+            # the top of a pile or a tall object in front of the arm. The arm's height over the table: base top ->
+            # flange -> TCP (all links are in the vertical plane of joint 1; the elbow only rises above that line).
+            pts = [np.array([0.0, 0.0, self.BASE_TOP_M]), flange[:3, 3], tcp]
+            dist, z = min(_nearest_on(p[:2], a, b) for a, b in zip(pts, pts[1:]))
+            return not (dist <= self.ARM_M + 0.03 and s.located.top_z >= z - self.HELD_DROP_M)
         # Low: only a gripper down at the table can look like an object.
         return not (tcp[2] < HELD_Z + 0.05 and np.linalg.norm(p[:2] - tcp[:2]) < self.ARM_M)
 
 
-def _dist_to_segment(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
-    ab = b - a
-    t = float(np.clip(np.dot(p - a, ab) / max(float(np.dot(ab, ab)), 1e-12), 0.0, 1.0))
-    return float(np.linalg.norm(p - (a + t * ab)))
+def _nearest_on(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
+    """(xy distance from ``p`` to the 3D segment a-b seen from above, the segment's height there; its lower end
+    when it stands upright, like a gripper pointing down)."""
+    ab = b[:2] - a[:2]
+    if float(np.dot(ab, ab)) < 1e-4:
+        return float(np.linalg.norm(p - a[:2])), float(min(a[2], b[2]))
+    t = float(np.clip(np.dot(p - a[:2], ab) / max(float(np.dot(ab, ab)), 1e-12), 0.0, 1.0))
+    q = a + t * (b - a)
+    return float(np.linalg.norm(p - q[:2])), float(q[2])
 
 
 NAME_PROMPT = """You are the eyes of a robot arm on a workbench. The image is a grid of {n} tiles numbered 1 to {n}.

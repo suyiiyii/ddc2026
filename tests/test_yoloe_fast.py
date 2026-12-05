@@ -20,17 +20,21 @@ def _mask(x0, y0, x1, y1, shape=(100, 100)):
     return m
 
 
+FORWARD = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])  # gripper pointing +x (park: joints all 0)
+DOWN = np.diag([1.0, -1.0, -1.0])  # gripper pointing at the table
+
+
 class FakeArm:
-    def __init__(self, tcp):
-        self.T = make_transform(translation=tcp) @ np.linalg.inv(robot.T_FLANGE_TCP)
+    def __init__(self, tcp, R=FORWARD):
+        self.T = make_transform(R, tcp) @ np.linalg.inv(robot.T_FLANGE_TCP)
 
     def flange_pose(self):
         return self.T
 
 
-def _fp(tcp=(0.22, 0.0, 0.23), dets=()):
+def _fp(tcp=(0.22, 0.0, 0.23), dets=(), R=FORWARD):
     det = SimpleNamespace(infer=lambda rgb: list(dets))
-    return YoloeFastPerception(WorldModel(), None, det, np.eye(4), FakeArm(tcp), Workspace())
+    return YoloeFastPerception(WorldModel(), None, det, np.eye(4), FakeArm(tcp, R), Workspace())
 
 
 def _seg(x, y, top):
@@ -49,7 +53,7 @@ def test_masks_drop_background_and_duplicates():
 
 
 def test_keep_drops_off_bench_and_the_arm():
-    fp = _fp(tcp=(0.22, 0.0, 0.23))  # park-like: TCP high in front of the base
+    fp = _fp(tcp=(0.22, 0.0, 0.23))  # park (sim FK at joints 0: flange (0.10, 0, 0.22), TCP (0.22, 0, 0.23))
     assert fp.keep(_seg(0.30, 0.15, 0.03))  # an object on the bench
     assert not fp.keep(_seg(0.05, 0.0, 0.08))  # the base
     assert not fp.keep(_seg(0.70, 0.0, 0.02))  # far off the reach ring
@@ -57,7 +61,10 @@ def test_keep_drops_off_bench_and_the_arm():
     assert not fp.keep(_seg(0.30, 0.0, -0.3))  # the floor
     assert not fp.keep(_seg(0.20, 0.02, 0.22))  # high, along the arm: a link or what it holds
     assert fp.keep(_seg(0.30, 0.20, 0.14))  # high, away from the arm: the top of a pile
-    low = _fp(tcp=(0.30, 0.10, 0.06))  # gripper down at the table
+    assert fp.keep(_seg(0.24, 0.03, 0.12))  # a tall cup under the parked gripper: well below the arm
+    held = _fp(tcp=(0.30, 0.0, 0.14), R=DOWN)  # transit height, holding something
+    assert not held.keep(_seg(0.30, 0.01, 0.11))  # the held object's top just under the fingers
+    low = _fp(tcp=(0.30, 0.10, 0.06), R=DOWN)  # gripper down at the table
     assert not low.keep(_seg(0.31, 0.11, 0.05)) and low.keep(_seg(0.30, -0.10, 0.03))
 
 

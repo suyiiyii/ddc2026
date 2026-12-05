@@ -99,3 +99,19 @@ def test_sim_overhead_is_the_venue_mount_and_configurable(monkeypatch):
         assert np.allclose(rig.cameras["overhead"].true_pose()[:3, 3], (0.6, 0.0, 0.4))
     finally:
         rig.close()
+
+
+def test_drawer_scene_overhead_sees_the_table(tmp_path, monkeypatch):
+    """The venue mount sits behind the cabinet: the drawer demo keeps the high mount so the table stays in view."""
+    from ddc.geometry import transform_points
+
+    monkeypatch.chdir(tmp_path)
+    rig = open_rig("sim", drawers=True)
+    try:
+        cam = rig.cameras["overhead"]
+        f = cam.read()
+        vs, us = np.nonzero(f.depth_m > 0)
+        z = transform_points(cam.true_pose(), f.intrinsics.deproject(us, vs, f.depth_m[vs, us]))[:, 2]
+        assert (np.abs(z) < 0.01).sum() / f.depth_m.size > 0.3  # table top, not the cabinet front
+    finally:
+        rig.close()

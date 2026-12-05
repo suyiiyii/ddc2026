@@ -113,7 +113,8 @@ def open_rig(backend: str, board: str | None = None, drawers: bool = False, scen
     if scene != "default" and (backend != "sim" or board is not None or drawers):
         raise ValueError("the detailed tools scene is available only in plain sim tabletop mode")
     if backend == "sim":
-        from .sim.scene import CLUTTER_SEED, TABLE_COLOURS, SceneConfig, clutter_objects, real_objects, tool_objects, venue_overhead
+        from .sim.scene import (CLUTTER_SEED, DRAWER_OVERHEAD, TABLE_COLOURS, SceneConfig, clutter_objects, real_objects,
+                                tool_objects, venue_overhead)
         from .sim.world import SimWorld
 
         rgba = {"table_rgba": TABLE_COLOURS[table or ("black" if scene == "clutter" else "wood")]}
@@ -129,7 +130,8 @@ def open_rig(backend: str, board: str | None = None, drawers: bool = False, scen
                     objects=_drawer_sim_objects(box, Inventory()),
                     drawer_box=box,
                     wrist_camera_geom=True,
-                    **{k: v for k, v in rgba.items() if k != "table_rgba"},
+                    **({k: v for k, v in rgba.items() if k != "table_rgba"}
+                       or dict(zip(("overhead_pos", "overhead_target"), DRAWER_OVERHEAD))),
                 )
             )
         elif scene == "tools":

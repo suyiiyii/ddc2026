@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# raw_head() is derived from Ultralytics' YOLOE head (ultralytics/nn/modules/head.py, AGPL-3.0); see THIRD_PARTY.md.
 """Export Ultralytics ``yoloe-11s-seg-pf.pt`` (the model behind the S100P's
 ``yoloe_11s_seg_pf_nashe_640x640_nv12.hbm``) to ONNX with the .hbm's output layout, for the sim's fast layer.
 

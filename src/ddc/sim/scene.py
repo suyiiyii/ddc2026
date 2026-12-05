@@ -85,6 +85,10 @@ def venue_overhead(x: float = 0.59, height: float = 0.339, tilt_deg: float = 47.
     return (x, 0.0, height), (x - height * math.tan(math.radians(tilt_deg)), 0.0, 0.0)
 
 
+# The drawer demo keeps the old high mount: from the venue mount the 0.28 m cabinet (x from 0.38) fills the view.
+DRAWER_OVERHEAD = ((0.55, 0.0, 0.75), (0.30, 0.0, 0.0))
+
+
 def default_objects() -> list[SimObject]:
     return [
         SimObject("red_block", "box", (0.02, 0.02, 0.02), (0.85, 0.15, 0.15, 1), (0.30, 0.10)),
