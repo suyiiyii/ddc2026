@@ -30,11 +30,12 @@ SIM_DEFAULTS = {
     # Arm upright over its base (PiPER's zero/home pose): hides none of the workspace from the
     # overhead camera (ready hides 7 %, sim-measured), so every overhead capture is taken from here.
     "park": [0.0] * 6,
-    # Wrist-camera scan pose (--overview wrist, until the overhead 335 is mounted): camera ~0.24 m over
-    # (0.11, 0), 27 deg from vertical (joint 4's limit keeps it from looking straight down), image down
-    # = base +x like the overhead view. Sim 2026-12-06: covers 88 % of x 0.10-0.45, |y| <= 0.32; YOLOE
-    # matched 24 of 51 objects over real / clutter 2 / clutter 7 (the teammate's [0,50,-65,80,0,-90] deg: 19 of 48).
-    "scan": [0.0, 0.9599, -0.9599, 1.4835, 0.0, 0.0],
+    # Wrist-camera scan pose (--overview wrist, until the overhead 335 is mounted): the camera sits in front of the
+    # gripper (joint 6 turned ~180 deg), ~0.36 m over (0.20, 0), 18 deg off vertical, so the fingers only hide the
+    # corners nearest the base; its image is turned round (image down = base -x). Sim 2026-12-06: sees 97 % of
+    # x 0.10-0.45, |y| <= 0.32 (85 % unhidden by the arm); YOLOE matched 24 of 57 objects over real / clutter 2 /
+    # clutter 7 (the teammate's [0,50,-65,80,0,-90] deg: 19 of 48, fingers over the user zone).
+    "scan": [0.0, 0.6981, -1.0472, 1.3963, 0.0, -2.8798],
     # Gripper down at TCP (0.18, 0.30, 0.14), off to the left where a person can take the object.
     "hand_over": [1.0304, 1.7088, -1.4477, 1.3967, 0.0, -2.1112],
 }

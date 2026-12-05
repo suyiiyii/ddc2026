@@ -756,8 +756,7 @@ class Agent:
         if not _is_area(where):
             return table, None
         # Near the user means in the user zone: its spots nearest first, then the rest of the table.
-        R = self._frame_T()[:3, :3]
-        right, down = (v[:2] / np.linalg.norm(v[:2]) for v in (R[:, 0], R[:, 1]))
+        right, down = self._user_axes()
         a, b = np.meshgrid(np.arange(-1.5, 1.51, 0.1) * GRID_STEP_M, np.arange(-1.5, 1.51, 0.25) * USER_ROW_M)
         zone = self._grid((0, 0), user=True) + a.reshape(-1, 1) * right + b.reshape(-1, 1) * down
         zone = np.vstack([xy, zone[np.argsort(np.linalg.norm(zone - xy, axis=1))]])
@@ -766,11 +765,18 @@ class Agent:
     def _grid(self, cell: tuple[int, int], user: bool = False) -> np.ndarray:
         """Centre of a 3x3 grid cell over the whole table, or over the user zone (``user``), laid out
         along the overhead image's right/down directions."""
-        R = self._frame_T()[:3, :3]
-        right, down = (v[:2] / np.linalg.norm(v[:2]) for v in (R[:, 0], R[:, 1]))
+        right, down = self._user_axes()
         ws = self.skills.ws
         centre = np.array([(ws.r_min + ws.r_max) / 2, 0.0]) + (USER_ZONE_M * down if user else 0)
         return centre + GRID_STEP_M * cell[0] * right + (USER_ROW_M if user else GRID_STEP_M) * cell[1] * down
+
+    def _user_axes(self) -> tuple[np.ndarray, np.ndarray]:
+        """(right, down) on the table as the user sees it: the overhead image's (people sit at its bottom edge); with the
+        wrist camera as the global view (its scan image is turned round), the overhead's in the sim: base +y, +x."""
+        if self.scan_pose:
+            return np.array([0.0, 1.0]), np.array([1.0, 0.0])
+        R = self.skills._T_overhead()[:3, :3]
+        return tuple(v[:2] / np.linalg.norm(v[:2]) for v in (R[:, 0], R[:, 1]))
 
     def _slots(self) -> list[str]:
         return sorted(k for k in self.skills.poses if k.startswith("slot"))
