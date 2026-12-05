@@ -8,6 +8,7 @@ back to ``DDC_VLM_*``); tests inject a scripted transport.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
@@ -19,16 +20,21 @@ import numpy as np
 from . import poses
 from .drawers import DrawerSkills
 from .manipulator import Manipulator
-from .perception import SCAN_QUERY, Detection, Located
+from .perception import SCAN_QUERY, Detection
+from .runlog import MOTION_TOOLS, RunLog
 from .skills import FindResult, Skills
 from .vlm import Transport, _http_post
+from .world import FastPerception, Segment, Track, WorldModel, appearance, box_mask, metric_area
+
+log = logging.getLogger(__name__)
 
 SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，队友用语音和你说话。
 你能用工具看桌面、用夹爪指给人看、用腕部相机凑近看清、抓起东西放到桌上任意位置，还能查队友刚才的对话记录。
 规则：
 - 涉及桌上物体时必须调用工具，不要凭空回答位置。
 - 不确定桌上有什么、或要从几样东西里挑时，先调用 look，再用清单里的编号（如 "A"）作为 target 调用 pick / point / inspect。编号跨轮不变，同一个物体一直是同一个编号。
-- "递给我""拿过来"= pick 后 place(where="user")，放在桌上靠近用户的一侧，不是空中松手。"放到我的右上角"之类 = place(where="我的右上")：带"我的/我这边/我面前"的是靠近用户那条区域里的方位；不带的（如"放到右上"）是整张桌面的方位。方位都按俯拍画面。"它"指下面场景记忆里手里拿着或最近操作的那个物体。
+- 下面有世界模型清单时，它由感知持续更新：要的东西清单里有就直接用编号，不必先 look；名字对不上、还在命名中、或清单为空时再调用 look（带 query 时会让视觉模型在画面里挑）。
+- "递给我""拿过来"= pick 后 place(where="user")，放在桌上靠近用户的一侧，不是空中松手。"放到我的右上角"之类 = place(where="我的右上")：带"我的/我这边/我面前"的是靠近用户那条区域里的方位；不带的（如"放到右上"）是整张桌面的方位。方位都按俯拍画面。"它"指下面世界模型里手里拿着或最近操作的那个物体。
 - pick 返回 need_confirm 时不要硬抓：先 inspect 这个编号；inspect 确认了再 pick；还不确定就问用户是不是它，等用户下一句确认后再带 confirmed=true 调 pick（同一轮里带了也无效）。
 - 一次只处理用户这句话要求的事；需要几步就依次调用几个工具。
 - 工具失败时如实告诉用户原因，不要编造成功。
@@ -40,7 +46,7 @@ OVERHEAR = f"""
 
 TARGET = "look 清单里的编号（如 A），或物体描述"
 TOOLS = [
-    ("look", "看一眼工作台，列出物体（编号、名称、score、位置、大小、够不够得着）。query 不填列出全部，填了只列匹配的。只看不动。",
+    ("look", "看一眼工作台，列出物体（编号、名称、名字置信度、位置、大小、够不够得着）。query 不填列出全部，填了只列匹配的。只看不动。",
      {"query": {"type": "string", "description": "可选：物体描述，如 红色方块"}}),
     ("pick", "抓起物体（宽度 8.8 厘米以内）。认得不确定时不动，返回 need_confirm。",
      {"target": TARGET, "confirmed": {"type": "boolean", "description": "可选：上一轮问过用户、用户回答确认就是它时填 true"}}),
@@ -64,10 +70,11 @@ READONLY_TOOL_NAMES = frozenset({"look", "recall"})
 READONLY = """
 - 现在机械臂只读，只能看不能动：只有 look、recall 可用。要求移动、指、凑近看、抓取时，直接说明现在是只读模式做不到。
 - 画面来自机械臂腕部相机。这是网页文字控制台，不播报语音，这条覆盖上面"不要报坐标数字"：每个物体都照抄工具返回的 position_m，写成"基座坐标 (x, y, z) 米"，保留两位小数；不要自己换算成前后左右的方位词。
-- 物体名字由大模型从检测框里挑选，画面里没有要找的东西时也可能硬挑一个；score 是检测框的置信度（0-1）。score 低于 0.5 或名字和要找的东西对不上时，说"不太确定"。"""
+- 物体名字由大模型从检测框里挑选，画面里没有要找的东西时也可能硬挑一个；name_confidence 是名字的置信度（0-1）。低于 0.5 或名字和要找的东西对不上时，说"不太确定"。"""
 
-CONFIDENT = 0.5  # pick refuses a detection scored below this until inspect or the user confirms (ColorDetector scores are pixel areas, >1000 in sim)
-SAME_OBJECT_M = 0.03  # a new detection this close to a remembered object keeps its id
+CONFIDENT = 0.5  # pick refuses an object whose name_confidence is below this until inspect or the user confirms (ColorDetector scores are pixel areas, >1000 in sim)
+RESOLVED_CONFIDENCE = 0.7  # name_confidence of a name that came from resolve (the model picked it for the user's description)
+LOOK_WAIT_S = 8.0  # look() waits this long for the slow layer to name new objects, then lists them as 命名中
 CLEARANCE_M = 0.06  # place() keeps the object's centre this far from every other object's centre
 GRID_STEP_M = 0.10  # pitch of the 3x3 placing grid on the table
 GRID = {"左上": (-1, -1), "上": (0, -1), "右上": (1, -1), "左": (-1, 0), "中": (0, 0), "右": (1, 0), "左下": (-1, 1), "下": (0, 1), "右下": (1, 1)}
@@ -90,22 +97,6 @@ ARM_STATUS_ZH = {
     "COLLISION_OCCURRED": "碰撞防护触发",
     "JOINT_STATUS_ERR": "关节状态异常",
 }
-
-
-def _letter(n: int) -> str:
-    return chr(ord("A") + n % 26) + (str(n // 26) if n >= 26 else "")
-
-
-@dataclass
-class Seen:
-    """One remembered object; its id stays the same across looks while it stays put (or we move it)."""
-
-    label: str
-    score: float
-    located: Located
-    detection: Detection | None = None  # for the console overlay
-    confirmed: bool = False  # inspect() saw it again close up
-    asked_turn: int | None = None  # handle() turn in which pick first answered need_confirm for it
 
 
 def tool_schemas(tools=TOOLS) -> list[dict]:
@@ -166,7 +157,6 @@ class Agent:
     history_turns: int = 6
     log: list[Event] = field(default_factory=list)
     _history: list[dict] = field(default_factory=list)
-    _held: tuple[str, np.ndarray] | None = None  # (scene id or query, original top-centre) of the held object
     on_tool: Callable[[str, dict, dict], None] | None = None  # UI hook: (name, args, result)
     on_tool_start: Callable[[str, dict], None] | None = None  # e.g. say "好，我找一下" while it runs
     on_think: Callable[[str], None] | None = None  # UI hook: the LLM's text alongside its tool calls
@@ -174,11 +164,16 @@ class Agent:
     timings: list[tuple[str, float]] = field(default_factory=list)  # last handle(): (step, seconds)
     drawers: DrawerSkills | None = None  # the drawer parts box, when it is on the bench
     readonly: bool = False  # arm is read-only: offer only READONLY_TOOL_NAMES
-    _scene: dict[str, Seen] = field(default_factory=dict)  # scene memory: stable id -> object
-    _ids_used: int = 0
+    world: WorldModel = field(default_factory=WorldModel)  # 世界模型: the objects, what is held
+    fast: FastPerception | None = None  # 快层 (--perception world); None = the detector looks on demand (color / vlm / hybrid)
+    namer: object | None = None  # 慢层 world.Namer (background thread), with ``fast``
+    resolver: object | None = None  # VLMDetector: with ``fast``, picks the object a description means from the numbered view
+    runlog: RunLog = field(default_factory=RunLog)
+    summary: dict = field(default_factory=dict)  # last handle(): RunLog timing summary
     _turn: int = 0  # handle() calls so far: confirmed=true counts only after the user has spoken again
-    _full_look: bool = False  # the scene memory holds a look at everything, not only queried objects
+    _full_look: bool = False  # on-demand mode: the world model holds a look at everything, not only queried objects
     _last: str | None = None  # id of the object most recently picked or placed ("它")
+    _drawer_item: str | None = None  # drawer mode: what the gripper took out of a drawer
 
     @property
     def m(self) -> Manipulator:
@@ -187,6 +182,20 @@ class Agent:
     def handle(self, utterance: str) -> str:
         """Reply to speak; "" when overhearing and the utterance was not for us."""
         self._turn += 1
+        uid = self.runlog.begin(utterance)
+        reply = ""
+        try:
+            reply = self._handle(utterance)
+        except Exception as e:
+            reply = f"出错了：{type(e).__name__}: {e}"
+            raise
+        finally:
+            self.summary = self.runlog.end(reply)
+            log.info("%s %s", uid, self.summary["text"])
+        return reply
+
+    def _handle(self, utterance: str) -> str:
+        self._perceive("utterance")  # the world as it is when the user speaks
         system = SYSTEM + (OVERHEAR if self.overhear else "")
         tools = TOOLS
         if self.drawers:
@@ -195,17 +204,20 @@ class Agent:
         if self.readonly:
             tools = [tool for tool in tools if tool[0] in READONLY_TOOL_NAMES]
             system += READONLY
-        system += self._memory_note()
+        system += self._world_note()
         messages = [{"role": "system", "content": system}, *self._history, {"role": "user", "content": utterance}]
         reply = "抱歉，这件事我没能在限定步数内完成。"
         self.timings = []
+        n, view = 0, None  # tools so far; the overhead view after the last one
         for _ in range(self.max_steps):
             t0 = time.monotonic()
             msg = self.llm.chat(messages, tool_schemas(tools))
             self.timings.append(("llm", time.monotonic() - t0))
             calls = msg.get("tool_calls") or []
-            if calls and msg.get("content") and self.on_think:
-                self.on_think(msg["content"])
+            if calls and msg.get("content"):
+                self.runlog.event("think", text=msg["content"])
+                if self.on_think:
+                    self.on_think(msg["content"])
             messages.append({"role": "assistant", "content": msg.get("content") or "", **({"tool_calls": calls} if calls else {})})
             if not calls:
                 reply = (msg.get("content") or "").strip() or "好的。"
@@ -218,9 +230,21 @@ class Agent:
                     args = {}
                 if self.on_tool_start:
                     self.on_tool_start(name, args)
+                n += 1
+                # The view before a tool is the one after the previous tool; only the first needs its own.
+                view = view or self.runlog.frame(f"{n:02d}-{name}-before", self._view())
+                self.runlog.event("tool_start", name=name, args=args, frame=view)
                 t0 = time.monotonic()
                 result = self.run_tool(name, args)
-                self.timings.append((name, time.monotonic() - t0))
+                dt = time.monotonic() - t0
+                self.timings.append((name, dt))
+                if name in MOTION_TOOLS and not result.get("ok"):
+                    # Something went wrong (missed grasp, knocked object): look again before the next try.
+                    # After a success the world model is already right (hold / release), and the next
+                    # utterance's look confirms it: ~0.4 s of sim rendering saved per motion.
+                    self._perceive(name)
+                view = self.runlog.frame(f"{n:02d}-{name}-after", self._view())
+                self.runlog.event("tool", name=name, args=args, result=result, seconds=round(dt, 3), frame=view)
                 if self.on_tool:
                     self.on_tool(name, args, result)
                 if result.get("stop"):
@@ -237,12 +261,33 @@ class Agent:
         self._history = (self._history + [{"role": "user", "content": utterance}, {"role": "assistant", "content": reply}])[-2 * self.history_turns :]
         return reply
 
-    def _memory_note(self) -> str:
-        if not self._scene:
+    def _perceive(self, why: str) -> None:
+        if self.fast is not None:
+            self.fast.step()
+            self.runlog.event("perceive", after=why, seconds=round(self.fast.seconds, 3), version=self.world.version)
+
+    def _view(self):
+        """The overhead view now, for the run log (only read when logging)."""
+        if not self.runlog.enabled:
+            return None
+        try:
+            return self.skills.overhead.read().rgb
+        except Exception:  # noqa: BLE001 - a log picture is never worth failing a tool
+            return None
+
+    def _world_note(self) -> str:
+        objs = self.world.objects()
+        if not objs and self.fast is None:
             return ""
-        held = self._held[0] if self._held and self._held[0] in self._scene else "无"
-        seen = "，".join(f"{k}={v.label}" for k, v in self._scene.items())
-        return f"\n- 场景记忆（编号=名字，上次看到的）：{seen}。手里拿着：{held}。最近操作的物体：{self._last or '无'}。"
+        lines = []
+        for t in objs:
+            x, y, _ = t.position
+            name = "命名中" if t.pending else f"{t.name} 名字置信{t.name_confidence:.2f}"
+            where = "在手里" if t.id == self.world.held else f"位置({x:.2f},{y:.2f}) {'够得着' if self.skills.ws.contains_xy(t.position) else '够不着'}"
+            lines.append(f"{t.id} {name} {where} 大小{'x'.join(f'{v:g}' for v in t.size_cm())}cm")
+        held = self.world.held or "无"
+        return (f"\n- 世界模型（版本 {self.world.version}，只描述现在）：{'；'.join(lines) or '桌上没看到物体'}。"
+                f"手里拿着：{held}。最近操作的物体：{self._last or '无'}。")
 
     # -- tools -----------------------------------------------------------------------------------
     def run_tool(self, name: str, args: dict) -> dict:
@@ -269,64 +314,86 @@ class Agent:
         pos = None if position is None else [round(float(v), 3) for v in position]
         self.log.append(Event(time.time(), action, query, ok, pos))
 
-    def _remember(self, found: list[FindResult], replace: bool = False) -> list[str]:
-        """Give detections ids: one within SAME_OBJECT_M of a remembered object keeps that id, a new
-        one gets a letter never used before. ``replace`` (a full look) forgets what is gone, except
-        the object in the hand."""
-        held = self._held[0] if self._held else None
-        free = {k: v for k, v in self._scene.items() if k != held}
-        new: dict[str, Seen] = {}
+    def _observe(self, found: list[FindResult], full: bool) -> list[str]:
+        """On-demand mode: put the detector's (named) results into the world model; ``full`` = a look at
+        everything, so what it no longer shows is gone (the held object excepted)."""
+        segs = []
         for r in found:
-            xy = r.located.position[:2]
-            k = min(free, key=lambda k: np.linalg.norm(free[k].located.position[:2] - xy), default=None)
-            if k is None or np.linalg.norm(free[k].located.position[:2] - xy) > SAME_OBJECT_M:
-                k, confirmed, asked = _letter(self._ids_used), False, None
-                self._ids_used += 1
-            else:
-                old = free.pop(k)
-                confirmed, asked = old.confirmed, old.asked_turn
-            new[k] = Seen(r.detection.label, float(r.detection.score), r.located, r.detection, confirmed, asked)
-        if replace:
-            self._scene = {k: v for k, v in self._scene.items() if k == held}
+            region = r.detection.mask if r.detection.mask is not None else box_mask(r.frame.rgb.shape[:2], r.detection.bbox)
+            segs.append(Segment(r.located, r.detection.bbox, r.detection.mask, appearance(r.frame.rgb, region), None,
+                                r.detection.label, float(r.detection.score), metric_area(r.frame, region)))
+        if full:
             self._full_look = True
-        self._scene.update(new)
-        return list(new)
+        frame = found[0].frame if found else None
+        return self.world.observe(segs, source=f"detector@{frame.timestamp:.2f}" if frame else "detector", full=full, frame=frame, miss_limit=1)
 
-    def _find(self, target: str) -> tuple[str, Seen] | None:
+    def _find(self, target: str) -> tuple[str, Track] | None:
         k = target.strip().upper()
-        if k in self._scene:
-            return k, self._scene[k]
+        if (t := self.world.get(k)) is not None:
+            return k, t
         if ID.fullmatch(k):  # a stale id: searching the text "C" would grab whatever the detector likes
             return None
+        if self.fast is not None:
+            ids = self._resolve(target)
+            return (ids[0], self.world.get(ids[0])) if ids else None
         res = self.skills.find(target, park=not self.readonly)
         if res is None:
             return None
-        (k,) = self._remember([res])
-        return k, self._scene[k]
+        (k,) = self._observe([res], full=False)
+        return k, self.world.get(k)
+
+    def _resolve(self, query: str) -> list[str]:
+        """World mode: ids of the objects matching a description, best first: names that contain it (or
+        are contained in it), else the vision LLM picks from the numbered current view (written back)."""
+        objs = [t for t in self.world.objects() if t.id != self.world.held]
+        q = query.strip()
+        hits = [t.id for t in objs if t.name and not t.pending and (t.name in q or q in t.name)]
+        if hits or self.resolver is None:
+            return hits
+        w = self.world
+        with w.changed:
+            frame = w.frame
+            cands = [t for t in objs if t.present and t.mask is not None and t.frame_seq == w.frame_seq]
+        if frame is None or not cands:
+            return []
+        picks = self.resolver.pick(frame.rgb, [Detection(t.name, t.bbox, t.name_confidence, t.mask) for t in cands], q)
+        for i, name in picks:
+            t = cands[i]
+            if name and (t.pending or not t.name):  # the description named it before the namer did
+                w.set_name(t.id, t.rev, name, confidence=RESOLVED_CONFIDENCE, by="resolve")
+        self.runlog.event("resolve", query=q, ids=[cands[i].id for i, _ in picks])
+        return [cands[i].id for i, _ in picks]
 
     @staticmethod
     def _missing(target: str) -> str:
         return f"不认识编号 {target}，先 look" if ID.fullmatch(target.strip().upper()) else "没有在桌面上找到"
 
+    def _describe(self, t: Track) -> dict:
+        out = {"id": t.id, "name": t.name or "命名中", "name_confidence": round(float(t.name_confidence), 2),
+               "position_m": [round(float(v), 3) for v in t.position], "size_cm": t.size_cm(),
+               "reachable": bool(self.skills.ws.contains_xy(t.position))}  # numpy bool is not JSON
+        if t.pending:
+            out["naming"] = True
+        return out
+
     def _t_look(self, query: str = "") -> dict:
         query = query.strip()
-        found = self.skills.scan(park=not self.readonly, query=query or SCAN_QUERY)  # read-only: never try to move
-        ids = self._remember(found, replace=not query)
+        if self.fast is not None:  # world mode: read the world model, no vision call unless a description needs one
+            if not query and self.world.pending():
+                t0 = time.monotonic()
+                done = self.world.wait_named(LOOK_WAIT_S)
+                self.runlog.event("wait_naming", seconds=round(time.monotonic() - t0, 3), done=done)
+            ids = self._resolve(query) if query else [t.id for t in self.world.objects()]
+        else:
+            ids = self._observe(self.skills.scan(park=not self.readonly, query=query or SCAN_QUERY), full=not query)  # read-only: never try to move
         self._record("look", query or f"{len(ids)} 个物体", True)
-        objects = [
-            {
-                "id": k,
-                "name": r.detection.label,
-                "score": round(float(r.detection.score), 2),
-                "position_m": [round(float(v), 3) for v in r.located.position],
-                "size_cm": [round(r.located.length * 100, 1), round(r.located.width * 100, 1)],
-                "reachable": bool(self.skills.ws.contains_xy(r.located.position)),  # numpy bool is not JSON
-            }
-            for k, r in zip(ids, found)
-        ]
+        objects = [self._describe(t) for k in ids if (t := self.world.get(k)) is not None]
         if not objects:
             return {"ok": False, "error": "没有找到" + (query or "物体")}
-        return {"ok": True, "objects": objects, **({"holding": self._held[0]} if self._held else {})}
+        out = {"ok": True, "objects": objects, **({"holding": self.world.held} if self.world.held else {})}
+        if any(o.get("naming") for o in objects):
+            out["note"] = "标 naming 的物体还在认，名字稍后才有；可以如实告诉用户还在认"
+        return out
 
     def _t_point(self, target: str) -> dict:
         hit = self._find(target)
@@ -354,7 +421,7 @@ class Agent:
         rgb = self.skills.wrist.read().rgb
         h, w = rgb.shape[:2]
         # Only a detection near the image centre is the object under the camera, not a neighbour.
-        dets = [d for d in self.skills.detector.detect(rgb, seen.label) if abs(d.center[0] - w / 2) < w / 4 and abs(d.center[1] - h / 2) < h / 4]
+        dets = [d for d in self.skills.detector.detect(rgb, seen.name or "物体") if abs(d.center[0] - w / 2) < w / 4 and abs(d.center[1] - h / 2) < h / 4]
         best = dets[0] if dets else None
         seen.confirmed = best is not None and best.score >= CONFIDENT
         self._record("inspect", target, seen.confirmed, loc.position)
@@ -370,11 +437,11 @@ class Agent:
             ok = d.pick(target)
             self._record(f"pick:{d.open_id}", target, ok)
             if ok:
-                self._held = (target, d.box.inside_point(d.open_id, d.box.max_pull))
+                self._drawer_item = target
                 return {"ok": True}
             return {"ok": False, "error": "没能从抽屉里夹起来"}
-        if not self._full_look:  # place() must know everything on the table to keep clear of it
-            self._remember(self.skills.scan(), replace=True)
+        if self.fast is None and not self._full_look:  # place() must know everything on the table to keep clear of it
+            self._observe(self.skills.scan(), full=True)
         hit = self._find(target)
         if hit is None:
             self._record("pick", target, False)
@@ -383,20 +450,21 @@ class Agent:
         loc = seen.located
         # The model fills confirmed=true itself: it counts only if we asked in an earlier turn, i.e. the user has answered.
         user_said = str(confirmed).lower() == "true" and seen.asked_turn is not None and seen.asked_turn < self._turn
-        if seen.score < CONFIDENT and not seen.confirmed and not user_said:
+        if seen.name_confidence < CONFIDENT and not seen.confirmed and not user_said:
             self._record("pick", target, False, loc.position)
             if seen.asked_turn is None:
                 seen.asked_turn = self._turn
-            return {"ok": False, "need_confirm": True, "id": k, "name": seen.label, "score": round(seen.score, 2),
-                    "reason": f"识别置信度 {seen.score:.2f} 低于 {CONFIDENT}：先 inspect 凑近确认；还不确定就问用户，"
+            return {"ok": False, "need_confirm": True, "id": k, "name": seen.name, "name_confidence": round(seen.name_confidence, 2),
+                    "reason": f"名字置信度 {seen.name_confidence:.2f} 低于 {CONFIDENT}：先 inspect 凑近确认；还不确定就问用户，"
                               "等用户下一句确认后再带 confirmed=true 调 pick（同一轮里带 confirmed=true 无效）"}
         ok = self.m.grasp(loc.position, loc.width, loc.grasp_yaw)  # default force: the SDK's 1 N
         self._record("pick", target, ok, loc.position)
         if ok:
-            self._held, self._last = (k, loc.position.copy()), k
+            self.world.hold(k)
+            self._last = k
             return {"ok": True, "id": k}
         if self.m.state()["holding"]:  # closed on it but the lift failed: still in the hand, place() must work
-            self._held = (k, loc.position.copy())
+            self.world.hold(k)
         return self._failed("没抓住（可能太宽或滑落）")
 
     def _t_place(self, where: str) -> dict:
@@ -404,7 +472,7 @@ class Agent:
         if self.drawers:
             if where.lower() not in USER_WORDS:
                 return {"ok": False, "error": "抽屉模式只能 place(where=\"user\") 把东西递出去"}
-            query = self._held[0] if self._held else "物体"
+            query = self._drawer_item or "物体"
             try:
                 if not self.m.state()["holding"]:
                     poses.require_handover(self.skills.poses)
@@ -415,25 +483,25 @@ class Agent:
                 return {"ok": False, "error": str(e), "stop": True}
             self._record("place:user", query, ok)
             if ok:
-                self._held = None
+                self._drawer_item = None
             return {"ok": ok}
-        if not self.m.state()["holding"] or self._held is None:
+        if not self.m.state()["holding"] or self.world.held is None:
             return {"ok": False, "error": "手里没有东西，先 pick"}
-        k, origin = self._held
+        k, origin = self.world.held, self.world.held_from
         target = self._where(where, k, origin)
         if isinstance(target, dict):
             return target
         ok = self.m.release_at(target)
-        name = f"{k}（{self._scene[k].label}）" if k in self._scene else k
+        t = self.world.get(k)
+        name = f"{k}（{t.name}）" if t is not None and t.name else k
         self._record(f"place:{where}", name, ok, None if isinstance(target, str) else target)
         if not ok:
             return self._failed("没放下")
-        self._held, self._last = None, k
+        self._last = k
         if isinstance(target, str):  # into the tool box: no longer on the table
-            self._scene.pop(k, None)
+            self.world.release(k, None)
             return {"ok": True, "id": k}
-        if k in self._scene:
-            self._scene[k].located.position = target.copy()
+        self.world.release(k, target)
         return {"ok": True, "id": k, "position_m": [round(float(v), 3) for v in target]}
 
     def _where(self, where: str, held: str, origin: np.ndarray) -> np.ndarray | str | dict:
@@ -446,7 +514,7 @@ class Agent:
         elif w.startswith("slot"):
             return where if where in self.skills.poses else {"ok": False, "error": f"没有示教过 {where}", "slots": self._slots()}
         elif w.startswith("next_to:"):
-            ref = self._scene.get(where.split(":", 1)[1].strip().upper())
+            ref = self.world.get(where.split(":", 1)[1].strip().upper())
             if ref is None:
                 return {"ok": False, "error": f"不认识 {where}，先 look 拿编号"}
             xy = ref.located.position[:2]
@@ -480,9 +548,9 @@ class Agent:
         g = np.mgrid[0 : ws.r_max : 0.005, -ws.r_max : ws.r_max : 0.005].reshape(2, -1).T
         r = np.hypot(g[:, 0], g[:, 1])
         ok = (r >= ws.r_min + edge) & (r <= ws.r_max - edge) & (g[:, 0] >= ws.min_x + edge)
-        for k, v in self._scene.items():
-            if k != skip:
-                ok &= np.linalg.norm(g - v.located.position[:2], axis=1) >= CLEARANCE_M
+        for t in self.world.objects():
+            if t.id != skip:
+                ok &= np.linalg.norm(g - t.position[:2], axis=1) >= CLEARANCE_M
         if not ok.any():
             return None
         g = g[ok]
@@ -531,3 +599,4 @@ class Agent:
             except Exception as e:  # noqa: BLE001 - memory is best-effort
                 out["conversation_error"] = f"{type(e).__name__}: {e}"
         return out
+

@@ -1,0 +1,272 @@
+"""World model: tracking, the fast layer on MuJoCo segmentation, the slow-layer namer, the Agent reading
+the world model, and the run log. No network: models are scripted."""
+
+import json
+import time
+
+import numpy as np
+import pytest
+
+from ddc import poses, trace
+from ddc.agent import LLM, Agent
+from ddc.perception import Located
+from ddc.runlog import RunLog
+from ddc.skills import Skills
+from ddc.world import MISS_LIMIT, FastPerception, Namer, Segment, WorldModel
+
+BODIES = ("red_block", "blue_cylinder", "green_block", "yellow_block")
+NAMES = {"red_block": "红色方块", "blue_cylinder": "蓝色圆柱", "green_block": "绿色长方块", "yellow_block": "黄色方块"}
+
+
+def seg(x, y, colour=0, area=400):
+    app = np.zeros(48)
+    app[colour] = 1.0
+    mask = np.zeros((20, 20), bool)
+    mask.flat[:area] = True
+    return Segment(Located(np.array([x, y, 0.04]), 0.04, area, 0.04, 0.04, 0.0), (0, 0, 20, 20), mask, app, np.zeros((8, 8, 3), np.uint8), area=area * 1e-6)
+
+
+def test_tracking_keeps_ids_moves_adds_and_drops():
+    w = WorldModel()
+    events = []
+    w.listeners.append(events.append)
+    assert w.observe([seg(0.30, 0.10, 0), seg(0.25, -0.12, 5)], "f1") == ["A", "B"]
+    assert all(t.pending for t in w.objects())
+    v = w.version
+    assert w.observe([seg(0.301, 0.10, 0), seg(0.25, -0.12, 5)], "f2") == ["A", "B"]  # still: same ids, nothing to log
+    assert w.version == v
+    assert w.observe([seg(0.32, 0.10, 0), seg(0.25, -0.12, 5)], "f3") == ["A", "B"]  # nudged 2 cm
+    assert events[-1]["kind"] == "moved" and events[-1]["id"] == "A"
+    np.testing.assert_allclose(w.get("A").position[:2], (0.32, 0.10))
+    assert w.observe([seg(0.32, 0.10, 0), seg(0.25, -0.12, 5), seg(0.40, 0.0, 9)], "f4")[2] == "C"  # new object, new id
+    for i in range(MISS_LIMIT):  # B taken away
+        w.observe([seg(0.32, 0.10, 0), seg(0.40, 0.0, 9)], f"g{i}")
+    assert w.get("B") is None and events[-1]["kind"] == "gone"
+    assert w.observe([seg(0.25, -0.12, 5)], "h", full=False) == ["B"]  # put back: same id, its name kept
+    assert events[-1]["kind"] == "back"
+    w.set_name("C", w.tracks["C"].rev, "黄色方块", confidence=0.9, by="t")
+    assert w.observe([seg(0.20, 0.20, 9)], "i", full=False) == ["C"]  # carried far by hand: found by appearance
+    assert w.get("C").pending and events[-1]["kind"] == "moved"  # and its name is checked again
+    assert w.set_name("C", 0, "旧名字") is False  # a name for the object as it was is dropped
+
+
+def test_partly_hidden_object_keeps_its_geometry():
+    w = WorldModel()
+    w.observe([seg(0.30, 0.10, 0, area=400)], "f1")
+    w.observe([seg(0.315, 0.10, 0, area=120)], "f2")  # the arm covers most of it
+    np.testing.assert_allclose(w.get("A").position[:2], (0.30, 0.10))
+    w.observe([seg(0.31, 0.10, 0, area=320)], "f3", hidden=lambda t: True)  # a fifth, with the arm right above it
+    np.testing.assert_allclose(w.get("A").position[:2], (0.30, 0.10))
+    w.observe([seg(0.31, 0.10, 0, area=320)], "f4", hidden=lambda t: False)  # nothing in front: it really moved
+    np.testing.assert_allclose(w.get("A").position[:2], (0.31, 0.10))
+
+
+def test_visible_end_of_a_mostly_hidden_long_tool_is_that_tool():
+    w = WorldModel()
+    pliers = seg(0.25, 0.22, 3, area=400)
+    pliers.located.length = 0.13
+    w.observe([pliers], "f1")
+    assert w.observe([seg(0.20, 0.235, 3, area=30)], "f2") == ["A"]  # only the handle end shows past the arm
+    np.testing.assert_allclose(w.get("A").position[:2], (0.25, 0.22))
+
+
+def test_hold_and_release_move_without_renaming():
+    w = WorldModel()
+    w.observe([seg(0.30, 0.10, 0)], "f1")
+    w.set_name("A", 0, "红色方块", confidence=0.9)
+    w.hold("A")
+    for i in range(MISS_LIMIT + 1):
+        w.observe([], f"f{i}")  # not on the table while held, and that is fine
+    assert w.get("A") is not None and w.held == "A"
+    w.release("A", np.array([0.36, 0.0, 0.04]))
+    t = w.get("A")
+    assert not t.pending and t.name == "红色方块" and w.held is None
+    np.testing.assert_allclose(t.position[:2], (0.36, 0.0))
+    assert w.observe([seg(0.365, 0.0, 0)], "f9") == ["A"]  # the fast layer confirms the spot
+
+
+@pytest.fixture
+def fast(world):
+    world.settle(0.3)
+    cam = world.cameras["overhead"]
+    w = WorldModel()
+    return w, FastPerception(w, cam.read_segmented, cam.true_pose())
+
+
+def test_segmentation_fast_layer_gives_geometry_but_no_names(world, fast):
+    w, fp = fast
+    frame, masks = world.cameras["overhead"].read_segmented()
+    assert all(isinstance(m, np.ndarray) and m.dtype == bool for m in masks) and len(masks) == 4  # masks only
+    assert sorted(fp.step()) == ["A", "B", "C", "D"]
+    for t in w.objects():
+        assert t.pending and t.name == "" and t.category == "" and t.name_confidence == 0.0
+        assert t.source.startswith("seg@")
+        truth = min(BODIES, key=lambda b: np.linalg.norm(world.object_pose(b)[:2, 3] - t.position[:2]))
+        assert np.linalg.norm(world.object_pose(truth)[:2, 3] - t.position[:2]) < 0.01
+    blob = json.dumps([vars(t) for t in w.objects()], default=lambda o: None)
+    assert not any(b in blob or b.split("_")[0] in blob for b in BODIES)
+    v = w.version
+    fp.step()
+    assert w.version == v  # nothing moved: no churn
+
+
+class FakeNamer:
+    """Stands in for qwen4-max: names tiles from a queue, records every call."""
+
+    model = "fake-vl"
+
+    def __init__(self, names, delay=0.0):
+        self.names, self.calls, self.delay = names, [], delay
+
+    def _ask(self, rgb, prompt):
+        time.sleep(self.delay)
+        n = int(prompt.split("numbered 1 to ")[1].split(".")[0])
+        self.calls.append((rgb.shape, n))
+        return json.dumps([{"id": i + 1, "name": self.names.pop(0), "category": "积木", "color": "红", "confidence": 0.9} for i in range(n)])
+
+
+def test_namer_names_only_pending_objects_in_one_call(fast):
+    w, fp = fast
+    fp.step()
+    w.set_name("A", 0, "已知物体", confidence=0.8)
+    vlm = FakeNamer(["一", "二", "三"])
+    namer = Namer(w, vlm)
+    namer.name_batch([(t.id, t.rev, t.crop) for t in w.pending()])
+    assert len(vlm.calls) == 1 and vlm.calls[0][1] == 3  # one image, three tiles
+    assert not w.pending() and w.get("A").name == "已知物体"
+    t = w.get("B")
+    assert sorted(w.get(k).name for k in "BCD") == ["一", "三", "二"]
+    assert t.name == "一" and t.category == "积木" and t.attributes == {"color": "红"} and t.named_by == "namer:fake-vl"
+    namer.start()  # nothing pending: the thread makes no call
+    assert w.wait_named(0.5)
+    namer.close()
+    assert len(vlm.calls) == 1
+
+
+def name_from_truth(world, w):
+    for t in w.pending():
+        truth = min(BODIES, key=lambda b: np.linalg.norm(world.object_pose(b)[:2, 3] - t.position[:2]))
+        w.set_name(t.id, t.rev, NAMES[truth], confidence=0.9, by="truth")
+
+
+class Resolver:
+    def __init__(self, pick=None):
+        self.queries, self._pick = [], pick
+
+    def pick(self, rgb, dets, query):
+        self.queries.append(query)
+        return self._pick(dets) if self._pick else []
+
+
+class Script:
+    def __init__(self, *messages):
+        self.queue, self.requests = list(messages), []
+
+    def __call__(self, url, headers, body, timeout):
+        self.requests.append(json.loads(json.dumps(body)))
+        return {"choices": [{"message": self.queue.pop(0)}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}
+
+
+def call(name, cid="c1", **args):
+    return {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+
+
+@pytest.fixture
+def world_agent(world, fast, tmp_path):
+    w, fp = fast
+    cam = world.cameras["overhead"]
+
+    class NoDetector:
+        def detect(self, rgb, query):
+            pytest.fail("world mode asked the on-demand detector")
+
+    skills = Skills(world.arm, cam, cam.true_pose(), NoDetector(), wrist=world.cameras["wrist"], poses=poses.load(tmp_path / "none.json"))
+
+    def make(script, resolver=None, runlog=None):
+        rl = runlog or RunLog()
+        agent = Agent(skills, LLM("http://llm.invalid/v1", "secret-key", "m", transport=rl.transport("agent", script)),
+                      world=w, fast=fp, resolver=resolver or Resolver(lambda d: pytest.fail("resolve called")), runlog=rl)
+        w.listeners.append(rl.world)
+        return agent
+
+    fp.step()
+    name_from_truth(world, w)
+    return make
+
+
+def test_look_reads_the_world_model_and_the_prompt_lists_it(world, world_agent):
+    s = Script({"tool_calls": [call("look")]}, {"content": "桌上有四样东西。"})
+    agent = world_agent(s)
+    agent.handle("桌上有什么")
+    res = json.loads(s.requests[-1]["messages"][-1]["content"])
+    assert sorted(o["name"] for o in res["objects"]) == sorted(NAMES.values())
+    assert all(o["name_confidence"] == 0.9 and len(o["size_cm"]) == 3 for o in res["objects"])
+    system = s.requests[0]["messages"][0]["content"]
+    assert "世界模型（版本" in system and "红色方块" in system and "够得着" in system
+
+
+def test_unmatched_description_is_resolved_once_and_written_back(world, world_agent):
+    def blue(dets):
+        return [(next(i for i, d in enumerate(dets) if d.label == "蓝色圆柱"), "蓝色圆柱")]
+
+    r = Resolver(blue)
+    agent = world_agent(Script(), resolver=r)
+    res = agent.run_tool("look", {"query": "圆的那个"})
+    assert r.queries == ["圆的那个"] and [o["name"] for o in res["objects"]] == ["蓝色圆柱"]
+    assert agent.run_tool("look", {"query": "红色方块"})["objects"][0]["name"] == "红色方块"  # a name match needs no call
+    assert r.queries == ["圆的那个"]
+    assert agent.run_tool("point", {"target": "圆的那个"})["ok"] and len(r.queries) == 2
+
+
+def test_hand_over_then_place_keeps_the_world_model_true(world, world_agent):
+    s = Script(
+        {"tool_calls": [call("pick", target="红色方块")]},
+        {"tool_calls": [call("place", cid="c2", where="user")]},
+        {"content": "给你了。"},
+    )
+    agent = world_agent(s)
+    red = next(t.id for t in agent.world.objects() if t.name == "红色方块")
+    agent.handle("把红色方块递给我")
+    assert [r["ok"] for r in (json.loads(m["content"]) for m in s.requests[-1]["messages"] if m["role"] == "tool")] == [True, True]
+    world.settle(0.5)
+    t = agent.world.get(red)
+    assert sorted(o.id for o in agent.world.objects()) == ["A", "B", "C", "D"]  # nothing phantom while it was in the hand
+    assert t.name == "红色方块" and not t.pending and agent.world.held is None
+    np.testing.assert_allclose(t.position[:2], world.object_pose("red_block")[:2, 3], atol=0.015)
+
+
+def test_held_object_is_not_new_and_hidden_ones_are_not_gone(world, world_agent):
+    agent = world_agent(Script())
+    red = next(t.id for t in agent.world.objects() if t.name == "红色方块")
+    assert agent.run_tool("pick", {"target": red})["ok"]
+    for _ in range(MISS_LIMIT + 1):
+        agent.fast.step()
+    # The raised arm hides one block from the overhead camera: still on the bench, not gone.
+    assert sorted(o.id for o in agent.world.objects()) == ["A", "B", "C", "D"] and agent.world.held == red
+
+
+def test_run_log_files_and_trace(world, world_agent, tmp_path, capsys):
+    rl = RunLog(tmp_path / "run")
+    s = Script({"content": "看看", "tool_calls": [call("look")]}, {"content": "有四样。"})
+    agent = world_agent(s, runlog=rl)
+    agent.world.tracks["A"].pending, agent.world.tracks["A"].rev = True, 1  # one still being named
+    namer = Namer(agent.world, FakeNamer(["新名字"], delay=1.5)).start()
+    agent.handle("桌上有什么")
+    namer.close()
+    run = tmp_path / "run"
+    events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
+    assert [e["step"] for e in events] == ["user", "perceive", "think", "tool_start", "wait_naming", "tool", "reply", "summary"]
+    assert all(e["utterance_id"] == "u001" for e in events)
+    assert events[-1]["llm"]["agent"]["n"] == 2 and "对话模型 2 次" in events[-1]["text"] and agent.summary == {k: v for k, v in events[-1].items() if k not in ("ts", "utterance_id", "step")}
+    assert (run / events[3]["frame"]).exists() and (run / events[5]["frame"]).exists()
+    llm = [json.loads(line) for line in (run / "llm.jsonl").read_text().splitlines()]
+    agent_calls = [c for c in llm if c["purpose"] == "agent"]
+    assert len(agent_calls) == 2 and agent_calls[0]["usage"] == {"prompt_tokens": 10, "completion_tokens": 2}
+    assert "secret-key" not in (run / "llm.jsonl").read_text()
+    world_log = [json.loads(line) for line in (run / "world.jsonl").read_text().splitlines()]
+    assert any(e["kind"] == "named" and e["name"] == "新名字" for e in world_log)
+    trace.main([str(run), "u001"])
+    out = capsys.readouterr().out
+    assert "user: 桌上有什么" in out and "LLM[agent]" in out and "-> look" in out and "summary: 耗时" in out and "named A 新名字" in out
+    trace.main([str(run)])
+    assert "u001  桌上有什么" in capsys.readouterr().out

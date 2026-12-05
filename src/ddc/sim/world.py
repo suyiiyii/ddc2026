@@ -252,6 +252,11 @@ class SimCamera:
         self._rgb = mujoco.Renderer(m, mount.height, mount.width)
         self._depth = mujoco.Renderer(m, mount.height, mount.width)
         self._depth.enable_depth_rendering()
+        self._seg: mujoco.Renderer | None = None  # made on first read_segmented(), kept like the others
+        # Loose objects are the bodies on a free joint: segments are told apart by that, never by name.
+        self._loose = np.zeros(m.nbody, bool)
+        for b in range(m.nbody):
+            self._loose[b] = m.body_jntnum[b] > 0 and m.jnt_type[m.body_jntadr[b]] == mujoco.mjtJoint.mjJNT_FREE
         fy = (mount.height / 2) / math.tan(math.radians(m.cam_fovy[self._cam_id]) / 2)
         self._intr = CameraIntrinsics(
             width=mount.width,
@@ -274,6 +279,21 @@ class SimCamera:
         depth[(depth < self.mount.min_depth) | (depth > self.mount.max_depth)] = 0.0
         return RGBDFrame(rgb=rgb, depth_m=depth, intrinsics=self._intr, timestamp=self.world.time)
 
+    def read_segmented(self) -> tuple[RGBDFrame, list[np.ndarray]]:
+        """A frame plus one boolean mask per visible loose object (MuJoCo segmentation rendering),
+        in no meaningful order and without names: the fast layer must not learn what the objects are."""
+        frame = self.read()
+        if self._seg is None:
+            self._seg = mujoco.Renderer(self.world.model, self.mount.height, self.mount.width)
+            self._seg.enable_segmentation_rendering()
+        self._seg.update_scene(self.world.data, camera=self._cam_id)
+        ids = self._seg.render()
+        m = self.world.model
+        geom = np.where(ids[..., 1] == mujoco.mjtObj.mjOBJ_GEOM, ids[..., 0], -1)
+        body = np.where(geom >= 0, m.body_rootid[m.geom_bodyid[np.clip(geom, 0, None)]], -1)  # parts of one object share the root
+        loose = np.where((body >= 0) & self._loose[np.clip(body, 0, None)], body, -1)
+        return frame, [loose == b for b in np.unique(loose) if b >= 0]
+
     def true_pose(self) -> np.ndarray:
         """Ground-truth ``T_base_cam`` in the OpenCV camera convention (sim only)."""
         d = self.world.data
@@ -281,8 +301,9 @@ class SimCamera:
         return T_base_mjcam @ T_MJCAM_CVCAM
 
     def close(self) -> None:
-        self._rgb.close()
-        self._depth.close()
+        for r in (self._rgb, self._depth, self._seg):
+            if r is not None:
+                r.close()
 
 
 def _quintic(s: float) -> float:

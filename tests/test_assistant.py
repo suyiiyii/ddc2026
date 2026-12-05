@@ -131,7 +131,7 @@ def test_drawer_handover(tmp_path, monkeypatch, backend, taught):
         # A second tool in the same model response must not run after refusal.
         calls.append({"id": "2", "function": {"name": "close_drawer", "arguments": "{}"}})
     llm = Mock(chat=Mock(side_effect=[{"tool_calls": calls}, {"content": "递好了。"}]))
-    monkeypatch.setattr(assistant.LLM, "from_env", lambda: llm)
+    monkeypatch.setattr(assistant.LLM, "from_env", lambda **kw: llm)
     monkeypatch.delenv("ALLDAYREC_URL", raising=False)
     monkeypatch.delenv("LIVE_RECORD_URL", raising=False)
     arm = HandoverArm()
@@ -203,6 +203,7 @@ class FakeArm:
 
     def resume(self):
         self.halted = False
+        return True
 
 
 class FakeAgent:
@@ -210,6 +211,7 @@ class FakeAgent:
 
     def __init__(self, reply="好的。", during=None):
         self.skills = SimpleNamespace(arm=FakeArm())
+        self.m = self.skills.arm  # Session stops / resumes through L1 (agent.m)
         self.reply, self.during, self.heard, self.timings = reply, during, [], []
         self.on_tool_start = None
 

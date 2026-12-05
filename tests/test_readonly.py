@@ -103,7 +103,6 @@ def test_extrinsics_follow_the_flange(rig):
     np.testing.assert_allclose(skills.find("剪刀", park=False).located.position, [0.25, -0.06, 0.2], atol=0.005)
     rig.state.T = flange(0.3, 0.1, 0.45)  # the teammate moved the arm
     np.testing.assert_allclose(skills.find("剪刀", park=False).located.position, [0.35, 0.04, 0.15], atol=0.005)
-    assert skills.last_view[1][0].label == "剪刀"
 
 
 def test_readonly_agent_offers_only_looking(rig):
@@ -121,7 +120,7 @@ def test_readonly_agent_offers_only_looking(rig):
     for name, args in [("pick", {"target": "剪刀"}), ("point", {"target": "剪刀"}), ("inspect", {"target": "剪刀"}), ("place", {"where": "user"}), ("go_home", {})]:
         assert agent.run_tool(name, args) == {"ok": False, "error": "只读模式：机械臂不能动"}
     (res,) = agent.run_tool("look", {"query": "剪刀"})["objects"]
-    assert res["id"] == "A" and res["name"] == "剪刀" and res["score"] == 0.42
+    assert res["id"] == "A" and res["name"] == "剪刀" and res["name_confidence"] == 0.42
 
 
 def test_readonly_agent_never_tries_to_park(rig, monkeypatch):
@@ -132,16 +131,3 @@ def test_readonly_agent_never_tries_to_park(rig, monkeypatch):
     agent = Agent(skills, LLM("http://llm.invalid/v1", "k", "m"), readonly=True)
     assert agent.run_tool("look", {})["ok"] and agent.run_tool("look", {"query": "剪刀"})["ok"]
     assert rig.state.calls == []  # no motion, not even a joint read for the park check
-
-
-def test_failed_find_keeps_the_look_overlay(rig):
-    class Nothing:
-        def detect(self, rgb, query):
-            return []
-
-    skills = Skills(rig.arm, rig.cameras["overhead"], rig.T_base_overhead(), OffCentreDetector())
-    skills.scan(park=False)
-    view = skills.last_view
-    skills.detector = Nothing()
-    assert skills.find("杯子", park=False) is None
-    assert skills.last_view is view

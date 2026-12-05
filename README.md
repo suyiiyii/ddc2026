@@ -12,8 +12,27 @@ DDC 2026 地瓜机器人黑客松：工作台机械臂助手（PiPER-X + Gemini 
 
 ```bash
 # 板子上（X5 仿真）：先 set -a; . ~/ddc.env; set +a; source scripts/env.sh
-python3 -m ddc.console --backend sim --detector vlm                    # 只本机：http://127.0.0.1:8080/
+python3 -m ddc.console --backend sim                                  # 只本机：http://127.0.0.1:8080/（--perception world）
+python3 -m ddc.console --backend sim --perception vlm                 # 旧路径对照：每次 look 整图问视觉大模型
 DDC_CONSOLE_TOKEN=... python3 -m ddc.console --host 0.0.0.0           # 局域网：http://<板子IP>:8080/?token=...
 ```
 
 Agent 工具：`look`（编号 A、B、C… 跨轮不变）、`pick`（认不准先 `inspect` 或问人）、`place(where)`（`user` 放到桌上靠近人的一侧、九宫格方位按俯拍画面、`back`、`slot_N`、`next_to:编号`、`x,y`）、`point`、`inspect`、`go_home`、`recall`。L1 接口 v2（`grasp` / `release_at` / `move_to` / `stop` / `state`）见 `src/ddc/manipulator.py`；仿真里由 `Skills` 实现，真机（M2）改为调用队友的 ROS 2 技能。
+
+## 世界模型（World Model）
+
+世界模型是机器人对当前工作台的共享状态：有哪些物体、各在哪、多大、叫什么、手里拿着什么。它由感知持续更新，是识别、Agent、控制台、日志共用的唯一真源，**只描述现在，不做预测**（状态估计意义上的世界模型，不是 Cosmos 那种预测型）。代码：`src/ddc/world.py` 的 `WorldModel`。
+
+- **物体**：一条带稳定编号（A、B…）的记录（`Track`）：位置、尺寸、名字、类别、属性、名字置信度、最后看到的时间和来源帧。
+- **快层**（`FastPerception`）：分割 + 跟踪，只出几何。仿真用 MuJoCo 分割渲染（`SimCamera.read_segmented`，只给掩码、不给名字）；真机之后换 S100P BPU 上的 YOLOE。按 3D 位置（远距离移动再看外观）关联已有物体；新出现、被别人挪远的物体标为待命名；被机械臂挡住的不算消失。
+- **慢层**（`Namer`）：后台把待命名物体的特写拼成一张带编号的图，调一次 qwen4-max（`DDC_NAMER_MODEL` 可换），写回名字。
+- **版本**：世界模型每变一次加 1。
+
+Agent 每轮把世界模型清单放进系统提示，`look` 直接读它，不再每次问视觉大模型；描述对不上名字时 `resolve` 让视觉大模型在当前编号图上挑一次。`--perception` 选项：`world`（仿真默认）、`color`、`vlm`（按需整图识别，留作对照）、`yoloe`、`hybrid`（板子）。
+
+每次启动写 `runs/<时间>/`：`events.jsonl`（每步）、`llm.jsonl`（每次模型调用，图片存 `frames/`，不记密钥）、`world.jsonl`（世界模型每次变化）、`frames/`、`run.log`。每句话结束有一条耗时汇总。回放一句话：
+
+```bash
+python -m ddc.trace runs/20261205-203956          # 每句话和耗时汇总
+python -m ddc.trace runs/20261205-203956 u002     # 这句话的完整时间线
+```

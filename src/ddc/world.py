@@ -1,0 +1,430 @@
+"""世界模型（World Model）: what is on the workbench right now, the one source of truth shared by
+perception, the Agent, the console and the run log. It only describes the present; it never predicts.
+
+- ``WorldModel``: thread-safe set of 物体 (``Track``: stable letter id, geometry, name), what the
+  gripper holds, and a 版本 (``version``) that goes up by one on every change.
+- 快层 ``FastPerception``: segmentation + tracking, geometry only. A segmenter hands over instance
+  masks without names (sim: MuJoCo segmentation rendering, ``SimCamera.read_segmented``; real, later:
+  YOLOE on the S100P BPU behind the same ``read`` callable); masks + depth + extrinsics give each
+  object's position and size, and ``WorldModel.observe`` associates them with known objects by 3D
+  position (plus appearance for objects that moved far). New or moved objects become 待命名.
+- 慢层 ``Namer``: a background thread that names every pending object with one vision-LLM call per
+  batch (numbered crops tiled into one image; qwen4-max via ``DDC_VLM_*``) and writes the names back.
+
+Old on-demand detectors (``--perception color|vlm``) feed the same ``observe`` with named segments.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+import cv2
+import numpy as np
+
+from .interfaces import RGBDFrame
+from .perception import Detection, Located, locate
+
+log = logging.getLogger(__name__)
+
+ASSOC_M = 0.03  # an observation this close (xy) to a known object (or on its footprint) is that object
+MOVED_M = 0.01  # ...and counts as moved (world.jsonl "moved") past this
+APPEARANCE_SAME = 0.6  # histogram intersection: a far-moved or returning object must look this alike
+OCCLUDED = 0.5  # a mask below this share of the object's last full area is partly hidden: keep the old geometry
+MISS_LIMIT = 3  # full observations without an object before it is gone
+HELD_Z = 0.10  # a top surface this high is in the gripper, not on the table
+
+
+def letter(n: int) -> str:
+    return chr(ord("A") + n % 26) + (str(n // 26) if n >= 26 else "")
+
+
+@dataclass
+class Segment:
+    """One object in one frame, as the fast layer (or an old detector) saw it."""
+
+    located: Located
+    bbox: tuple[int, int, int, int]
+    mask: np.ndarray | None
+    appearance: np.ndarray
+    crop: np.ndarray | None = None  # RGB close-up for the namer
+    name: str | None = None  # only from the old named detectors (color / vlm)
+    confidence: float = 0.0
+    area: float = 0.0  # visible area in m² (metric, so it compares across positions; see metric_area)
+
+
+@dataclass
+class Track:
+    """物体: one object in the world model; ``id`` stays the same while it is on the bench."""
+
+    id: str
+    located: Located
+    bbox: tuple[int, int, int, int]
+    mask: np.ndarray | None
+    appearance: np.ndarray
+    area: float  # m², from the last full view
+    last_seen: float
+    source: str  # which frame / model last updated it
+    crop: np.ndarray | None = None
+    name: str = ""
+    category: str = ""
+    attributes: dict = field(default_factory=dict)
+    name_confidence: float = 0.0
+    named_at: float | None = None
+    named_by: str = ""
+    pending: bool = True  # 待命名
+    rev: int = 0  # bumps when the object needs (re)naming; a name for an older rev is dropped
+    present: bool = True
+    missed: int = 0
+    frame_seq: int = -1  # world.frame_seq of the frame its mask came from
+    confirmed: bool = False  # inspect() saw it again close up
+    asked_turn: int | None = None  # Agent turn in which pick first answered need_confirm
+
+    @property
+    def position(self) -> np.ndarray:
+        return self.located.position
+
+    def size_cm(self) -> list[float]:
+        return [round(self.located.length * 100, 1), round(self.located.width * 100, 1), round(self.located.top_z * 100, 1)]
+
+
+class WorldModel:
+    def __init__(self):
+        self._lock = threading.RLock()
+        self.changed = threading.Condition(self._lock)
+        self.tracks: dict[str, Track] = {}
+        self.held: str | None = None
+        self.held_from: np.ndarray | None = None  # top-centre where the held object was picked
+        self.version = 0
+        self.frame: RGBDFrame | None = None  # the frame of the last full observation
+        self.frame_seq = 0
+        self._ids_used = 0
+        self.listeners: list[Callable[[dict], None]] = []  # e.g. RunLog.world: one dict per change
+
+    # -- reading ---------------------------------------------------------------------------------
+    def get(self, tid: str) -> Track | None:
+        with self._lock:
+            t = self.tracks.get(tid)
+            return t if t is not None and (t.present or tid == self.held) else None
+
+    def objects(self) -> list[Track]:
+        """Objects on the bench now, plus the one in the hand."""
+        with self._lock:
+            return [t for t in self.tracks.values() if t.present or t.id == self.held]
+
+    def pending(self) -> list[Track]:
+        with self._lock:
+            return [t for t in self.tracks.values() if t.present and t.pending]
+
+    def wait_named(self, timeout: float) -> bool:
+        """Block until no object waits for a name (or ``timeout`` s); True if all are named."""
+        with self.changed:
+            return self.changed.wait_for(lambda: not self.pending(), timeout)
+
+    # -- writing ---------------------------------------------------------------------------------
+    def _emit(self, kind: str, t: Track | None = None, **extra) -> None:
+        self.version += 1
+        ev = {"kind": kind, "version": self.version, **extra}
+        if t is not None:
+            ev.update(id=t.id, name=t.name, position_m=[round(float(v), 3) for v in t.position], size_cm=t.size_cm())
+        for fn in self.listeners:
+            try:
+                fn(ev)
+            except Exception:  # noqa: BLE001 - logging must never break perception
+                log.exception("world listener failed")
+        self.changed.notify_all()
+
+    def observe(self, segs: list[Segment], source: str, full: bool = True, frame: RGBDFrame | None = None,
+                miss_limit: int = MISS_LIMIT, hidden: Callable[[Track], bool] | None = None) -> list[str]:
+        """Merge one frame's segments; returns their object ids in order. ``full``: the frame shows
+        the whole bench, so known objects missing from ``miss_limit`` such frames in a row are gone,
+        unless ``hidden(track)`` says something stands in front of where it was (the arm)."""
+        with self._lock:
+            now = time.time()
+            if frame is not None:
+                self.frame, self.frame_seq = frame, self.frame_seq + 1
+            free = {k: t for k, t in self.tracks.items() if k != self.held}
+            out: list[str | None] = [None] * len(segs)
+            # Nearest pairs first; a gone object only comes back if it also looks the same.
+            pairs = sorted(
+                (np.linalg.norm(t.position[:2] - s.located.position[:2]), i, k)
+                for i, s in enumerate(segs) for k, t in free.items()
+            )
+            for d, i, k in pairs:
+                t = free.get(k)
+                # Anywhere on its footprint (+1 cm: that footprint may itself be from a partial view):
+                # the arm hiding most of a tool leaves a piece far from its centre.
+                if out[i] is not None or t is None or d > max(ASSOC_M, math.hypot(t.located.length, t.located.width) / 2 + 0.01):
+                    continue
+                if t.present or _alike(t, segs[i]):
+                    out[i] = k
+                    self._update(free.pop(k), segs[i], source, now, moved=d > MOVED_M, hidden=hidden)
+            for i, s in enumerate(segs):
+                if out[i] is not None:
+                    continue
+                # Far from every known object: one that left its spot and looks the same moved here.
+                k = max((k for k, t in free.items() if _alike(t, s)), key=lambda k: _similarity(free[k].appearance, s.appearance), default=None)
+                if k is not None and s.name is None:
+                    out[i] = k
+                    t = free.pop(k)
+                    t.pending, t.rev = True, t.rev + 1  # moved by someone else: check the name again
+                    self._update(t, s, source, now, moved=True, far=True)
+                else:
+                    out[i] = self._add(s, source, now)
+            if full:
+                for t in free.values():
+                    if t.present and not (hidden and hidden(t)):
+                        t.missed += 1
+                        if t.missed >= miss_limit:
+                            t.present = False
+                            self._emit("gone", t, source=source)
+            return out  # type: ignore[return-value]
+
+    def _add(self, s: Segment, source: str, now: float) -> str:
+        k = letter(self._ids_used)
+        self._ids_used += 1
+        t = Track(k, s.located, s.bbox, s.mask, s.appearance, s.area, now, source, s.crop, frame_seq=self.frame_seq)
+        self.tracks[k] = t
+        if s.name is not None:
+            self._set_name(t, s.name, confidence=s.confidence, by=source)
+        self._emit("new", t, source=source, pending=t.pending)
+        return k
+
+    def _update(self, t: Track, s: Segment, source: str, now: float, moved: bool, far: bool = False,
+                hidden: Callable[[Track], bool] | None = None) -> None:
+        back = not t.present
+        t.present, t.missed, t.last_seen, t.source = True, 0, now, source
+        shrunk = s.area < OCCLUDED * t.area or (s.area < 0.9 * t.area and hidden is not None and hidden(t))
+        if shrunk and not (back or far):
+            return  # partly hidden (the arm in front of it): keep the geometry from the full view
+        t.located, t.bbox, t.mask, t.area, t.appearance, t.frame_seq = s.located, s.bbox, s.mask, s.area, s.appearance, self.frame_seq
+        if s.crop is not None and (t.pending or t.crop is None):
+            t.crop = s.crop
+        if s.name is not None:
+            self._set_name(t, s.name, confidence=s.confidence, by=source)
+        if back:
+            self._emit("back", t, source=source)
+        elif moved:
+            self._emit("moved", t, source=source, pending=t.pending)
+
+    def _set_name(self, t: Track, name: str, *, category: str = "", attributes: dict | None = None, confidence: float = 0.0, by: str = "") -> None:
+        t.name, t.category, t.attributes = name, category, attributes or {}
+        t.name_confidence, t.named_at, t.named_by, t.pending = float(confidence), time.time(), by, False
+
+    def set_name(self, tid: str, rev: int, name: str, *, category: str = "", attributes: dict | None = None,
+                 confidence: float = 0.0, by: str = "") -> bool:
+        """Slow layer write-back; ignored when the object changed (``rev``) while being named."""
+        with self._lock:
+            t = self.tracks.get(tid)
+            if t is None or t.rev != rev:
+                return False
+            self._set_name(t, name, category=category, attributes=attributes, confidence=confidence, by=by)
+            self._emit("named", t, by=by, category=category, attributes=t.attributes, name_confidence=round(float(confidence), 2))
+            return True
+
+    def hold(self, tid: str) -> None:
+        with self._lock:
+            t = self.tracks[tid]
+            self.held, self.held_from = tid, t.position.copy()
+            self._emit("held", t)
+
+    def release(self, tid: str, position: np.ndarray | None) -> None:
+        """The arm put ``tid`` down with its top-centre at ``position``; None = off the bench (tool box).
+        No renaming: we moved it ourselves; the fast layer's next frame confirms the spot."""
+        with self._lock:
+            t = self.tracks.get(tid)
+            self.held = self.held_from = None
+            if t is None:
+                return
+            if position is None:
+                t.present = False
+                self._emit("gone", t, source="place")
+                return
+            t.located.position = np.asarray(position, float).copy()
+            t.present, t.missed, t.last_seen = True, 0, time.time()
+            self._emit("placed", t)
+
+
+def _similarity(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.minimum(a, b).sum())
+
+
+def _alike(t: Track, s: Segment) -> bool:
+    size = (t.located.length + 1e-3) / (s.located.length + 1e-3)
+    return _similarity(t.appearance, s.appearance) >= APPEARANCE_SAME and 0.6 < size < 1.6
+
+
+def appearance(rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Normalised hue x saturation histogram (12 x 4) of the masked pixels."""
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    h = cv2.calcHist([hsv], [0, 1], mask.astype(np.uint8), [12, 4], [0, 180, 0, 256]).ravel()
+    return h / max(h.sum(), 1.0)
+
+
+def crop(rgb: np.ndarray, mask: np.ndarray, bbox, margin: int = 12) -> np.ndarray:
+    """Close-up of one object with its outline drawn in, for the namer."""
+    x0, y0, x1, y1 = bbox
+    H, W = mask.shape
+    x0, y0, x1, y1 = max(0, x0 - margin), max(0, y0 - margin), min(W, x1 + margin), min(H, y1 + margin)
+    img = np.ascontiguousarray(rgb[y0:y1, x0:x1])
+    contours = cv2.findContours(mask[y0:y1, x0:x1].astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+    cv2.drawContours(img, contours, -1, (0, 255, 255), 1)
+    return img
+
+
+def bbox_of(mask: np.ndarray) -> tuple[int, int, int, int]:
+    vs, us = np.nonzero(mask)
+    return int(us.min()), int(vs.min()), int(us.max()) + 1, int(vs.max()) + 1
+
+
+def segment_of(frame: RGBDFrame, T_base_cam: np.ndarray, mask: np.ndarray | None, bbox=None, name: str | None = None,
+               confidence: float = 0.0, with_crop: bool = True) -> Segment | None:
+    """Mask (or box) in ``frame`` -> located segment; None if depth cannot place it."""
+    bbox = bbox_of(mask) if bbox is None else tuple(int(c) for c in bbox)
+    loc = locate(Detection(name or "", bbox, confidence, mask), frame, T_base_cam)
+    if loc is None:
+        return None
+    region = mask if mask is not None else box_mask(frame.rgb.shape[:2], bbox)
+    return Segment(loc, bbox, mask, appearance(frame.rgb, region), crop(frame.rgb, region, bbox) if with_crop else None, name, confidence,
+                   metric_area(frame, region))
+
+
+def metric_area(frame: RGBDFrame, region: np.ndarray) -> float:
+    """m² the region's pixels cover at their depth. Pixel counts would not do: the same object covers
+    more pixels nearer the camera, so after the arm moves it a half-hidden view could look whole."""
+    d = frame.depth_m[region]
+    k = frame.intrinsics
+    return float(np.sum(d * d) / (k.fx * k.fy))
+
+
+def box_mask(shape, bbox) -> np.ndarray:
+    m = np.zeros(shape, bool)
+    x0, y0, x1, y1 = bbox
+    m[y0:y1, x0:x1] = True
+    return m
+
+
+def _hidden(t: Track, frame: RGBDFrame, T_base_cam: np.ndarray) -> bool:
+    """Something is in front of where ``t`` was (depth there reads > 2 cm nearer than its top), or the
+    spot is out of view: not seeing it says nothing about whether it is still there."""
+    p = (np.linalg.inv(T_base_cam) @ np.append(t.position, 1.0))[:3]
+    if p[2] <= 0:
+        return True
+    u, v = frame.intrinsics.project(p[None])[0]
+    H, W = frame.depth_m.shape
+    if not (0 <= u < W and 0 <= v < H):
+        return True
+    d = frame.depth_m[int(v), int(u)]
+    return 0 < d < p[2] - 0.02
+
+
+class FastPerception:
+    """快层: one call to ``step()`` reads a frame with unnamed instance masks and updates the world model.
+
+    ``read()`` -> (RGBDFrame, list of (H, W) bool masks); masks carry no names on purpose, so the sim
+    (MuJoCo segmentation) and the real segmenter (YOLOE: masks good, names unreliable) look alike.
+    The sim steps it on the thread that owns the rig (MuJoCo's GL contexts are bound to it):
+    ``Agent`` calls it before each utterance and after each arm motion, the console when idle.
+    shortcut: no background thread yet; the real backend gets one with the YOLOE segmenter.
+    """
+
+    def __init__(self, world: WorldModel, read: Callable[[], tuple[RGBDFrame, list[np.ndarray]]],
+                 T_base_cam: np.ndarray | Callable[[], np.ndarray], period: float = 0.5, min_area: int = 50, name: str = "seg"):
+        self.world, self.read, self.T = world, read, T_base_cam
+        self.period, self.min_area, self.name = period, min_area, name
+        self._last = -math.inf
+        self.seconds = 0.0  # duration of the last step
+
+    def step(self) -> list[str]:
+        t0 = time.monotonic()
+        frame, masks = self.read()
+        T = self.T() if callable(self.T) else self.T
+        segs = []
+        for m in masks:
+            if m.sum() < self.min_area:
+                continue
+            s = segment_of(frame, T, m)
+            if s is not None and s.located.top_z < HELD_Z:  # higher up it is in the gripper
+                segs.append(s)
+        ids = self.world.observe(segs, source=f"{self.name}@{frame.timestamp:.2f}", frame=frame, hidden=lambda t: _hidden(t, frame, T))
+        self._last = time.monotonic()
+        self.seconds = self._last - t0
+        return ids
+
+    def maybe_step(self) -> None:
+        if time.monotonic() - self._last >= self.period:
+            self.step()
+
+
+NAME_PROMPT = """You are the eyes of a robot arm on a workbench. The image is a grid of {n} tiles numbered 1 to {n}.
+Each tile is a close-up of one object on the table, outlined in cyan (neighbours may show at the edges; describe only the outlined one).
+For every tile say what the object is. Output JSON only, no prose:
+[{{"id": <tile number>, "name": "<short Chinese name, 2-8 characters; add the colour when it tells objects apart, e.g. 红色方块, 黄柄尖嘴钳>",
+"category": "<one Chinese word, e.g. 工具, 积木, 胶带, 电子元件, 容器, 其他>", "color": "<main colour in Chinese>",
+"material": "<material in Chinese, 未知 if unsure>", "confidence": <0..1, how sure the name is>}}]"""
+
+
+def mosaic(crops: list[np.ndarray], tile: int = 192) -> np.ndarray:
+    """Crops letterboxed into ``tile`` squares on a grid, each numbered from 1 in its corner."""
+    cols = math.ceil(math.sqrt(len(crops)))
+    rows = math.ceil(len(crops) / cols)
+    out = np.full((rows * tile, cols * tile, 3), 255, np.uint8)
+    for i, c in enumerate(crops):
+        s = (tile - 8) / max(c.shape[:2])
+        small = cv2.resize(c, (max(1, round(c.shape[1] * s)), max(1, round(c.shape[0] * s))), interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_CUBIC)
+        r, q = divmod(i, cols)
+        y, x = r * tile + (tile - small.shape[0]) // 2, q * tile + (tile - small.shape[1]) // 2
+        out[y : y + small.shape[0], x : x + small.shape[1]] = small
+        cv2.rectangle(out, (q * tile, r * tile), (q * tile + tile - 1, r * tile + tile - 1), (200, 200, 200), 1)
+        cv2.rectangle(out, (q * tile + 2, r * tile + 2), (q * tile + 30, r * tile + 26), (255, 255, 0), -1)
+        cv2.putText(out, str(i + 1), (q * tile + 6, r * tile + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 2)
+    return out
+
+
+class Namer:
+    """慢层: names pending objects in the background, one vision-LLM call per batch."""
+
+    def __init__(self, world: WorldModel, vlm, max_batch: int = 12, retry_s: float = 5.0):
+        self.world, self.vlm, self.max_batch, self.retry_s = world, vlm, max_batch, retry_s
+        self.calls = 0
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> Namer:
+        self._thread = threading.Thread(target=self._loop, name="namer", daemon=True)
+        self._thread.start()
+        return self
+
+    def close(self) -> None:
+        self._stop.set()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            with self.world.changed:
+                self.world.changed.wait_for(lambda: self._stop.is_set() or any(t.crop is not None for t in self.world.pending()), 1.0)
+                batch = [(t.id, t.rev, t.crop) for t in self.world.pending() if t.crop is not None][: self.max_batch]
+            if not batch:
+                continue
+            try:
+                self.name_batch(batch)
+            except Exception as e:  # noqa: BLE001 - network / API down: keep the objects pending, try again
+                log.warning("namer: %s; retrying in %.0f s", e, self.retry_s)
+                self._stop.wait(self.retry_s)
+
+    def name_batch(self, batch: list[tuple[str, int, np.ndarray]]) -> None:
+        from .vlm import parse_names
+
+        self.calls += 1
+        text = self.vlm._ask(mosaic([c for _, _, c in batch]), NAME_PROMPT.format(n=len(batch)))
+        names = parse_names(text, len(batch))
+        by = f"namer:{self.vlm.model}"
+        for i, (tid, rev, _) in enumerate(batch):
+            it = names.get(i)
+            if it is None:  # the model skipped the tile: say so instead of asking forever
+                self.world.set_name(tid, rev, "没认出的物体", confidence=0.0, by=by)
+            else:
+                self.world.set_name(tid, rev, it["name"], category=it["category"], attributes=it["attributes"], confidence=it["confidence"], by=by)

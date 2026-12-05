@@ -202,3 +202,26 @@ def parse_detections(text: str, width: int, height: int) -> list[Detection]:
         score = float(conf) if isinstance(conf, (int, float)) else 1.0 / (i + 1)
         out.append(Detection(label=str(it.get("label", "")), bbox=(int(x1), int(y1), int(np.ceil(x2)), int(np.ceil(y2))), score=score))
     return out  # keep the model's ranking ("best match first")
+
+
+def parse_names(text: str, n: int) -> dict[int, dict]:
+    """Parse the namer's ``[{"id": 1, "name": ..., "category": ..., "color": ..., "material": ..., "confidence": ...}]``
+    into {0-based tile index: {name, category, attributes, confidence}}; drops tiles outside 1..n and nameless items."""
+    m = re.search(r"\[.*\]", text, re.S)
+    try:
+        items = json.loads(m.group(0)) if m else []
+    except json.JSONDecodeError:
+        return {}
+    out: dict[int, dict] = {}
+    for it in items if isinstance(items, list) else []:
+        try:
+            i, name = int(it["id"]) - 1, str(it["name"]).strip()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (0 <= i < n) or i in out or not name:
+            continue
+        conf = it.get("confidence")
+        attrs = {k: str(it[k]) for k in ("color", "material") if it.get(k)}
+        out[i] = {"name": name, "category": str(it.get("category") or ""), "attributes": attrs,
+                  "confidence": min(1.0, max(0.0, float(conf))) if isinstance(conf, (int, float)) else 0.5}
+    return out

@@ -1,23 +1,30 @@
 """Run the workbench assistant.
 
-    python -m ddc.assistant --backend sim -c "红色方块在哪？指给我看" -c "把它递给我"
-    python -m ddc.assistant --backend sim --scene tools --detector vlm -c "找黄色尖嘴钳"
+    python -m ddc.assistant --backend sim -c "红色方块在哪？指给我看" -c "把它递给我"      # sim default: --perception world
+    python -m ddc.assistant --backend sim --scene tools --perception vlm -c "找黄色尖嘴钳"  # old: whole-frame VLM per question
     python -m ddc.assistant --backend sim --text
-    python -m ddc.assistant --backend real --detector hybrid -c "杯子在哪"               # S100P: YOLOE + vision LLM
-    python -m ddc.assistant --backend ros-readonly --detector hybrid -c "桌上有什么"     # S100P beside the ROS stack: look only
+    python -m ddc.assistant --backend real --perception hybrid -c "杯子在哪"               # S100P: YOLOE + vision LLM
+    python -m ddc.assistant --backend ros-readonly --perception hybrid -c "桌上有什么"     # S100P beside the ROS stack: look only
     python -m ddc.assistant --backend real --voice --tts
     python -m ddc.assistant --backend real --voice --wake 小臂 --tts                     # only "小臂 ..." sentences
     python -m ddc.assistant --backend real --ptt --tts                                  # push-to-talk
 
 E-stop while the arm moves: say "停" (with --voice), or Ctrl+C. Say or type "恢复" to move again.
 
-Env: DDC_LLM_* / DDC_VLM_* (LLM + vision), DASHSCOPE_API_KEY (speech), ALLDAYREC_* (memory).
+--perception (alias --detector): world = 世界模型 (MuJoCo segmentation fast layer + background naming,
+sim only for now); color / vlm / yoloe / hybrid = the detector looks on demand when the Agent asks.
+Every run logs to runs/<time>/ (see ddc.runlog; replay with ``python -m ddc.trace runs/<time>``).
+
+Env: DDC_LLM_* / DDC_VLM_* (LLM + vision), DDC_NAMER_MODEL (slow-layer model, default qwen4-max),
+DASHSCOPE_API_KEY (speech), ALLDAYREC_* (memory).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import logging
+import os
 import queue
 import sys
 import threading
@@ -29,7 +36,11 @@ from .agent import LLM, Agent
 from .backend import open_rig
 from .drawers import ROUTINES_PATH, TAUGHT_ROUTINES_PATH, DrawerBox, DrawerSkills, Inventory, load_routines
 from .perception import ColorDetector
+from .runlog import RunLog
 from .skills import Skills
+
+log = logging.getLogger(__name__)
+PERCEPTIONS = ["world", "color", "vlm", "yoloe", "hybrid"]
 
 
 STOP_WORDS = ("停", "别动", "stop", "Stop", "STOP")
@@ -44,7 +55,7 @@ class Session:
 
     def __init__(self, agent: Agent, speak=None, listener=None):
         self.agent, self.speak, self.listener = agent, speak, listener
-        self.arm = agent.skills.arm
+        self.arm = agent.skills.arm  # halted flag only; stop / resume go through L1 (agent.m)
         self.busy = threading.Event()
         self._ack: threading.Thread | None = None
         if speak:
@@ -56,8 +67,8 @@ class Session:
             self.estop(f"听到“{text}”")
 
     def estop(self, why: str) -> None:
-        self.arm.stop()
-        print(f"  (急停: {why}。说或输入“恢复”后继续)", flush=True)
+        self.agent.m.stop()
+        log.warning("急停: %s。说或输入“恢复”后继续", why)
 
     def say(self, text: str) -> None:
         print(f"< {text}", flush=True)
@@ -86,10 +97,9 @@ class Session:
                 if self.agent.drawers and self.agent.drawers.faulted:
                     self.say("抽屉动作中断，不能语音恢复。请人工复位后重启。")
                     return
-                self.arm.resume()
-                self.say("好的，恢复了。")
+                self.say("好的，恢复了。" if self.agent.m.resume() else "没能恢复，机械臂还在急停，请检查机械臂。")
             else:
-                print("  (已急停，忽略；说“恢复”继续)", flush=True)
+                log.info("已急停，忽略：%s（说“恢复”继续）", text)
             return
         self._ack = None
         self.busy.set()
@@ -100,18 +110,18 @@ class Session:
             self.estop("Ctrl+C")
             reply = "已急停。"
         except Exception as e:  # noqa: BLE001 - LLM down: say so and keep the session alive
-            print(f"  (大模型调用失败: {type(e).__name__}: {e})", flush=True)
+            log.error("大模型调用失败: %s: %s", type(e).__name__, e)
             reply = "抱歉，我的大脑暂时连不上网络，请再说一次。"
         finally:
             self.busy.clear()
-        steps = ", ".join(f"{k} {v:.1f}s" for k, v in self.agent.timings)
-        print(f"  (耗时 {time.monotonic() - t0:.1f}s: {steps})", flush=True)
+        summary = getattr(self.agent, "summary", None) or {"text": f"耗时 {time.monotonic() - t0:.1f} s"}
+        print(f"  ({summary['text']})", flush=True)
         if self._ack:
             self._ack.join()
         if reply:
             self.say(reply)
         else:
-            print("  (不是对我说的，忽略)", flush=True)
+            log.info("不是对我说的，忽略")
 
 
 def listen_loop(listener, wake: str | None):
@@ -122,11 +132,11 @@ def listen_loop(listener, wake: str | None):
         except queue.Empty:
             continue
         if time.monotonic() - t > MAX_AGE:
-            print(f"(太久之前的话，忽略: {text})", flush=True)
+            log.info("太久之前的话，忽略: %s", text)
         elif len(text) < 2:
             continue  # "嗯", "啊"
         elif wake and not any(w in text for w in (*WAKE_ALIASES.get(wake, (wake,)), *RESUME_WORDS)):
-            print(f"(没叫“{wake}”，忽略: {text})", flush=True)
+            log.info("没叫“%s”，忽略: %s", wake, text)
         else:
             yield text
 
@@ -142,25 +152,33 @@ class FallbackDetector:
         try:
             dets = self.primary.detect(rgb, query)
         except RuntimeError as e:  # VLMError
-            print(f"  (视觉大模型不可用，改用颜色识别: {e})", flush=True)
+            log.warning("视觉大模型不可用，改用颜色识别: %s", e)
             dets = []
         return dets or self.backup.detect(rgb, query)
 
 
-def build_agent(rig, detector: str, *, arm_poses=None, drawer_routines=None) -> Agent:
-    if detector == "vlm":
+def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, runlog: RunLog | None = None) -> Agent:
+    """``perception``: one of PERCEPTIONS. Model calls go through ``runlog`` (llm.jsonl), tagged by purpose."""
+    rl = runlog or RunLog()
+    if perception == "world" and rig.world is None:
+        raise SystemExit("--perception world needs the sim for now (the YOLOE fast layer is not wired yet); use hybrid on the board")
+    if perception in ("world", "vlm", "hybrid"):
         from .vlm import VLMDetector
 
-        det = FallbackDetector(VLMDetector.from_env(), ColorDetector())
-    elif detector == "yoloe":  # RDK S100P BPU only
+        def vlm(purpose: str, **kw) -> VLMDetector:
+            return VLMDetector.from_env(transport=rl.transport(purpose), **kw)
+    if perception == "world":
+        det = vlm("inspect")  # only inspect() asks a detector in world mode: the wrist close-up
+    elif perception == "vlm":
+        det = FallbackDetector(vlm("detect"), ColorDetector())
+    elif perception == "yoloe":  # RDK S100P BPU only
         from .yoloe import YoloeDetector
 
         det = YoloeDetector()
-    elif detector == "hybrid":  # YOLOE finds and segments, the vision LLM picks and names
-        from .vlm import VLMDetector
+    elif perception == "hybrid":  # YOLOE finds and segments, the vision LLM picks and names
         from .yoloe import HybridDetector, YoloeDetector
 
-        det = HybridDetector(YoloeDetector(), VLMDetector.from_env())
+        det = HybridDetector(YoloeDetector(), vlm("detect"))
     else:
         det = ColorDetector()
     if arm_poses is None:
@@ -174,20 +192,32 @@ def build_agent(rig, detector: str, *, arm_poses=None, drawer_routines=None) -> 
         memory = AlldayrecMemory.from_env()
     except (ImportError, RuntimeError):
         pass
-    agent = Agent(skills, LLM.from_env(), memory=memory, readonly=rig.backend == "ros-readonly")
+    agent = Agent(skills, LLM.from_env(transport=rl.transport("agent")), memory=memory, readonly=rig.backend == "ros-readonly", runlog=rl)
+    agent.world.listeners.append(rl.world)
+    if perception == "world":
+        from .world import FastPerception, Namer
+
+        agent.fast = FastPerception(agent.world, rig.cameras["overhead"].read_segmented, skills.T_base_overhead)
+        agent.resolver = vlm("resolve")
+        namer = vlm("namer")
+        namer.model = os.environ.get("DDC_NAMER_MODEL", "qwen4-max")
+        agent.namer = Namer(agent.world, namer).start()
+        skills.go_pose("park")  # first look with the arm out of view (at ready it hides things near the base)
+        agent.fast.step()  # the slow layer starts naming what is on the bench right away
     if drawer_routines is not None:
         agent.drawers = DrawerSkills(skills, DrawerBox(), drawer_routines, Inventory())
         if not agent.drawers.available():
             path = TAUGHT_ROUTINES_PATH if rig.backend == "real" else ROUTINES_PATH
             raise SystemExit(f"no paired drawer routines in {path}; teach on the real arm or run drawer_plan write for sim")
-    agent.on_tool = lambda name, args, res: print(f"  [{name}] {json.dumps(args, ensure_ascii=False)} -> {json.dumps(res, ensure_ascii=False)}", flush=True)
+    agent.on_tool = lambda name, args, res: log.info("[%s] %s -> %s", name, json.dumps(args, ensure_ascii=False), json.dumps(res, ensure_ascii=False))
     return agent
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", choices=["sim", "real", "ros-readonly"], default="sim")
-    ap.add_argument("--detector", choices=["vlm", "color", "yoloe", "hybrid"], default="vlm")
+    ap.add_argument("--perception", "--detector", dest="perception", choices=PERCEPTIONS,
+                    help="world (sim default: world model) | color | vlm (board default) | yoloe | hybrid")
     ap.add_argument("--scene", choices=["default", "tools", "real"], default="default", help="sim tabletop: default blocks, detailed 2026-11-27 tools, or real-object meshes")
     ap.add_argument("-c", "--command", action="append", default=[], help="utterance to run (repeatable)")
     ap.add_argument("-w", "--wav", action="append", default=[], type=Path, help="16 kHz mono WAV to transcribe as a command")
@@ -201,6 +231,8 @@ def main(argv=None) -> int:
     ap.add_argument("--drawers", action="store_true", help="drawer-only mode; use sim or separately taught drawer keyframes")
     ap.add_argument("--confirm-drawer-start", action="store_true", help="real drawer mode: operator verified ready pose, empty gripper and all drawers closed")
     args = ap.parse_args(argv)
+    args.perception = args.perception or ("world" if args.backend == "sim" else "vlm")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     arm_poses = drawer_routines = None
     if args.drawers and args.backend == "real":
         if not args.confirm_drawer_start:
@@ -223,7 +255,12 @@ def main(argv=None) -> int:
             rig.world.settle(0.3)
         if args.drawers and args.backend == "sim":
             drawer_routines = load_routines(ROUTINES_PATH)
-        agent = build_agent(rig, args.detector, arm_poses=arm_poses, drawer_routines=drawer_routines)
+        agent = build_agent(rig, args.perception, arm_poses=arm_poses, drawer_routines=drawer_routines, runlog=RunLog.create())
+        if agent.fast is not None:
+            t0 = time.monotonic()
+            done = agent.world.wait_named(60)
+            log.info("慢层命名%s，用时 %.1f s：%s", "完成" if done else "超时", time.monotonic() - t0,
+                     "，".join(f"{t.id}={t.name or '命名中'}" for t in agent.world.objects()))
         agent.overhear = args.voice and not args.wake
         speak = None
         if args.tts:
@@ -259,7 +296,7 @@ def main(argv=None) -> int:
                     try:
                         text = listen_push_to_talk()
                     except RuntimeError as e:  # mic or network hiccup: report and keep listening
-                        print(f"(语音出错: {e})")
+                        log.warning("语音出错: %s", e)
                         continue
                     if text:
                         yield text

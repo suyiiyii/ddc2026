@@ -70,7 +70,6 @@ class Skills:
         # for a target outside the workspace, NORMAL for a non-arm reason (already holding, too wide...)
         # so a previous action's NO_SOLUTION is not reported. Cleared at the start of every action.
         self._refused: str | None = None
-        self.last_view: tuple[RGBDFrame, list[Detection]] | None = None  # last find/scan, for the console
 
     # -- perception ------------------------------------------------------------------------------
     def find(self, query: str, park: bool = True) -> FindResult | None:
@@ -84,7 +83,6 @@ class Skills:
         for det in self.detector.detect(frame.rgb, query):
             loc = locate(det, frame, T)
             if loc is not None:
-                self.last_view = (frame, [det])
                 return FindResult(det, loc, frame)
         return None
 
@@ -98,7 +96,6 @@ class Skills:
             loc = locate(det, frame, T)
             if loc is not None:
                 out.append(FindResult(det, loc, frame))
-        self.last_view = (frame, [r.detection for r in out])
         return out
 
     def _T_overhead(self) -> np.ndarray:

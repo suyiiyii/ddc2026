@@ -9,6 +9,7 @@ from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 
 from ddc.console import Console, make_handler
+from ddc.world import WorldModel
 
 
 class FakeArm:
@@ -30,8 +31,7 @@ class FakeAgent:
     def __init__(self):
         self.skills = SimpleNamespace(arm=FakeArm(), overhead=None, wrist=None)
         self.m = self.skills.arm
-        self._held = None
-        self._scene = {}
+        self.world = WorldModel()
         self.on_tool = self.on_tool_start = self.on_think = None
 
     def handle(self, text):

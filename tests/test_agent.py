@@ -123,7 +123,7 @@ def test_inspect_confirms_close_up(make_agent):
     agent = make_agent(s)
     agent.handle("凑近看看蓝色圆柱")
     res = tool_results(s)[0]
-    assert res["ok"] and res["confirmed"] and res["name"] == "blue" and agent._scene[res["id"]].confirmed
+    assert res["ok"] and res["confirmed"] and res["name"] == "blue" and agent.world.get(res["id"]).confirmed
 
 
 def test_step_limit(make_agent):
@@ -157,7 +157,7 @@ def test_place_in_slot(world, make_agent):
     agent.handle("把红色方块放进一号格")
     r = tool_results(s)
     assert r[0]["ok"] and not r[1]["ok"] and r[1]["slots"] == ["slot_1"] and r[2]["ok"]
-    assert r[0]["id"] not in agent._scene  # in the box, off the table
+    assert agent.world.get(r[0]["id"]) is None  # in the box, off the table
     world.settle(1.0)
     np.testing.assert_allclose(world.object_pose("red_block")[:2, 3], (0.20, -0.25), atol=0.02)
 
@@ -214,7 +214,7 @@ def test_ids_stay_stable_across_looks_and_moves(world, make_agent):
         assert min(np.linalg.norm(np.array(o["position_m"][:2]) - p) for p in truth.values()) < 0.01
     assert picked == {"ok": True, "id": "B"} and agent.skills.holding
     agent.handle("把它放到我的右上角")
-    assert "手里拿着：B" in s.requests[-2]["messages"][0]["content"]  # "它" resolves from the scene memory
+    assert "手里拿着：B" in s.requests[-2]["messages"][0]["content"]  # "它" resolves from the world model
     placed, again = tool_results(s)
     assert placed["ok"] and again["ok"]
     assert {o["name"]: o["id"] for o in again["objects"]} == ids  # same ids, B at its new spot
@@ -281,7 +281,7 @@ def test_stale_id_is_not_searched_as_text(make_agent):
 def test_where_resolution(make_agent):
     agent = make_agent(Script())
     agent.run_tool("look", {})
-    scene = {k: v.located.position[:2].copy() for k, v in agent._scene.items()}
+    scene = {t.id: t.position[:2].copy() for t in agent.world.objects()}
     held, origin = "Z", np.array([0.3, 0.0, 0.04])
 
     def where(w):
@@ -310,7 +310,7 @@ def test_where_resolution(make_agent):
     assert 0.06 - 1e-9 <= np.linalg.norm(where("next_to:A")[:2] - scene["A"]) < 0.075
     np.testing.assert_allclose(where("0.9, 0")[:2], (0.9, 0))  # exact spot out of reach: passed on for L1 to refuse
     assert where("slot_9")["ok"] is False and where("天花板")["ok"] is False and where("next_to:Q")["ok"] is False
-    agent._scene.clear()
+    agent.world.tracks.clear()
     np.testing.assert_allclose(where("back")[:2], origin[:2], atol=0.003)
 
 

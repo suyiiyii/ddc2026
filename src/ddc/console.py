@@ -1,8 +1,9 @@
 """Web console for the workbench assistant: camera views, the agent's every step, text input, e-stop.
 
-    python -m ddc.console --backend sim --detector vlm            # http://127.0.0.1:8080/
+    python -m ddc.console --backend sim                           # http://127.0.0.1:8080/ (--perception world)
+    python -m ddc.console --backend sim --perception vlm          # old: whole-frame VLM per question
     DDC_CONSOLE_TOKEN=... python -m ddc.console --host 0.0.0.0    # LAN: open /?token=...
-    DDC_CONSOLE_TOKEN=... python -m ddc.console --backend ros-readonly --detector hybrid --host 0.0.0.0 --port 8090
+    DDC_CONSOLE_TOKEN=... python -m ddc.console --backend ros-readonly --perception hybrid --host 0.0.0.0 --port 8090
 
 One worker thread owns the rig (MuJoCo's GL contexts are bound to the thread that made them) and
 runs one utterance at a time; HTTP threads only queue text, read cached JPEGs and events, and call
@@ -14,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import logging
 import os
 import queue
 import threading
@@ -23,6 +25,7 @@ from urllib.parse import parse_qs, urlparse
 
 import cv2
 
+log = logging.getLogger(__name__)
 FRAME_PERIOD = 1 / float(os.environ.get("DDC_CONSOLE_FPS", "10"))  # preview refresh; set DDC_CONSOLE_FPS=0.3 on slow boards (a sim render costs ~1.1 s on the X5 CPU)
 
 
@@ -40,7 +43,7 @@ class Console:
         self._world = None
         self._preview: dict = {}
         self._anchor = None  # (wall, sim) time pair for _pace
-        self._annotated = None  # the skills.last_view already drawn into frames["detect"]
+        self._annotated = None  # world-model version already drawn into frames["detect"]
         self.ready = threading.Event()
 
     # -- worker thread -----------------------------------------------------------------------------
@@ -80,23 +83,24 @@ class Console:
         if ahead > 0.005:
             time.sleep(ahead)
 
-    def _annotate(self, tool: str) -> None:
-        """Draw the last find/look detections (mask outline, box, look id and score) into frames["detect"]."""
-        view = getattr(self.agent.skills, "last_view", None)
-        if view is None or view is self._annotated:
+    def _annotate(self) -> None:
+        """Draw the world model's objects (mask outline, box, id and name confidence) on the frame it
+        last saw into frames["detect"]; redrawn whenever its version changes."""
+        w = self.agent.world
+        if w.version == self._annotated or w.frame is None:
             return
-        self._annotated = view
-        frame, dets = view
-        ids = {id(s.detection): k for k, s in self.agent._scene.items()}  # stable scene ids
-        img = cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2BGR)
-        for d in dets:
-            colour = (0, 220, 255)
-            if d.mask is not None:
-                contours = cv2.findContours(d.mask.astype("uint8"), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+        self._annotated = w.version
+        img = cv2.cvtColor(w.frame.rgb, cv2.COLOR_RGB2BGR)
+        for t in w.objects():
+            if t.id == w.held:
+                continue
+            colour = (0, 160, 255) if t.pending else (0, 220, 255)
+            if t.mask is not None:
+                contours = cv2.findContours(t.mask.astype("uint8"), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
                 cv2.drawContours(img, contours, -1, colour, 2)
-            x0, y0, x1, y1 = (int(c) for c in d.bbox)
+            x0, y0, x1, y1 = (int(c) for c in t.bbox)
             cv2.rectangle(img, (x0, y0), (x1 - 1, y1 - 1), colour, 1)
-            text = (f"{ids[id(d)]} " if id(d) in ids else "") + f"{d.score:.2f}"  # cv2 cannot draw CJK names
+            text = f"{t.id} " + ("..." if t.pending else f"{t.name_confidence:.2f}")  # cv2 cannot draw CJK names
             cv2.putText(img, text, (x0 + 3, max(y0 - 6, 16)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, colour, 2)
         ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])
         if ok:
@@ -106,7 +110,7 @@ class Console:
         self.agent = agent = self._build()
         agent.on_think = lambda text: self.emit("think", text=text)
         agent.on_tool_start = lambda name, args: self.emit("tool_start", name=name, args=args)
-        agent.on_tool = lambda name, args, res: (self.emit("tool", name=name, args=args, result=res), self._annotate(name), self._grab(force=True))
+        agent.on_tool = lambda name, args, res: (self.emit("tool", name=name, args=args, result=res), self._annotate(), self._grab(force=True))
         world = self._world = getattr(agent.skills.arm, "world", None)
         if world is not None:  # sim: refresh the preview while the arm moves
             import mujoco
@@ -115,12 +119,16 @@ class Console:
             world.add_step_hook(self._pace)  # before _grab: play motions at real speed so the preview is smooth
             world.add_step_hook(self._grab)
         self._grab(force=True)
+        self._annotate()
         self.ready.set()
         while True:
             try:
                 text = self.inbox.get(timeout=FRAME_PERIOD)
             except queue.Empty:
                 self._grab(force=True)  # idle: keep the views current (cheap at this rate)
+                if getattr(agent, "fast", None) is not None:
+                    agent.fast.maybe_step()  # 快层: someone may move things while nobody talks
+                self._annotate()
                 continue
             self.busy = True
             self.emit("user", text=text)
@@ -128,8 +136,11 @@ class Console:
             try:
                 reply = agent.handle(text)
             except Exception as e:  # noqa: BLE001 - LLM/network failure: show it, keep serving
+                log.exception("utterance failed")
                 reply = f"出错了：{type(e).__name__}: {e}"
             self.emit("reply", text=reply, seconds=round(time.monotonic() - t0, 1))
+            if getattr(agent, "summary", None):
+                self.emit("summary", text=agent.summary["text"])
             self.busy = False
             self._grab(force=True)
 
@@ -152,10 +163,11 @@ class Console:
         a = self.agent
         if a is None:
             return {"ready": False}
-        objects = [{"id": k, "position_m": [round(float(v), 3) for v in s.located.position]} for k, s in a._scene.items()]
+        w = a.world
+        objects = [{"id": t.id, "name": t.name or "命名中", "position_m": [round(float(v), 3) for v in t.position]} for t in w.objects()]
         # Not a.m.state(): its tcp_pose read can block on a ROS arm, and this runs on every poll; status() never blocks.
         return {"ready": True, "readonly": bool(getattr(a, "readonly", False)), "busy": self.busy, "halted": bool(a.skills.arm.halted),
-                "arm_status": a.skills.arm.status()["arm_status"], "holding": a._held is not None, "objects": objects}
+                "arm_status": a.skills.arm.status()["arm_status"], "holding": w.held is not None, "objects": objects, "version": w.version}
 
     def events_after(self, after: int) -> list[dict]:
         with self._lock:
@@ -267,7 +279,7 @@ form{display:flex;gap:8px;margin-top:10px}input{flex:1;font:inherit;padding:8px 
 <header><h1>有求臂应 · 控制台</h1><span id="status">连接中…</span><span id="ronote" class="bad" hidden>只读：本页不能停机械臂，真机急停请用硬件急停按钮或队友控制端</span><button id="resume">恢复</button><button id="estop">急停</button></header>
 <main>
 <section class="card"><div class="cams"><div><p id="overhead-label">俯拍</p><img id="overhead" alt="俯拍画面"></div><div><p>腕部</p><img id="wrist" alt="腕部画面"></div></div>
-<div class="det" hidden><p>最近一次识别（框上是 look 编号和置信度）</p><img id="detect" alt="识别结果"></div>
+<div class="det" hidden><p>世界模型（框上是编号和名字置信度，... = 命名中）</p><img id="detect" alt="识别结果"></div>
 <div id="objs"></div></section>
 <section class="card"><div id="log" aria-live="polite"></div>
 <form id="f"><input id="t" placeholder="对机械臂说点什么，例如：桌上有什么？把红色方块递给我" autocomplete="off"><button id="send">发送</button></form></section>
@@ -285,6 +297,7 @@ function show(e){const t=new Date(e.t*1000).toLocaleTimeString();
  else if(e.kind==='tool_start')line('','→ 调用 '+e.name+' '+fmt(e.args));
  else if(e.kind==='tool')line(e.result&&e.result.ok?'okc':'bad','← '+e.name+' '+fmt(e.result));
  else if(e.kind==='reply')line('reply',t+' 机械臂：'+e.text+'（'+e.seconds+' s）');
+ else if(e.kind==='summary')line('think',e.text);
  else if(e.kind==='estop')line('bad',t+' 已急停');else if(e.kind==='resume')line('okc',t+' 已恢复');else if(e.kind==='resume_failed')line('bad',t+' 恢复失败，仍在急停');}
 async function poll(){try{const ev=await (await fetch(q('/api/events?after='+after),{headers:H})).json();
  if(Array.isArray(ev))for(const e of ev){show(e);after=e.seq}
@@ -292,7 +305,7 @@ async function poll(){try{const ev=await (await fetch(q('/api/events?after='+aft
  document.getElementById('status').textContent=(s.readonly?'只读 · ':'')+(!s.ready?'启动中…':s.halted?'已急停':s.busy?'执行中…':'空闲'+(s.holding?' · 手里有东西':''))+(s.arm_status?' · 机械臂 '+s.arm_status:'');
  if(s.readonly){document.getElementById('overhead-label').textContent='腕部相机（实时，只读模式下当桌面相机用）';
   for(const id of ['estop','resume'])document.getElementById(id).hidden=true;document.getElementById('ronote').hidden=false}
- document.getElementById('objs').textContent=s.objects&&s.objects.length?'物品清单：'+s.objects.map(o=>o.id+' '+o.position_m.join(',')).join('　'):'';
+ document.getElementById('objs').textContent=s.objects&&s.objects.length?'世界模型 v'+s.version+'：'+s.objects.map(o=>o.id+' '+o.name+' '+o.position_m.join(',')).join('　'):'';
  document.getElementById('detect').src=q('/api/frame/detect.jpg?'+Date.now());
 }catch(e){document.getElementById('status').textContent='连接断开'}}
 for(const n of ['overhead','wrist','detect']){const i=document.getElementById(n);i.onerror=()=>{i.parentElement.hidden=true};i.onload=()=>{i.parentElement.hidden=false}}
@@ -309,11 +322,14 @@ document.getElementById('resume').onclick=()=>fetch(q('/api/resume'),{method:'PO
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", choices=["sim", "real", "ros-readonly"], default="sim")
-    ap.add_argument("--detector", choices=["vlm", "color", "yoloe", "hybrid"], default="vlm")
+    ap.add_argument("--perception", "--detector", dest="perception", choices=["world", "color", "vlm", "yoloe", "hybrid"],
+                    help="world (sim default: world model) | color | vlm (board default) | yoloe | hybrid")
     ap.add_argument("--scene", choices=["default", "tools", "real"], default="default")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     args = ap.parse_args(argv)
+    args.perception = args.perception or ("world" if args.backend == "sim" else "vlm")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(threadName)s %(name)s: %(message)s")
     token = os.environ.get("DDC_CONSOLE_TOKEN") or None
     if args.host not in ("127.0.0.1", "localhost", "::1") and not token:
         ap.error("listening beyond localhost moves a real arm: set DDC_CONSOLE_TOKEN first")
@@ -321,13 +337,14 @@ def main(argv=None) -> int:
     def build():
         from .assistant import build_agent
         from .backend import open_rig
+        from .runlog import RunLog
 
-        return build_agent(open_rig(args.backend, scene=args.scene), args.detector)
+        return build_agent(open_rig(args.backend, scene=args.scene), args.perception, runlog=RunLog.create())
 
     console = Console(build)
     threading.Thread(target=console.run, name="rig", daemon=True).start()
     server = ThreadingHTTPServer((args.host, args.port), make_handler(console, token))
-    print(f"console: http://{args.host}:{args.port}/" + ("?token=<DDC_CONSOLE_TOKEN>" if token else ""), flush=True)
+    log.info("console: http://%s:%s/%s", args.host, args.port, "?token=<DDC_CONSOLE_TOKEN>" if token else "")
     server.serve_forever()
     return 0
 
