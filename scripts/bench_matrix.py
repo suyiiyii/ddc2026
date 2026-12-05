@@ -69,7 +69,8 @@ def run(job: dict, threads: int) -> int:
         return 0
     job["out"].parent.mkdir(parents=True, exist_ok=True)
     job["runs"].mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, "OMP_NUM_THREADS": str(threads), "OPENBLAS_NUM_THREADS": str(threads), "MKL_NUM_THREADS": str(threads),
+    # llvmpipe (LP_*) and BLAS spawn a thread per core in every process: 10 sims took a 48-core host to load 270
+    env = {**os.environ, **{k: str(threads) for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "LP_NUM_THREADS")},
            **{k: str(v) for k, v in job["env"].items()}, "DDC_RUNS_DIR": str(job["runs"]),
            "PYTHONPATH": str(ROOT / "src")}  # this checkout's code, not wherever the venv's editable install points
     tmp = job["out"].with_suffix(".part.json")
@@ -183,7 +184,7 @@ def main(argv=None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     (out / "config.json").write_text(json.dumps({**cfg, "argv": sys.argv[1:] if argv is None else argv, "sha": bench.git_sha()},
                                                 ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    threads = max(1, (os.cpu_count() or 8) // n_jobs)
+    threads = max(1, min(4, (os.cpu_count() or 8) // n_jobs))
     t0 = time.monotonic()
     with ThreadPoolExecutor(n_jobs) as pool:
         rcs = list(pool.map(lambda j: run(j, threads), todo))

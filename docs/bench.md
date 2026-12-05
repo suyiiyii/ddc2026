@@ -82,7 +82,7 @@ python scripts/bench_matrix.py --report bench/results/matrix-<时间>           
 
 - 配置：`{"repeat": 2, "jobs": 8, "scenarios": [...]（缺省全部）, "env": {公共变量}, "schemes": {"名字": {"env": {...}, "needs": ["DDC_FAST"], "note": "..."}}}`。`needs` 里的变量 `src/ddc` 还没读的方案自动跳过——G1 / GN / R1 的开关先写在 `bench/matrix/schemes.json` 占位，合并后直接能跑（GN、R1 的变量名合并时按实际改）。
 - 排名：总成功率高的在前，同分比每句平均耗时。表里另有各标签成功率、平均对话轮数、模型调用（次数 / 千 token / 出错数，数自每个 run 的 `llm.jsonl`，含后台命名）和失败原因分布（没放到位 / 乱动 / 没说原因 / 手里有东西 / 没回 park / 异常 / 其他），下面再附「方案 × 场景」成功表。
-- 每个任务的线程数限到 `核数 / 并行度`（`OMP_NUM_THREADS` 等）；单个任务超过 40 分钟算失败。
+- 每个任务的线程数限到 `min(4, 核数 / 并行度)`（`OMP_NUM_THREADS`、`LP_NUM_THREADS` 等：llvmpipe 默认每核一个线程，并行十个仿真曾把 dev54 压到负载 270）；单个任务超过 40 分钟算失败。
 
 ### 在 dev54 上跑
 
