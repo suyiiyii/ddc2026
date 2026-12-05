@@ -96,7 +96,7 @@ class GeometryFastPerception(YoloeFastPerception):
             self._claimed = np.unique(np.concatenate(cells)) if cells else np.zeros(0, int)
             before = set(self.world.tracks)
             self.ids = self.world.observe(segs, source=f"{self.name}@{frame.timestamp:.2f}", frame=frame,
-                                          hidden=lambda t: _hidden(t, frame, T) or self.unseen(t), absent=self.absent)
+                                          hidden=lambda t: _hidden(t, frame, T) or self.unseen(t), absent=self.absent, T_base_cam=T)
             for k, c, s, p in zip(self.ids, cells, segs, partial):
                 if self.world.tracks[k].located is s.located:  # observe took this view (not a partial one it kept out)
                     self.footprint[k] = (c, s.located.position.copy())

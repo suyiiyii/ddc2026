@@ -516,3 +516,29 @@ def test_grasp_post_condition_ignores_what_the_object_uncovered(make_agent):
     assert agent._still_there(before) is None and w.held == k
     agent.fast.next = [box, seg((15, 45), 0, 0.08, 0.15)]  # the fingers took something else: it is still there
     assert agent._still_there(before) is not None
+
+
+def test_wrist_overview_looks_from_the_scan_pose_and_ends_parked(world, make_agent):
+    """--overview wrist: the utterance's look is taken from the scan pose (fresh every time), the utterance still
+    ends parked, and no look is taken from the park pose (the camera on the arm would see something else)."""
+    agent = make_agent(Script({"content": "好的。"}, {"content": "好的。"}))
+    agent.scan_pose = "scan"
+    looks = []
+
+    class Fast:
+        seconds = 0.0
+
+        def step(self):
+            looks.append(world.arm.joint_angles())
+            return []
+
+        def maybe_step(self):
+            raise AssertionError("a scan look is always fresh")
+
+    agent.fast = Fast()
+    for _ in range(2):
+        agent.handle("你好")
+    assert len(looks) == 2
+    for q in looks:
+        np.testing.assert_allclose(q, agent.skills.poses["scan"], atol=0.01)
+    np.testing.assert_allclose(world.arm.joint_angles(), agent.skills.poses["park"], atol=0.01)

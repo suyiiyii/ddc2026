@@ -56,6 +56,18 @@ class Rig:
             return c["T_base_overhead"]
         raise FileNotFoundError(f"{path}: run `python -m ddc.calibrate overhead --backend real` first")
 
+    def T_base_wrist(self, path: Path | None = None) -> Callable[[], np.ndarray]:
+        """The wrist camera's extrinsics, evaluated per frame: the flange pose times the calibrated
+        ``T_flange_wrist`` (sim: calibrated like the real rig, never the true mount; hardware: ``path``,
+        default calib/handeye.json from ``python -m ddc.calibrate wrist``)."""
+        if path is None and self.world is not None:
+            from .sim.world import calibrated_wrist
+
+            T = calibrated_wrist(self.world.cfg)
+        else:
+            T = calib.load(calib.DEFAULT_PATH if path is None else path)["T_flange_wrist"]
+        return lambda: self.arm.flange_pose() @ T
+
     def close(self) -> None:
         for fn in reversed(self._closers):
             fn()

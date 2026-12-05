@@ -86,3 +86,38 @@ def test_onnx_fast_layer_finds_the_real_scene_objects():
             assert min(np.linalg.norm(t.position[:2] - p) for p in truth) < 0.10
     finally:
         rig.close()
+
+
+@pytest.mark.skipif(not ONNX_PATH.exists(), reason="YOLOE ONNX not fetched (scripts/fetch_yoloe_onnx.sh)")
+def test_wrist_camera_as_the_global_view():
+    """--overview wrist: the fast layer on the wrist camera from the scan pose, its pose = flange x the calibrated
+    T_flange_wrist on every frame. Objects land where they are, the frame's pose is kept with the frame, and a
+    look after the arm went elsewhere and back keeps the ids."""
+    from ddc import poses
+    from ddc.backend import open_rig
+    from ddc.yoloe import YoloeDetector
+
+    rig = open_rig("sim", scene="real")
+    try:
+        rig.world.settle(0.3)
+        scan = np.array(poses.SIM_DEFAULTS["scan"])
+        rig.arm.move_j(scan)
+        T = rig.T_base_wrist()
+        fp = YoloeFastPerception(WorldModel(), rig.cameras["wrist"], YoloeDetector(), T, rig.arm, Workspace())
+        fp.step()
+        objs = fp.world.objects()
+        assert len(objs) >= 6  # 9 on the bench, 7 matched with the true pose on 2026-12-06
+        truth = [rig.world.object_pose(o.name)[:2, 3] for o in rig.world.cfg.objects]
+        for t in objs:
+            assert min(np.linalg.norm(t.position[:2] - p) for p in truth) < 0.10
+        np.testing.assert_allclose(fp.world.frame_T, T(), atol=1e-9)
+        ids = {t.id: t.position.copy() for t in objs}
+        rig.arm.move_j(np.zeros(6))
+        assert not np.allclose(T(), fp.world.frame_T, atol=1e-3)  # the camera moved with the arm
+        rig.arm.move_j(scan)
+        fp.step()
+        again = {t.id: t.position for t in fp.world.objects()}
+        assert set(ids) <= set(again)  # same ids for the same objects (a flickering YOLOE mask may add one; positions jitter ~2.5 cm)
+        assert all(t.located.top_z < 0.1 for t in fp.world.objects())  # the gripper's fingers in view are not objects
+    finally:
+        rig.close()

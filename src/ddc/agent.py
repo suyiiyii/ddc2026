@@ -174,6 +174,7 @@ class Agent:
     fast: FastPerception | None = None  # 快层 (--perception world); None = the detector looks on demand (color / vlm / hybrid)
     namer: object | None = None  # 慢层 world.Namer (background thread), with ``fast``
     resolver: object | None = None  # VLMDetector: with ``fast``, picks the object a description means from the numbered view
+    scan_pose: str | None = None  # --overview wrist: the fast layer's camera rides on the arm; every look is taken from this pose
     runlog: RunLog = field(default_factory=RunLog)
     summary: dict = field(default_factory=dict)  # last handle(): RunLog timing summary
     _turn: int = 0  # handle() calls so far: confirmed=true counts only after the user has spoken again
@@ -214,7 +215,7 @@ class Agent:
     def _handle(self, utterance: str) -> str:
         self._asked_where, self._pointed, self._stopped = None, False, False
         self._failed_where = set()
-        self._perceive("utterance", fresh=False)  # the world as it is when the user speaks
+        self._perceive("utterance", fresh=bool(self.scan_pose))  # the world as it is when the user speaks
         system = SYSTEM + (OVERHEAR if self.overhear else "")
         tools = TOOLS
         if self.drawers:
@@ -317,7 +318,8 @@ class Agent:
             if (why := self._fault()) is not None:
                 return reply + f"（机械臂报{why}，没有回待命位置。）"
             self._auto("settle", {"to": "park"}, lambda: {"ok": self.m.move_to("park")})
-        self._perceive("settle")
+        if not self.scan_pose:  # a look from the scan pose would leave the arm there: the next utterance looks first
+            self._perceive("settle")
         return reply
 
     def _fault(self) -> str | None:
@@ -340,9 +342,21 @@ class Agent:
         return result
 
     def _perceive(self, why: str, fresh: bool = True) -> None:
-        """Run the fast layer; ``fresh=False`` skips it when it ran within its period (console idle loop)."""
-        if self.fast is not None and (self.fast.step() if fresh else self.fast.maybe_step()) is not None:
-            self.runlog.event("perceive", after=why, seconds=round(self.fast.seconds, 3), version=self.world.version)
+        """Run the fast layer; ``fresh=False`` skips it when it ran within its period (console idle loop).
+        With ``scan_pose`` the arm first goes there (the camera's pose comes from the flange, per frame); the
+        time it takes is logged as ``scan_s``. No look if it cannot get there: another pose's view would not
+        line up with the masks of earlier looks."""
+        if self.fast is None:
+            return
+        extra = {}
+        if self.scan_pose:
+            t0 = time.monotonic()
+            if not self.m.move_to(self.scan_pose):
+                self.runlog.event("perceive", after=why, ok=False, error="没能到扫描位")
+                return
+            extra["scan_s"] = round(time.monotonic() - t0, 3)
+        if (self.fast.step() if fresh else self.fast.maybe_step()) is not None:
+            self.runlog.event("perceive", after=why, seconds=round(self.fast.seconds, 3), version=self.world.version, **extra)
 
     def _view(self):
         """The overhead view for the run log (only when logging). World mode reuses the fast layer's last
@@ -591,8 +605,12 @@ class Agent:
     def _points(self, t: Track) -> np.ndarray:
         key = (t.id, self.world.frame_seq, t.frame_seq, tuple(np.round(t.position, 4)))
         if self._pts_cache.get(t.id, (None,))[0] != key:
-            self._pts_cache[t.id] = (key, planning.track_points(t, self.world.frame, self.skills._T_overhead(), self.world.frame_seq))
+            self._pts_cache[t.id] = (key, planning.track_points(t, self.world.frame, self._frame_T(), self.world.frame_seq))
         return self._pts_cache[t.id][1]
+
+    def _frame_T(self) -> np.ndarray:
+        """T_base_cam of the world model's frame (the camera on the arm has moved on since), else the overhead's."""
+        return self.world.frame_T if self.world.frame_T is not None else self.skills._T_overhead()
 
     def _others(self, skip: str | None) -> dict[str, np.ndarray]:
         """Points of every object on the table except ``skip`` and the held one."""
@@ -738,7 +756,7 @@ class Agent:
         if not _is_area(where):
             return table, None
         # Near the user means in the user zone: its spots nearest first, then the rest of the table.
-        R = self.skills._T_overhead()[:3, :3]
+        R = self._frame_T()[:3, :3]
         right, down = (v[:2] / np.linalg.norm(v[:2]) for v in (R[:, 0], R[:, 1]))
         a, b = np.meshgrid(np.arange(-1.5, 1.51, 0.1) * GRID_STEP_M, np.arange(-1.5, 1.51, 0.25) * USER_ROW_M)
         zone = self._grid((0, 0), user=True) + a.reshape(-1, 1) * right + b.reshape(-1, 1) * down
@@ -748,7 +766,7 @@ class Agent:
     def _grid(self, cell: tuple[int, int], user: bool = False) -> np.ndarray:
         """Centre of a 3x3 grid cell over the whole table, or over the user zone (``user``), laid out
         along the overhead image's right/down directions."""
-        R = self.skills._T_overhead()[:3, :3]
+        R = self._frame_T()[:3, :3]
         right, down = (v[:2] / np.linalg.norm(v[:2]) for v in (R[:, 0], R[:, 1]))
         ws = self.skills.ws
         centre = np.array([(ws.r_min + ws.r_max) / 2, 0.0]) + (USER_ZONE_M * down if user else 0)

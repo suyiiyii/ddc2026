@@ -12,8 +12,11 @@
 
 E-stop while the arm moves: say "停" (with --voice), or Ctrl+C. Say or type "恢复" to move again.
 
---perception: world = 世界模型 (MuJoCo segmentation fast layer + background naming,
-sim only for now); color / vlm / yoloe / hybrid = the detector looks on demand when the Agent asks.
+--perception: world = 世界模型 (YOLOE fast layer + background naming); color / vlm / yoloe / hybrid = the
+detector looks on demand when the Agent asks.
+--overview (env DDC_OVERVIEW, default wrist): which camera the world model's global view comes from. wrist =
+the arm's wrist camera from the taught "scan" pose at the start of every utterance (until the overhead 335's
+mount arrives); overhead = the fixed overhead camera with the arm parked out of its view.
 Every run logs to runs/<time>/ (see ddc.runlog; replay with ``python -m ddc.trace runs/<time>``).
 
 Env: DDC_LLM_* / DDC_VLM_* (LLM + vision), DDC_NAMER_MODEL (slow-layer model, default qwen4-max),
@@ -43,6 +46,7 @@ from .skills import Skills
 
 log = logging.getLogger(__name__)
 PERCEPTIONS = ["world", "color", "vlm", "yoloe", "hybrid"]
+OVERVIEWS = ["wrist", "overhead"]
 
 
 RESUME_WORDS = ("恢复", "继续")
@@ -158,8 +162,16 @@ class FallbackDetector:
         return dets or self.backup.detect(rgb, query)
 
 
-def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, runlog: RunLog | None = None) -> Agent:
-    """``perception``: one of PERCEPTIONS. Model calls go through ``runlog`` (llm.jsonl), tagged by purpose."""
+def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, runlog: RunLog | None = None,
+                overview: str | None = None) -> Agent:
+    """``perception``: one of PERCEPTIONS. ``overview``: one of OVERVIEWS (default env DDC_OVERVIEW, else wrist);
+    wrist applies to the world model on an arm that may move (not read-only, not drawer mode).
+    Model calls go through ``runlog`` (llm.jsonl), tagged by purpose."""
+    overview = overview or os.environ.get("DDC_OVERVIEW", "wrist")
+    if overview not in OVERVIEWS:
+        raise ValueError(f"overview must be one of {OVERVIEWS}, got {overview!r}")
+    scan = (perception == "world" and overview == "wrist" and "wrist" in rig.cameras and drawer_routines is None
+            and rig.backend != "ros-readonly")
     rl = runlog or RunLog()
     if perception in ("world", "vlm", "hybrid"):
         from .vlm import VLMDetector
@@ -182,8 +194,9 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
         det = ColorDetector()
     if arm_poses is None:
         arm_poses = poses.load(include_sim_handover=rig.backend == "sim")
-    skills = Skills(rig.arm, rig.cameras["overhead"], rig.T_base_overhead(), det, wrist=rig.cameras.get("wrist"),
-                    poses=arm_poses)
+    # The global view: the overhead camera, or (scan) the wrist camera with its pose from the flange on every frame.
+    view, T_view = (rig.cameras["wrist"], rig.T_base_wrist()) if scan else (rig.cameras["overhead"], rig.T_base_overhead())
+    skills = Skills(rig.arm, view, T_view, det, wrist=rig.cameras.get("wrist"), poses=arm_poses)
     memory = None
     try:
         from .memory import AlldayrecMemory
@@ -206,14 +219,16 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
             fast_layer = YoloeFastPerception
         else:
             raise SystemExit(f"DDC_FAST must be geometry or yoloe, not {fast!r}")
-        agent.fast = fast_layer(agent.world, rig.cameras["overhead"], YoloeDetector(), skills.T_base_overhead, rig.arm, skills.ws)
+        agent.fast = fast_layer(agent.world, view, YoloeDetector(), skills.T_base_overhead, rig.arm, skills.ws)
+        agent.scan_pose = "scan" if scan else None
         agent.resolver = vlm("resolve")
         namer = vlm("namer")
         namer.model = os.environ.get("DDC_NAMER_MODEL", "qwen4-max")
         agent.namer = Namer(agent.world, namer).start()
         if rig.backend != "ros":  # the real arm moves only after the operator's take-over (恢复)
-            skills.go_pose("park")  # first look with the arm out of view (at ready it hides things near the base)
-        agent.fast.step()  # the slow layer starts naming what is on the bench right away
+            skills.go_pose(agent.scan_pose or "park")  # first look: from the scan pose, or with the arm out of the overhead's view
+        if rig.backend != "ros" or not agent.scan_pose:  # ros + wrist: the first utterance's scan is the first look
+            agent.fast.step()  # the slow layer starts naming what is on the bench right away
     if drawer_routines is not None:
         agent.drawers = DrawerSkills(skills, DrawerBox(), drawer_routines, Inventory())
         if not agent.drawers.available():
@@ -232,6 +247,7 @@ def main(argv=None) -> int:
     ap.add_argument("--scene", choices=["default", "tools", "real", "clutter"], default="default", help="sim tabletop: default blocks, detailed 2026-11-27 tools, real-object meshes, or a messy desk of 26 real objects")
     ap.add_argument("--seed", type=int, help="--scene clutter layout (default fixed)")
     ap.add_argument("--table", choices=["wood", "black"], help="sim table colour; black = the venue desk (default for clutter)")
+    ap.add_argument("--overview", choices=OVERVIEWS, help="global view for --perception world: wrist (default, env DDC_OVERVIEW) | overhead")
     ap.add_argument("-c", "--command", action="append", default=[], help="utterance to run (repeatable)")
     ap.add_argument("-w", "--wav", action="append", default=[], type=Path, help="16 kHz mono WAV to transcribe as a command")
     mode = ap.add_mutually_exclusive_group()
@@ -268,7 +284,8 @@ def main(argv=None) -> int:
             rig.world.settle(0.3)
         if args.drawers and args.backend == "sim":
             drawer_routines = load_routines(ROUTINES_PATH)
-        agent = build_agent(rig, args.perception, arm_poses=arm_poses, drawer_routines=drawer_routines, runlog=RunLog.create())
+        agent = build_agent(rig, args.perception, arm_poses=arm_poses, drawer_routines=drawer_routines, runlog=RunLog.create(),
+                            overview=args.overview)
         if agent.fast is not None:
             t0 = time.monotonic()
             done = agent.world.wait_named(60)

@@ -7,6 +7,7 @@ simulated seconds.
 
 from __future__ import annotations
 
+import functools
 import math
 from collections.abc import Callable
 
@@ -81,6 +82,28 @@ def calibrated_overhead(cfg: SceneConfig, n: int = 20) -> np.ndarray:
         if len(samples) < 12:  # same acceptance as python -m ddc.calibrate
             raise RuntimeError(f"sim overhead calibration saw the board in only {len(samples)}/{n} poses; move SIM_OVERHEAD_NOMINAL")
         return calib.solve(samples, eye_in_hand=False).T
+    finally:
+        w.close()
+
+
+def calibrated_wrist(cfg: SceneConfig, n: int = 20) -> np.ndarray:
+    """``T_flange_wrist`` found the way the real one is: eye-in-hand calibration with the ChArUco board on the
+    table (``python -m ddc.calibrate wrist``), in a separate world with the same wrist mount. Never the true mount."""
+    return _calibrated_wrist(tuple(cfg.wrist_offset), cfg.wrist_look_ahead, n).copy()
+
+
+@functools.lru_cache(maxsize=4)
+def _calibrated_wrist(offset: tuple, look_ahead: float, n: int) -> np.ndarray:
+    from .. import calib
+    from ..geometry import invert, top_down_rotation
+
+    w = SimWorld(SceneConfig(board="table", objects=[], wrist_offset=offset, wrist_look_ahead=look_ahead))
+    try:
+        nominal = w.arm.solve_ik(make_transform(top_down_rotation(0.0), (*w.cfg.board_xy, 0.15)) @ invert(robot.T_FLANGE_TCP))
+        samples = calib.collect(w.arm, w.cameras["wrist"], nominal, n=n)
+        if len(samples) < 12:  # same acceptance as python -m ddc.calibrate
+            raise RuntimeError(f"sim wrist calibration saw the board in only {len(samples)}/{n} poses")
+        return calib.solve(samples, eye_in_hand=True).T
     finally:
         w.close()
 
