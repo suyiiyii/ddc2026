@@ -3,6 +3,7 @@
     python -m ddc.assistant --backend sim -c "红色方块在哪？指给我看" -c "把它递给我"
     python -m ddc.assistant --backend sim --scene tools --detector vlm -c "找黄色尖嘴钳"
     python -m ddc.assistant --backend sim --text
+    python -m ddc.assistant --backend real --detector hybrid -c "杯子在哪"               # S100P: YOLOE + vision LLM
     python -m ddc.assistant --backend real --voice --tts
     python -m ddc.assistant --backend real --voice --wake 小臂 --tts                     # only "小臂 ..." sentences
     python -m ddc.assistant --backend real --ptt --tts                                  # push-to-talk
@@ -150,6 +151,15 @@ def build_agent(rig, detector: str, *, arm_poses=None, drawer_routines=None) -> 
         from .vlm import VLMDetector
 
         det = FallbackDetector(VLMDetector.from_env(), ColorDetector())
+    elif detector == "yoloe":  # RDK S100P BPU only
+        from .yoloe import YoloeDetector
+
+        det = YoloeDetector()
+    elif detector == "hybrid":  # YOLOE finds and segments, the vision LLM picks and names
+        from .vlm import VLMDetector
+        from .yoloe import HybridDetector, YoloeDetector
+
+        det = HybridDetector(YoloeDetector(), VLMDetector.from_env())
     else:
         det = ColorDetector()
     if arm_poses is None:
@@ -176,7 +186,7 @@ def build_agent(rig, detector: str, *, arm_poses=None, drawer_routines=None) -> 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", choices=["sim", "real"], default="sim")
-    ap.add_argument("--detector", choices=["vlm", "color"], default="vlm")
+    ap.add_argument("--detector", choices=["vlm", "color", "yoloe", "hybrid"], default="vlm")
     ap.add_argument("--scene", choices=["default", "tools"], default="default", help="sim tabletop: default blocks or detailed 2026-11-27 tools")
     ap.add_argument("-c", "--command", action="append", default=[], help="utterance to run (repeatable)")
     ap.add_argument("-w", "--wav", action="append", default=[], type=Path, help="16 kHz mono WAV to transcribe as a command")

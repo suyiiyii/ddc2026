@@ -36,6 +36,14 @@ PROMPT_NORM1000 = PROMPT.replace(
     "Coordinates are integers normalised to 0-1000 on both axes (0,0 top-left, 1000,1000 bottom-right).",
 )
 
+PICK_PROMPT = """You are the eyes of a robot arm on a workbench. The image shows {n} candidate objects,
+each outlined in cyan with its number (1 to {n}) written inside it. The user asks: "{query}"
+Return the numbered objects that satisfy the request, best match first, each with a short Chinese
+name for what the object is (2 to 6 characters, e.g. 剪刀, 黑色充电宝).
+Output JSON only, no prose:
+[{{"id": <box number>, "name": "<short Chinese name>"}}]
+Pick only objects that really are what the user asks for; if none is, output []."""
+
 Transport = Callable[[str, dict, dict, float], dict]
 
 
@@ -82,30 +90,9 @@ class VLMDetector:
 
     def detect(self, rgb: np.ndarray, query: str) -> list[Detection]:
         H, W = rgb.shape[:2]
-        s = min(1.0, self.max_width / W)
-        if s < 1.0:
-            rgb = cv2.resize(rgb, (round(W * s), round(H * s)), interpolation=cv2.INTER_AREA)
+        rgb = self._downscale(rgb)
         h, w = rgb.shape[:2]
-        ok, png = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
-        if not ok:
-            raise VLMError("failed to encode image")
-        body = {
-            "model": self.model,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}},
-                        {"type": "text", "text": (PROMPT_NORM1000 if self.coords == "norm1000" else PROMPT).format(w=w, h=h, query=query)},
-                    ],
-                }
-            ],
-        }
-        try:
-            resp = self._post(self.url, self._headers, body, self.timeout)
-            text = resp["choices"][0]["message"]["content"]
-        except (OSError, KeyError, IndexError, TypeError, ValueError) as e:
-            raise VLMError(f"VLM request failed: {e!r}") from e
+        text = self._ask(rgb, (PROMPT_NORM1000 if self.coords == "norm1000" else PROMPT).format(w=w, h=h, query=query))
         if self.coords == "norm1000":
             dets = parse_detections(text, 1000, 1000)
             w = h = 1000  # rescaled to the caller's grid below
@@ -116,6 +103,79 @@ class VLMDetector:
                 x0, y0, x1, y1 = d.bbox
                 d.bbox = (int(x0 * W / w), int(y0 * H / h), min(W, int(np.ceil(x1 * W / w))), min(H, int(np.ceil(y1 * H / h))))
         return dets
+
+    def pick(self, rgb: np.ndarray, dets: list[Detection], query: str) -> list[tuple[int, str]]:
+        """(index into ``dets``, short Chinese name) of the detected objects matching ``query``, best first.
+
+        The model sees each detection outlined (mask contour, else box) with its number from 1 written
+        inside it: numbers at box corners got matched to the wrong one of two overlapping boxes."""
+        small = self._downscale(rgb).copy()
+        h, w = small.shape[:2]
+        regions = []
+        for d in dets:
+            m = np.zeros((h, w), np.uint8)
+            if d.mask is not None:
+                m = cv2.resize(d.mask.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
+            if not m.any():
+                x0, y0, x1, y1 = (round(c * w / rgb.shape[1]) for c in d.bbox)
+                m[y0:max(y1, y0 + 1), x0:max(x1, x0 + 1)] = 1
+            regions.append(m)
+            cv2.drawContours(small, cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0], -1, (255, 255, 0), 2)
+        for i, m in enumerate(regions, 1):  # labels last so no outline crosses them
+            dist = cv2.distanceTransform(np.pad(m, 1), cv2.DIST_L2, 3)[1:-1, 1:-1]
+            cy, cx = np.unravel_index(np.argmax(dist), dist.shape)  # the point deepest inside the region
+            (tw, th), _ = cv2.getTextSize(str(i), cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+            x, y = int(cx) - tw // 2, int(cy) + th // 2
+            cv2.rectangle(small, (x - 3, y - th - 3), (x + tw + 3, y + 4), (255, 255, 0), -1)
+            cv2.putText(small, str(i), (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 2)
+        return parse_picks(self._ask(small, PICK_PROMPT.format(n=len(dets), query=query)), len(dets))
+
+    def _downscale(self, rgb: np.ndarray) -> np.ndarray:
+        H, W = rgb.shape[:2]
+        s = min(1.0, self.max_width / W)
+        return cv2.resize(rgb, (round(W * s), round(H * s)), interpolation=cv2.INTER_AREA) if s < 1.0 else rgb
+
+    def _ask(self, rgb: np.ndarray, prompt: str) -> str:
+        """The model's text answer about one image."""
+        ok, png = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+        if not ok:
+            raise VLMError("failed to encode image")
+        body = {
+            "model": self.model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}},
+                        {"type": "text", "text": prompt},
+                    ],
+                }
+            ],
+        }
+        try:
+            resp = self._post(self.url, self._headers, body, self.timeout)
+            return resp["choices"][0]["message"]["content"]
+        except (OSError, KeyError, IndexError, TypeError, ValueError) as e:
+            raise VLMError(f"VLM request failed: {e!r}") from e
+
+
+def parse_picks(text: str, n: int) -> list[tuple[int, str]]:
+    """Parse ``[{"id": 3, "name": "剪刀"}, ...]`` into (0-based index, name); drops ids outside 1..n and repeats."""
+    m = re.search(r"\[.*\]", text, re.S)
+    try:
+        items = json.loads(m.group(0)) if m else []
+    except json.JSONDecodeError:
+        return []
+    out, seen = [], set()
+    for it in items if isinstance(items, list) else []:
+        try:
+            i = int(it["id"]) - 1
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 0 <= i < n and i not in seen:
+            seen.add(i)
+            out.append((i, str(it.get("name") or "")))
+    return out
 
 
 def parse_detections(text: str, width: int, height: int) -> list[Detection]:
