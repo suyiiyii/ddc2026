@@ -86,3 +86,13 @@ def test_move_l_commands_a_straight_line(world, move):
     assert arm.status()["motion_status"] == "REACH_TARGET_POS_SUCCESSFULLY"
     off = max(np.hypot(p[0] - 0.33, p[1] + 0.22) for p in cmd)
     assert off < 5e-4 if move == "move_l" else off > 2e-3  # joint interpolation bows out: why grasps use move_l
+
+
+def test_stop_while_move_l_plans_reports_emergency_stop(world, monkeypatch):
+    arm = world.arm
+    solve = arm.solve_ik
+    monkeypatch.setattr(arm, "solve_ik", lambda *a, **kw: (arm.stop(), solve(*a, **kw))[1])  # e-stop lands mid-planning
+    assert not arm.move_l(tcp_target((0.33, -0.22, 0.10), 0.3))
+    assert arm.halted and arm.status()["arm_status"] == "EMERGENCY_STOP"
+    arm.resume()
+    assert arm.status()["arm_status"] == "NORMAL"

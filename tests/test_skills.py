@@ -105,3 +105,36 @@ def test_poses_roundtrip_and_limits(tmp_path):
     assert "hand_over" in got  # sim defaults still present
     with pytest.raises(ValueError):
         poses.save("bad", [0, 0, 0.5, 0, 0, 0], p)  # joint3 must be <= 0
+
+
+def test_resume_failure_returns_false(world, skills, monkeypatch):
+    from ddc.real.arm import ArmError
+
+    skills.stop()
+
+    def fail():
+        raise ArmError("arm did not re-enable after e-stop")
+
+    monkeypatch.setattr(world.arm, "resume", fail)
+    assert skills.resume() is False and skills.state()["arm_status"] == "EMERGENCY_STOP"
+
+
+def test_failed_lift_fails_the_grasp(world, skills, monkeypatch):
+    calls = []
+    move_l = world.arm.move_l
+    monkeypatch.setattr(world.arm, "move_l", lambda T, **kw: (calls.append(T), len(calls) < 3 and move_l(T, **kw))[1])  # 3rd = lift
+    assert not grasp(skills, skills.find("red").located)
+    assert len(calls) == 3 and skills.holding  # closed on it but not lifted: still in the fingers
+
+
+def test_own_refusals_do_not_report_a_stale_arm_status(skills):
+    assert not skills.move_to((0.30, 0.0, 0.25)) and skills.state()["arm_status"] == "NO_SOLUTION"
+    loc = skills.find("red").located
+    assert not skills.grasp(loc.position, 0.2, loc.grasp_yaw)  # too wide
+    assert skills.state()["arm_status"] == "NORMAL"
+    assert not skills.move_to((0.30, 0.0, 0.25))
+    assert not skills.grasp(loc.position, loc.width, loc.grasp_yaw, force=-1.0)  # never reaches the SDK
+    assert skills.state()["arm_status"] == "NORMAL"
+    assert not skills.move_to((0.30, 0.0, 0.25))
+    assert not skills.release_at((0.3, 0.0, 0.04))  # nothing held
+    assert skills.state()["arm_status"] == "NORMAL"

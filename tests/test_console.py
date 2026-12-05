@@ -13,12 +13,14 @@ from ddc.console import Console, make_handler
 
 class FakeArm:
     halted = False
+    stuck = False  # resume fails, e.g. the arm does not re-enable
 
     def stop(self):
         self.halted = True
 
     def resume(self):
-        self.halted = False
+        self.halted = self.stuck
+        return not self.halted
 
     def status(self):
         return {"arm_status": "EMERGENCY_STOP" if self.halted else "NORMAL"}
@@ -69,8 +71,17 @@ def test_estop_and_resume():
     console, base = serve()
     req(base + "/api/estop", {})
     assert req(base + "/api/state")["halted"] is True and req(base + "/api/state")["arm_status"] == "EMERGENCY_STOP"
-    req(base + "/api/resume", {})
+    assert req(base + "/api/resume", {}) == {"ok": True}
     assert req(base + "/api/state")["halted"] is False and req(base + "/api/state")["arm_status"] == "NORMAL"
+
+
+def test_failed_resume_is_reported():
+    console, base = serve()
+    req(base + "/api/estop", {})
+    console.agent.skills.arm.stuck = True
+    assert req(base + "/api/resume", {}) == {"ok": False}
+    assert [e["kind"] for e in req(base + "/api/events?after=-1")][-2:] == ["estop", "resume_failed"]
+    assert req(base + "/api/state")["halted"] is True
 
 
 def test_token_required_when_set():

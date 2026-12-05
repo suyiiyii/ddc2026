@@ -11,6 +11,7 @@ from . import poses, robot
 from .geometry import invert, make_transform, matrix_to_pose6, top_down_rotation
 from .interfaces import Arm, Camera, RGBDFrame
 from .perception import SCAN_QUERY, Detection, Detector, Located, locate
+from .real.arm import ArmError
 
 FINGERTIP_BELOW_TCP = robot.FINGERTIP_Z - robot.T_FLANGE_TCP[2, 3]  # fingertips are this far below the TCP
 
@@ -62,8 +63,9 @@ class Skills:
         self.wrist = wrist
         self.poses = poses or {"ready": robot.READY_JOINTS, "park": np.zeros(6)}
         self.holding = False
-        # Our workspace check refused the last target. Like the SDK, the action just returns False and
-        # state()["arm_status"] says why (NO_SOLUTION); cleared at the start of every action.
+        # This action's own verdict, set when L1 refuses without (fully) asking the arm: NO_SOLUTION
+        # for a target outside the workspace, NORMAL for a non-arm reason (already holding, too wide...)
+        # so a previous action's NO_SOLUTION is not reported. Cleared at the start of every action.
         self._refused: str | None = None
         self.last_view: tuple[RGBDFrame, list[Detection]] | None = None  # last find/scan, for the console
 
@@ -162,8 +164,8 @@ class Skills:
         are straight lines (``move_l``)."""
         self._refused = None
         p = np.asarray(point, float)
-        if self.holding or width > max_width:
-            return False
+        if self.holding or width > max_width or not force >= 0:  # force: the SDK raises on < 0
+            return self._refuse("NORMAL")
         if not self.ws.contains_xy(p):
             return self._refuse()
         return self._grasp(p, width, yaw, force)
@@ -179,16 +181,16 @@ class Skills:
         if not (self.move_tcp((p[0], p[1], pre_z), yaw, line=True) and self.move_tcp((p[0], p[1], tip_z + FINGERTIP_BELOW_TCP), yaw, line=True)):
             return False
         self.arm.set_gripper(0.0, force)
-        self.move_tcp((p[0], p[1], self.ws.transit_z), yaw, line=True)
+        lifted = self.move_tcp((p[0], p[1], self.ws.transit_z), yaw, line=True)
         self.holding = self.arm.gripper_width() > 0.003  # fingers stopped on the object, not closed
-        return self.holding
+        return lifted and self.holding
 
     def release_at(self, target) -> bool:
         """Put the held object down with its top-centre at base-frame ``target`` and let go; a taught
         pose name (``slot_*``) releases at that pose and backs out upwards."""
         self._refused = None
         if not self.holding:
-            return False
+            return self._refuse("NORMAL")
         if isinstance(target, str):
             return self._release_at_pose(target)
         p = np.asarray(target, float)
@@ -220,18 +222,22 @@ class Skills:
         self.arm.stop()
 
     def resume(self) -> bool:
-        self.arm.resume()
+        try:
+            self.arm.resume()
+        except ArmError:  # e.g. the real arm did not re-enable: stays halted
+            return False
         return not self.arm.halted
 
     def state(self) -> dict:
         """L1 ``state()``: the arm's SDK feedback, joints, TCP pose (our grasp point, i.e. the SDK
         tcp_pose with tcp_offset = ``robot.T_FLANGE_TCP``) and whether something is held."""
         st = self.arm.status()
-        if st["arm_status"] == "NORMAL" and self._refused:
+        # Our verdict replaces the arm's verdict on a target, never a fault (e-stop, collision...).
+        if self._refused and st["arm_status"] in ("NORMAL", "NO_SOLUTION", "TARGET_POS_EXCEEDS_LIMIT"):
             st["arm_status"] = self._refused
         return {**st, "joints": [round(float(q), 4) for q in self.arm.joint_angles()],
                 "tcp_pose": [round(v, 4) for v in matrix_to_pose6(self.tcp_pose())], "holding": self.holding}
 
-    def _refuse(self) -> bool:
-        self._refused = "NO_SOLUTION"
+    def _refuse(self, reason: str = "NO_SOLUTION") -> bool:
+        self._refused = reason
         return False

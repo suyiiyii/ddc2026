@@ -119,7 +119,8 @@ class SimArm:
     def status(self) -> dict:
         # The finger actuator's force stands in for the gripper's measured force.
         force = abs(float(self.world.data.actuator_force[self._grip_act]))
-        return {"arm_status": self.arm_status, "motion_status": self.motion_status,
+        # halted wins: a stop() racing a move that is just starting must not read NORMAL.
+        return {"arm_status": "EMERGENCY_STOP" if self.halted else self.arm_status, "motion_status": self.motion_status,
                 "gripper_width": round(self.gripper_width(), 4), "gripper_force": round(force, 3)}
 
     # -- motion ----------------------------------------------------------------------------------

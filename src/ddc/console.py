@@ -139,10 +139,14 @@ class Console:
             self.agent.m.stop()
             self.emit("estop")
 
-    def resume(self) -> None:
-        if self.agent is not None:
-            self.agent.m.resume()
+    def resume(self) -> bool:
+        if self.agent is None:
+            return False
+        if self.agent.m.resume():
             self.emit("resume")
+            return True
+        self.emit("resume_failed")
+        return False
 
     def state(self) -> dict:
         a = self.agent
@@ -223,8 +227,7 @@ def make_handler(console: Console, token: str | None):
                 console.estop()
                 return self._json({"ok": True})
             if path == "/api/resume":
-                console.resume()
-                return self._json({"ok": True})
+                return self._json({"ok": console.resume()})
             if path == "/api/say":
                 n = int(self.headers.get("Content-Length") or 0)
                 text = (json.loads(self.rfile.read(n) or b"{}").get("text") or "").strip()
@@ -282,7 +285,7 @@ function show(e){const t=new Date(e.t*1000).toLocaleTimeString();
  else if(e.kind==='tool_start')line('','→ 调用 '+e.name+' '+fmt(e.args));
  else if(e.kind==='tool')line(e.result&&e.result.ok?'okc':'bad','← '+e.name+' '+fmt(e.result));
  else if(e.kind==='reply')line('reply',t+' 机械臂：'+e.text+'（'+e.seconds+' s）');
- else if(e.kind==='estop')line('bad',t+' 已急停');else if(e.kind==='resume')line('okc',t+' 已恢复');}
+ else if(e.kind==='estop')line('bad',t+' 已急停');else if(e.kind==='resume')line('okc',t+' 已恢复');else if(e.kind==='resume_failed')line('bad',t+' 恢复失败，仍在急停');}
 async function poll(){try{const ev=await (await fetch(q('/api/events?after='+after),{headers:H})).json();
  if(Array.isArray(ev))for(const e of ev){show(e);after=e.seq}
  const s=await (await fetch(q('/api/state'),{headers:H})).json();

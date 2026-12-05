@@ -117,6 +117,8 @@ class PiperArm:
     def status(self) -> dict:
         st, gs = self._r.get_arm_status(), self._grip.get_gripper_status()
         arm = robot.ARM_STATUS.get(int(st.msg.arm_status), "UNKNOWN") if st else "UNKNOWN"
+        if self.halted:  # until the e-stop frame's feedback arrives, and after reset() clears it
+            arm = "EMERGENCY_STOP"
         return {
             "arm_status": self._refused if arm == "NORMAL" and self._refused else arm,
             "motion_status": robot.MOTION_STATUS.get(int(st.msg.motion_status), "UNKNOWN") if st else "UNKNOWN",
@@ -194,7 +196,7 @@ class PiperArm:
         self._r.reset()
         time.sleep(0.2)
         self._wait(self._r.enable, timeout, "arm did not re-enable after e-stop")
-        self.halted = False
+        self.halted, self._refused = False, None
 
     def close(self) -> None:
         self._r.disconnect()

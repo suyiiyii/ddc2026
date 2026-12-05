@@ -395,6 +395,8 @@ class Agent:
         if ok:
             self._held, self._last = (k, loc.position.copy()), k
             return {"ok": True, "id": k}
+        if self.m.state()["holding"]:  # closed on it but the lift failed: still in the hand, place() must work
+            self._held = (k, loc.position.copy())
         return self._failed("没抓住（可能太宽或滑落）")
 
     def _t_place(self, where: str) -> dict:
