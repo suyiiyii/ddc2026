@@ -2,7 +2,7 @@
  "note": "方案开关对照，模型固定为 main 现状。needs 里的环境变量代码里还没有时自动跳过：G1 快层 DDC_FAST（yoloe 默认 / geometry）；GN 抓取候选、R1 视角 / 复检的变量名合并时按实际改",
  "repeat": 2,
  "jobs": 2,
- "scenarios": ["real-owner", "clutter-2", "clutter-7", "irregular-real", "irregular-clutter-2", "irregular-clutter-7"],
+ "scenarios": ["real-owner", "clutter-2", "clutter-7", "irregular-real", "irregular-clutter-1", "irregular-clutter-2", "irregular-clutter-7", "world-real"],
  "env": {"DDC_VLM_COORDS": "norm1000", "DDC_LLM_MODEL": "deepseek-v4-flash", "DDC_VLM_MODEL": "qwen4-max", "DDC_NAMER_MODEL": "qwen4-max"},
  "schemes": {
   "fast-yoloe": {"env": {"DDC_FAST": "yoloe"}, "needs": ["DDC_FAST"], "note": "G1：快层 YOLOE（默认）"},
