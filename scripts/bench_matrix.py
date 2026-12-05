@@ -70,7 +70,8 @@ def run(job: dict, threads: int) -> int:
     job["out"].parent.mkdir(parents=True, exist_ok=True)
     job["runs"].mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "OMP_NUM_THREADS": str(threads), "OPENBLAS_NUM_THREADS": str(threads), "MKL_NUM_THREADS": str(threads),
-           **{k: str(v) for k, v in job["env"].items()}, "DDC_RUNS_DIR": str(job["runs"])}
+           **{k: str(v) for k, v in job["env"].items()}, "DDC_RUNS_DIR": str(job["runs"]),
+           "PYTHONPATH": str(ROOT / "src")}  # this checkout's code, not wherever the venv's editable install points
     tmp = job["out"].with_suffix(".part.json")
     cmd = ["nice", "-n", "10", sys.executable, "-m", "ddc.bench", "--only", job["scenario"], "--out", str(tmp)]
     t0 = time.monotonic()
