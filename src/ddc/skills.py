@@ -175,9 +175,12 @@ class Skills:
 
     def _down(self, ap: Approach) -> bool:
         """Down the checked line: to ``ap.near`` in one move, then the last ``SLOW_M`` as a move of its own, which
-        starts and ends at rest, so the fingers meet the object (or set it down) slowly.
+        starts and ends at rest, so the fingers meet the object (or set it down) slowly. Stopped short of ``near``
+        (a held object touching down early) it still goes on to ``low``, as one move would: the caller judges where it got.
         shortcut: the Arm interface has no per-move speed; a real L1 with one should slow this last move further."""
-        return (ap.near is None or self.arm.move_j(ap.near)) and self.arm.move_j(ap.low)
+        if ap.near is not None:
+            self.arm.move_j(ap.near)
+        return self.arm.move_j(ap.low)
 
     def _travel(self, xy, z: float, yaw: float) -> bool:
         """Rise in place, cross at transit height, descend to ``z``: never sweep low over the table."""
