@@ -105,6 +105,7 @@ class WorldModel:
         self.frame: RGBDFrame | None = None  # the frame of the last full observation
         self.frame_seq = 0
         self._ids_used = 0
+        self.occupancy = None  # the geometry fast layer's height map (ddc.occupancy.HeightMap), else None
         self.listeners: list[Callable[[dict], None]] = []  # e.g. RunLog.world: one dict per change
 
     # -- reading ---------------------------------------------------------------------------------
@@ -141,10 +142,13 @@ class WorldModel:
         self.changed.notify_all()
 
     def observe(self, segs: list[Segment], source: str, full: bool = True, frame: RGBDFrame | None = None,
-                miss_limit: int = MISS_LIMIT, hidden: Callable[[Track], bool] | None = None) -> list[str]:
+                miss_limit: int = MISS_LIMIT, hidden: Callable[[Track], bool] | None = None,
+                absent: Callable[[Track], bool] | None = None) -> list[str]:
         """Merge one frame's segments; returns their object ids in order. ``full``: the frame shows
         the whole bench, so known objects missing from ``miss_limit`` such frames in a row are gone,
-        unless ``hidden(track)`` says something stands in front of where it was (the arm)."""
+        unless ``hidden(track)`` says something stands in front of where it was (the arm).
+        ``absent(track)`` (geometry fast layer): a missing object only counts a miss when its spot is seen
+        empty; things do not vanish, a segmenter just failed to cut it out, so otherwise it stays."""
         with self._lock:
             now = time.time()
             if frame is not None:
@@ -201,7 +205,9 @@ class WorldModel:
                     out[i] = self._add(s, source, now)
             if full:
                 for t in free.values():
-                    if t.present and not (hidden and hidden(t)):
+                    if t.present and absent is not None and not absent(t):
+                        t.missed = 0  # its spot is still taken (or unseen): it is there
+                    elif t.present and not (hidden and hidden(t)):
                         t.missed += 1
                         if t.missed >= miss_limit:
                             t.present = False
