@@ -1,0 +1,20 @@
+{
+ "note": "jobs 2：dev54 上每个基准进程峰值约 3 GB 内存（4 个 EGL 渲染上下文各存一份网格 / 贴图），守 8 GB 只能并行 2。对话模型 × 命名 / 解析视觉模型（2026-12-06 网关 /models 只有这 6 个；视觉能力实测：glm-5.3 不收图，其余都收）+ 快层 / 抓取 / 视角方案占位",
+ "repeat": 2,
+ "jobs": 2,
+ "env": {"DDC_VLM_COORDS": "norm1000"},
+ "schemes": {
+  "ds-flash+qwen4max": {"env": {"DDC_LLM_MODEL": "deepseek-v4-flash", "DDC_VLM_MODEL": "qwen4-max", "DDC_NAMER_MODEL": "qwen4-max"}, "note": "main 现状"},
+  "ds-flash+qwen38flash": {"env": {"DDC_LLM_MODEL": "deepseek-v4-flash", "DDC_VLM_MODEL": "qwen3.8-flash", "DDC_NAMER_MODEL": "qwen3.8-flash"}},
+  "ds-flash+glm53flash": {"env": {"DDC_LLM_MODEL": "deepseek-v4-flash", "DDC_VLM_MODEL": "glm-5.3-flash", "DDC_NAMER_MODEL": "glm-5.3-flash"}},
+  "ds-pro+qwen4max": {"env": {"DDC_LLM_MODEL": "deepseek-v4-pro", "DDC_VLM_MODEL": "qwen4-max", "DDC_NAMER_MODEL": "qwen4-max"}},
+  "ds-pro+qwen38flash": {"env": {"DDC_LLM_MODEL": "deepseek-v4-pro", "DDC_VLM_MODEL": "qwen3.8-flash", "DDC_NAMER_MODEL": "qwen3.8-flash"}},
+  "ds-pro+glm53flash": {"env": {"DDC_LLM_MODEL": "deepseek-v4-pro", "DDC_VLM_MODEL": "glm-5.3-flash", "DDC_NAMER_MODEL": "glm-5.3-flash"}},
+  "glm53+qwen4max": {"env": {"DDC_LLM_MODEL": "glm-5.3", "DDC_VLM_MODEL": "qwen4-max", "DDC_NAMER_MODEL": "qwen4-max"}},
+  "glm53+qwen38flash": {"env": {"DDC_LLM_MODEL": "glm-5.3", "DDC_VLM_MODEL": "qwen3.8-flash", "DDC_NAMER_MODEL": "qwen3.8-flash"}},
+  "glm53+glm53flash": {"env": {"DDC_LLM_MODEL": "glm-5.3", "DDC_VLM_MODEL": "glm-5.3-flash", "DDC_NAMER_MODEL": "glm-5.3-flash"}},
+  "qwen4max+qwen4max": {"env": {"DDC_LLM_MODEL": "qwen4-max", "DDC_VLM_MODEL": "qwen4-max", "DDC_NAMER_MODEL": "qwen4-max"}},
+  "qwen4max+qwen38flash": {"env": {"DDC_LLM_MODEL": "qwen4-max", "DDC_VLM_MODEL": "qwen3.8-flash", "DDC_NAMER_MODEL": "qwen3.8-flash"}},
+  "qwen4max+glm53flash": {"env": {"DDC_LLM_MODEL": "qwen4-max", "DDC_VLM_MODEL": "glm-5.3-flash", "DDC_NAMER_MODEL": "glm-5.3-flash"}}
+ }
+}

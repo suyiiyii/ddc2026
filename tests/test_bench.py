@@ -63,3 +63,46 @@ def test_run_scenario_with_fake_llm(tmp_path, monkeypatch):
     assert u["failures"] == [f for f in u["failures"] if "blue_cylinder 不在 user" in f]  # parked, hands empty, no error
     assert u["tool_calls"] >= 1 and u["seconds"] > 0
     assert (tmp_path / out["run_dir"] / "events.jsonl").exists()
+
+
+def test_shipped_new_scenarios_and_their_objects():
+    for p in bench.SCENARIOS.glob("*.json"):
+        s = bench.load(p)
+        assert bench.objects(s), p  # every scenario checks something on the bench
+    s = bench.load(bench.SCENARIOS / "world-real.json")
+    assert {"red_tape", "black_tape", "phillips_screwdriver"} <= bench.objects(s)
+
+
+def test_judge_new_checks():
+    now = {"a": np.array([0.30, 0.00, 0.02]), "b": np.array([0.30, 0.10, 0.02])}
+    pos = now.__getitem__
+    before = {"a": np.array([0.30, 0.01, 0.02]), "b": np.array([0.20, 0.10, 0.02])}
+    assert bench.judge({"near": "a", "to": "b", "max": 0.12}, pos) is None
+    assert "超过 0.05" in bench.judge({"near": "a", "to": "b", "max": 0.05}, pos)
+    assert bench.judge({"still": ["a"]}, pos, before=before) is None
+    assert "动了不该动的：b 0.100" in bench.judge({"still": ["a", "b"]}, pos, before=before)
+    assert bench.judge({"back": "a", "tol": 0.05}, pos, start=before) is None
+    assert "b 没放回原处" in bench.judge({"back": "b"}, pos, start=before)
+    assert bench.judge({"reply": ["够不着", "太远"]}, pos, reply="那个夹子太远了，我够不到") is None
+    assert "回复没说原因" in bench.judge({"reply": ["够不着"]}, pos, reply="好的")
+
+
+def test_matrix_report(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("bench_matrix", bench.ROOT / "scripts" / "bench_matrix.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    u = lambda ok, fail, tags=(): {"i": 0, "text": "x", "ok": ok, "failures": fail, "seconds": 10.0, "llm_rounds": 2, "tool_calls": 1, "tags": list(tags)}
+    for scheme, utts in {"a": [u(True, []), u(False, ["red_tape 不在 user：(0.1, 0.2)"], ["irregular"])],
+                         "b": [u(True, []), u(True, [], ["irregular"])]}.items():
+        (tmp_path / scheme).mkdir()
+        (tmp_path / scheme / "s-x-0.json").write_text(json.dumps({"runs": [{"scenario": "s-x", "utterances": utts}]}))
+    run = tmp_path / "runs" / "b" / "s-x-0" / "20261206-000000"
+    run.mkdir(parents=True)
+    (run / "llm.jsonl").write_text(json.dumps({"purpose": "agent", "model": "m", "usage": {"total_tokens": 1500}, "error": None}) + "\n")
+    text = m.report(tmp_path)
+    assert text.splitlines()[2].startswith("1 | b | 2/2 (100%) | 1/1 (100%) | 10.0 | 2.0 | 1 / 2 / 0 |")
+    assert text.splitlines()[3].startswith("2 | a | 1/2 (50%) | 0/1 (0%) |") and "没放到位 1" in text
+    assert m.category("手里还拿着东西") == "手里有东西" and m.category("动了不该动的：a 0.1 m") == "乱动"
+    assert (tmp_path / "summary.md").exists()

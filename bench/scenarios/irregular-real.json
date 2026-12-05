@@ -1,0 +1,12 @@
+{
+ "note": "不规则物体专场（主人：「我们这些都是很多不规则的」），--scene real；判定：物体中心进用户区 / 离参照物 ≤ 12 cm",
+ "scene": "real",
+ "perception": "world",
+ "tags": ["irregular"],
+ "utterances": [
+  {"text": "把尖嘴钳拿给我", "checks": [{"in": "user", "obj": "needle_nose_pliers"}]},
+  {"text": "把十字螺丝刀拿给我", "checks": [{"in": "user", "obj": "phillips_screwdriver"}]},
+  {"text": "把镊子放到斜口钳旁边", "checks": [{"near": "tweezers", "to": "diagonal_cutters", "max": 0.12}]},
+  {"text": "把剪刀拿给我", "checks": [{"in": "user", "obj": "scissors"}]}
+ ]
+}

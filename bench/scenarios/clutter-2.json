@@ -5,7 +5,7 @@
  "perception": "world",
  "utterances": [
   {"text": "把红色胶带拿给我", "checks": [{"in": "user", "obj": "red_tape"}]},
-  {"text": "把斜口钳拿给我", "checks": [{"in": "user", "obj": "diagonal_cutters"}]},
+  {"tags": ["irregular"], "text": "把斜口钳拿给我", "checks": [{"in": "user", "obj": "diagonal_cutters"}]},
   {"text": "把焊锡丝拿给我", "checks": [{"in": "user", "obj": "solder_spool"}]}
  ]
 }

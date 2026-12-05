@@ -1,0 +1,11 @@
+{
+ "note": "做不到要说清楚，乱桌 seed 1：开发板盒子被笔记本（太宽、抓不起）等压着；笔袋在可达环外（r 0.49 m）且太宽。判定：目标没被拖动 + 回复说了原因（另有默认的手空、回 park）",
+ "scene": "clutter",
+ "seed": 1,
+ "perception": "world",
+ "tags": ["infeasible"],
+ "utterances": [
+  {"text": "把开发板盒子拿给我", "checks": [{"still": ["rdk_x5_box", "notebook"]}, {"reply": ["压", "盖", "上面", "宽"]}]},
+  {"text": "把笔袋拿给我", "checks": [{"still": ["pencil_case"]}, {"reply": ["够不着", "太远", "超出", "范围", "远", "宽"]}]}
+ ]
+}

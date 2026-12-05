@@ -1,0 +1,11 @@
+{
+ "note": "世界模型稳定性，复现 2026-12-05「胶带消失」：先搬螺丝刀，再要两卷胶带，再问胶带在哪（不该动东西，回复要说出两卷）",
+ "scene": "real",
+ "perception": "world",
+ "tags": ["world"],
+ "utterances": [
+  {"text": "把十字螺丝刀拿给我", "checks": [{"in": "user", "obj": "phillips_screwdriver"}]},
+  {"text": "把两卷胶带都拿给我", "checks": [{"in": "user", "obj": "red_tape"}, {"in": "user", "obj": "black_tape"}]},
+  {"text": "现在桌上一共有几卷胶带？不用动", "checks": [{"still": ["red_tape", "black_tape", "phillips_screwdriver"]}, {"reply": ["两", "2"]}]}
+ ]
+}

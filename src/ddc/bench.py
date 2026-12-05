@@ -49,13 +49,38 @@ def load(path: Path) -> dict:
     for u in s["utterances"]:
         assert u.get("text"), f"{path}: utterance without text"
         for c in u.get("checks", []):
-            assert ("in" in c and c["in"] in REGIONS and "obj" in c) or ("away" in c and c.get("from")) or len(c.get("line", [])) >= 3, \
-                f"{path}: bad check {c}"
+            assert (("in" in c and c["in"] in REGIONS and "obj" in c) or ("away" in c and c.get("from")) or len(c.get("line", [])) >= 3
+                    or ("near" in c and c.get("to")) or c.get("still") or "back" in c or c.get("reply")), f"{path}: bad check {c}"
     return s
 
 
-def judge(check: dict, pos) -> str | None:
-    """Why ``check`` failed, or None. ``pos(name)`` is an object's true base-frame position."""
+def objects(s: dict) -> set[str]:
+    """Every sim body a scenario's checks look at (snapshotted at the start and before each utterance)."""
+    out = set()
+    for u in s["utterances"]:
+        for c in u.get("checks", []):
+            for k in ("obj", "away", "near", "to", "back"):
+                if isinstance(c.get(k), str):
+                    out.add(c[k])
+            out.update(c.get("from", []) + c.get("line", []) + c.get("still", []))
+    return out
+
+
+def judge(check: dict, pos, *, before: dict | None = None, start: dict | None = None, reply: str = "") -> str | None:
+    """Why ``check`` failed, or None. ``pos(name)`` is an object's true base-frame position; ``before`` / ``start``:
+    positions before this utterance / at the scenario start; ``reply``: what the agent said."""
+    xy = lambda a, b: float(np.linalg.norm(np.asarray(a)[:2] - np.asarray(b)[:2]))
+    if "near" in check:
+        d, lim = xy(pos(check["near"]), pos(check["to"])), check.get("max", 0.12)
+        return None if d <= lim else f"{check['near']} 离 {check['to']} {d:.3f} m，超过 {lim}"
+    if "still" in check:  # 没乱动: the listed objects are where they were before this utterance
+        moved = {o: v for o in check["still"] if (v := xy(pos(o), before[o])) > check.get("tol", 0.02)}
+        return None if not moved else "动了不该动的：" + "、".join(f"{o} {v:.3f} m" for o, v in moved.items())
+    if "back" in check:  # 放回去: near where it was at the scenario start
+        d, lim = xy(pos(check["back"]), start[check["back"]]), check.get("tol", 0.05)
+        return None if d <= lim else f"{check['back']} 没放回原处：差 {d:.3f} m"
+    if "reply" in check:  # the reply names the reason: any one of the words
+        return None if any(w in reply for w in check["reply"]) else "回复没说原因（" + "/".join(check["reply"]) + "）"
     if "in" in check:
         p, (x0, x1, y0, y1) = pos(check["obj"]), REGIONS[check["in"]]
         return None if x0 <= p[0] <= x1 and y0 <= p[1] <= y1 else f"{check['obj']} 不在 {check['in']}：({p[0]:.3f}, {p[1]:.3f})"
@@ -91,14 +116,16 @@ def run_scenario(s: dict, rep: int = 0) -> dict:
         named = agent.world.wait_named(60) if agent.fast is not None else True
         out = {"scenario": s["name"], "rep": rep, "run_dir": str(rl.path), "naming_s": round(time.monotonic() - t0, 2),
                "named": named, "utterances": []}
-        pos = lambda name: rig.world.object_pose(name)[:3, 3]  # ground truth: the bench only
+        pos = lambda name: rig.world.object_pose(name)[:3, 3].copy()  # ground truth: the bench only
+        start = {o: pos(o) for o in objects(s)}
         for i, u in enumerate(s["utterances"]):
-            error = None
+            before, error = {o: pos(o) for o in objects(s)}, None
             try:
                 reply = agent.handle(u["text"])
             except Exception as e:  # noqa: BLE001 - record it and go on with the next utterance
                 reply, error = "", f"{type(e).__name__}: {e}"
-            out["utterances"].append(score(i, u, reply, error, agent.summary, pos, agent, rl.path))
+            out["utterances"].append(score(i, u, reply, error, agent.summary, pos, agent, rl.path, before=before, start=start))
+            out["utterances"][-1]["tags"] = s.get("tags", []) + u.get("tags", [])
             r = out["utterances"][-1]
             print(f"  [{s['name']}#{rep} {i}] {'OK ' if r['ok'] else 'FAIL'} {r['seconds']:.1f} s，{r['llm_rounds']} 轮：{u['text']}"
                   + ("" if r["ok"] else f"  — {'；'.join(r['failures'])}"), flush=True)
@@ -113,9 +140,10 @@ def run_scenario(s: dict, rep: int = 0) -> dict:
                 h.close()
 
 
-def score(i: int, u: dict, reply: str, error: str | None, summary: dict, pos, agent, run_dir: Path | None) -> dict:
+def score(i: int, u: dict, reply: str, error: str | None, summary: dict, pos, agent, run_dir: Path | None,
+          before: dict | None = None, start: dict | None = None) -> dict:
     failures = [error] if error else []
-    failures += [f for c in u.get("checks", []) if (f := judge(c, pos))]
+    failures += [f for c in u.get("checks", []) if (f := judge(c, pos, before=before, start=start, reply=reply))]
     if agent.m.state()["holding"]:
         failures.append("手里还拿着东西")
     park = agent.skills.poses.get("park")
@@ -192,6 +220,7 @@ def main(argv=None) -> int:
     ap.add_argument("--repeat", type=int, default=1, help="runs of each scenario, each from a fresh scene")
     ap.add_argument("--compare", type=Path, nargs="+", help="earlier results JSON(s) to print a before/after table against")
     ap.add_argument("--scenarios", type=Path, default=SCENARIOS)
+    ap.add_argument("--out", type=Path, help="results JSON (default bench/results/<time>-<sha>.json); scripts/bench_matrix.py sets it")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     root = logging.getLogger()
@@ -206,7 +235,8 @@ def main(argv=None) -> int:
     result = {"sha": git_sha(), "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "argv": sys.argv[1:] if argv is None else argv, "runs": []}
     t0 = time.monotonic()
     RESULTS.mkdir(parents=True, exist_ok=True)
-    path = RESULTS / f"{time.strftime('%Y%m%d-%H%M%S')}-{result['sha']}.json"
+    path = args.out or RESULTS / f"{time.strftime('%Y%m%d-%H%M%S')}-{result['sha']}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
     for s in scenarios:
         for rep in range(args.repeat):
             print(f"== {s['name']} ({s['scene']}, seed {s['seed']}, {s['perception']}) #{rep}", flush=True)

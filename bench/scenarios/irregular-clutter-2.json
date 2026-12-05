@@ -1,0 +1,12 @@
+{
+ "note": "不规则物体，乱桌 seed 2：一字 / 十字螺丝刀、剪刀、斜口钳都在可达环内、上面没压东西（2026-12-06 按仿真真值接触关系挑）",
+ "scene": "clutter",
+ "seed": 2,
+ "perception": "world",
+ "tags": ["irregular"],
+ "utterances": [
+  {"text": "把一字螺丝刀拿给我", "checks": [{"in": "user", "obj": "flat_screwdriver"}]},
+  {"text": "把十字螺丝刀拿给我", "checks": [{"in": "user", "obj": "phillips_screwdriver"}]},
+  {"text": "把剪刀放到斜口钳旁边", "checks": [{"near": "scissors", "to": "diagonal_cutters", "max": 0.12}]}
+ ]
+}

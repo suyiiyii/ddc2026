@@ -6,6 +6,6 @@
  "utterances": [
   {"text": "把香蕉拿给我", "checks": [{"in": "user", "obj": "banana"}]},
   {"text": "把绿色胶带拿给我", "checks": [{"in": "user", "obj": "green_tape"}]},
-  {"text": "把镊子拿给我", "checks": [{"in": "user", "obj": "tweezers"}]}
+  {"tags": ["irregular"], "text": "把镊子拿给我", "checks": [{"in": "user", "obj": "tweezers"}]}
  ]
 }

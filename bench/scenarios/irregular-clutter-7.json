@@ -1,0 +1,12 @@
+{
+ "note": "不规则物体，乱桌 seed 7：扳手、斜口钳、记号笔都在可达环内、上面没压东西（2026-12-06 按仿真真值接触关系挑）",
+ "scene": "clutter",
+ "seed": 7,
+ "perception": "world",
+ "tags": ["irregular"],
+ "utterances": [
+  {"text": "把扳手拿给我", "checks": [{"in": "user", "obj": "adjustable_wrench"}]},
+  {"text": "把斜口钳拿给我", "checks": [{"in": "user", "obj": "diagonal_cutters"}]},
+  {"text": "把记号笔放到扳手旁边", "checks": [{"near": "marker", "to": "adjustable_wrench", "max": 0.12}]}
+ ]
+}

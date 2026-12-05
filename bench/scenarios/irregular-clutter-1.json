@@ -1,0 +1,11 @@
+{
+ "note": "不规则物体，乱桌 seed 1：剪刀压在一堆东西最上面、U 盘很小；都在可达环内、上面没压东西（2026-12-06 按仿真真值接触关系挑）",
+ "scene": "clutter",
+ "seed": 1,
+ "perception": "world",
+ "tags": ["irregular"],
+ "utterances": [
+  {"text": "把剪刀拿给我", "checks": [{"in": "user", "obj": "scissors"}]},
+  {"text": "把U盘拿给我", "checks": [{"in": "user", "obj": "usb_stick"}]}
+ ]
+}

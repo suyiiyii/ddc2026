@@ -1,0 +1,12 @@
+{
+ "note": "多步 / 指代，--scene real：「它」「放回去」「刚才那个」要靠会话上下文；放回去 = 离开场时的位置 ≤ 5 cm",
+ "scene": "real",
+ "perception": "world",
+ "tags": ["multistep"],
+ "utterances": [
+  {"text": "把红色胶带拿给我", "checks": [{"in": "user", "obj": "red_tape"}]},
+  {"text": "把它放回去", "checks": [{"back": "red_tape", "tol": 0.05}]},
+  {"text": "刚才那个再拿给我一次", "checks": [{"in": "user", "obj": "red_tape"}]},
+  {"text": "把胶带都拿过来，在我这边排成一行", "checks": [{"in": "user", "obj": "red_tape"}, {"in": "user", "obj": "black_tape"}]}
+ ]
+}
