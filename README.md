@@ -46,3 +46,23 @@ Agent 每轮把世界模型清单放进系统提示，`look` 直接读它，不�
 python -m ddc.trace runs/20261205-203956          # 每句话和耗时汇总
 python -m ddc.trace runs/20261205-203956 u002     # 这句话的完整时间线
 ```
+
+## 量子算力（数耀量生 metis）
+
+用在跨对话声纹归并，说明见 [docs/quantum-usage.md](docs/quantum-usage.md)。客户端是 `ddc.qubo.metis()` / `ddc.qubo.submit()`，凭据只从环境变量读，仓库里没有：
+
+| 变量 | 含义 |
+|---|---|
+| `METIS_API_KEY` | 必填。metis 控制台「API 密钥」页新建的团队密钥；不设时 `qubo.solve(..., "metis")` 自动改用经典解，原因写「metis 未接入」 |
+| `METIS_BASE_URL` | 可选，默认 `https://metis.quantsparkle.cn` |
+| `METIS_OPTIMIZER` | 可选，`sa`（默认，不扣额度）或 `cim`（**每次调用扣团队额度**） |
+| `METIS_LEVEL` / `METIS_SAMPLES` | 可选，CIM 的档位 `fast`（默认）/ `ultra`，Fast 的采样数（默认 10，即最少） |
+
+```bash
+uv run python scripts/metis_voice.py               # 离线复现：核对已记录的 CIM 任务，不联网
+export METIS_API_KEY=...                           # 下面两条会真的调用平台
+uv run python scripts/metis_voice.py --submit sa   # 同一道题交给 metis SA
+uv run python scripts/metis_voice.py --submit cim  # 交给 CIM Fast，扣 10 次采样
+```
+
+测试不会碰真平台：`tests/conftest.py` 在每个测试前清掉 `METIS_*` 变量。

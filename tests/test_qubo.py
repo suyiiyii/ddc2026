@@ -1,7 +1,10 @@
 import itertools
+import json
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import numpy as np
@@ -420,3 +423,109 @@ def test_synthetic_todos_qubo_beats_components():
 def test_vendored_greedy_loads_without_the_server():
     mod = cp.greedy_module()
     assert mod.cluster and "alldayrec" not in __import__("sys").modules
+
+
+# -- the Metis client against a fake platform, and the recorded real run --------------------------------------------
+@pytest.fixture
+def platform(monkeypatch):
+    """A fake /v0/optimization-tasks: answers the best state of each task as values, or what the test sets."""
+    st = {"seen": [], "status": "completed", "http": 202, "answer": None}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def reply(self, code, body):
+            data = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n)) if n else None
+            st["seen"].append(("POST", self.path, self.headers["Authorization"], self.headers.get("Idempotency-Key"), body))
+            if self.path.endswith("/kill"):
+                return self.reply(200, {})
+            if st["http"] != 202:
+                return self.reply(st["http"], {"error_code": "MATRIX_NOT_SYMMETRIC", "error_message": "no"})
+            st["M"] = np.array(body["matrix"])
+            self.reply(202, {"task_id": "t-1"})
+
+        def do_GET(self):
+            st["seen"].append(("GET", self.path, self.headers["Authorization"], None, None))
+            if st["status"] != "completed":
+                return self.reply(200, {"task_id": "t-1", "status": st["status"]})
+            x = st["answer"] if st["answer"] is not None else qubo.brute(st["M"]).tolist()
+            self.reply(200, {"task_id": "t-1", "status": "completed", "outcome": "succeeded",
+                             "value": {"type": "qubo", "values": x, "energy": int(np.array(x) @ st["M"] @ np.array(x))}})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setenv("METIS_API_KEY", "test-key")
+    monkeypatch.setenv("METIS_BASE_URL", f"http://127.0.0.1:{srv.server_port}/")
+    yield st
+    srv.shutdown()
+    srv.server_close()
+
+
+def test_to_int_fits_and_keeps_the_minimum():
+    Q = rand_q(10, 4)
+    M, _ = qubo.to_int(Q)
+    assert (M == M.T).all() and np.abs(M).max() <= qubo.INT_MAX and qubo.ising_range(M) <= qubo.INT_MAX
+    assert qubo.energy(Q, qubo.brute(M.astype(float))) == pytest.approx(qubo.energy(Q, qubo.brute(Q)))
+
+
+def test_metis_through_solve_sends_sa_by_default(platform):
+    Q = rand_q(8, 5)
+    r = qubo.solve(Q, "metis")
+    assert r["solver_used"] == "metis" and r["fallback_reason"] is None
+    post = platform["seen"][0]
+    assert post[1] == "/v0/optimization-tasks" and post[2] == "Bearer test-key" and post[3]
+    assert {k: post[4][k] for k in ("optimizer", "type", "offset")} == {"optimizer": "sa", "type": "qubo", "offset": 0}
+
+
+def test_metis_cim_fast_asks_for_samples(platform, monkeypatch):
+    monkeypatch.setenv("METIS_OPTIMIZER", "cim")
+    qubo.metis(rand_q(4, 6), 10)
+    body = platform["seen"][0][4]
+    assert body["optimizer"] == "cim" and body["level"] == "fast" and body["sample_number"] == 10 and "parameters" not in body
+
+
+def test_metis_refusal_names_the_code_not_the_key(platform):
+    platform["http"] = 422
+    with pytest.raises(qubo.MetisError) as e:
+        qubo.metis(rand_q(4, 7), 10)
+    assert "MATRIX_NOT_SYMMETRIC" in str(e.value) and "test-key" not in str(e.value) and "127.0.0.1" not in str(e.value)
+
+
+def test_metis_timeout_kills_the_sa_task(platform):
+    platform["status"] = "running"
+    with pytest.raises(TimeoutError):
+        qubo.submit(np.array([[-2, 1], [1, -2]]), "sa", timeout=0.5, poll=0.05)
+    assert platform["seen"][-1][:2] == ("POST", "/v0/optimization-tasks/t-1/kill")
+
+
+def test_metis_without_key_is_not_wired():
+    with pytest.raises(qubo.MetisUnavailable):
+        qubo.metis(rand_q(3, 8), 10)
+
+
+def test_recorded_cim_run_is_this_repo_s_qubo():
+    """data/metis: the real voices window sent to CIM Fast. Rebuilt here, the platform's energies of all 10 samples
+    match, so the matrix is the one it solved; its best sample is valid with ARI 0.862."""
+    case = json.loads((Path(__file__).resolve().parents[1] / "data/metis/voice-2026-09-18.json").read_text())
+    W = np.array(case["cos"]) - case["threshold"]
+    np.fill_diagonal(W, 0)
+    n, K, conv = len(W), case["K"], case["conversation"]
+    cannot = [(i, j) for i in range(n) for j in range(i + 1, n) if conv[i] == conv[j]]
+    M, _ = qubo.to_int(cc.build(W, cannot, K)[0])
+    X = [np.array([int(c) for c in r["values"]]) for r in case["metis_cim"]["samples"]]
+    assert [int(x @ M @ x) for x in X] == [r["energy"] for r in case["metis_cim"]["samples"]]
+    best = X[0]
+    assert cc.valid(best, n, K, cannot)
+    lab = cc.canon(best.reshape(n, K).argmax(1).tolist())
+    assert cc.ari(lab, case["truth"]) == pytest.approx(0.862, abs=1e-3) and cc.score(lab, W) == pytest.approx(115.17, abs=0.01)
+    assert sum(cc.valid(x, n, K, cannot) for x in X) == 6

@@ -1,18 +1,27 @@
 """QUBO: minimise x @ Q @ x over binary x. One entry point, solve(Q, solver), for the hackathon's quantum track
 (数耀量生 Metis). "classical" is exact by enumeration up to BRUTE_MAX variables (the best state that passes the
-caller's check), else simulated annealing with a fixed seed followed by the caller's repair; "metis" is a stub until
-the organisers hand out the access code and the API doc. Whatever answered is re-scored here (energy) and checked here
+caller's check), else simulated annealing with a fixed seed followed by the caller's repair; "metis" sends the QUBO
+to the platform (metis(), configured by environment variables, see README). Whatever answered is re-scored here (energy) and checked here
 (check); an answer that breaks the constraints is never handed back. A Metis answer that errs, times out, is not a
 0/1 vector of the right length, breaks a constraint or loses to the classical one is replaced by the classical one,
 saying why (fallback_reason).
 """
+import contextlib
+import json
+import os
 import threading
 import time
+import urllib.error
+import urllib.request
+import uuid
 
 import numpy as np
 
 BRUTE_MAX = 20
 CHUNK = 1 << 16
+METIS_URL = "https://metis.quantsparkle.cn"
+INT_MAX = 8191  # the platform's range for the integer QUBO and for its Ising form (14 bits)
+VARS_MAX = 999
 
 
 class MetisUnavailable(RuntimeError):
@@ -21,6 +30,11 @@ class MetisUnavailable(RuntimeError):
 
 class MetisBusy(RuntimeError):
     """A timed-out Metis call is still running: no second one is started beside it."""
+
+
+class MetisError(RuntimeError):
+    """The platform said no (HTTP error or a failed task). The text carries the status, the platform's error code and
+    the task id, never the URL, the headers or the key."""
 
 
 class Infeasible(ValueError):
@@ -84,17 +98,93 @@ def classical(Q: np.ndarray, seed: int = 0, check=None) -> np.ndarray:
     return brute(Q, check) if len(Q) <= BRUTE_MAX else anneal(Q, seed)
 
 
-def metis(Q: np.ndarray, timeout: float) -> np.ndarray:
-    """数耀量生 Metis. Not wired yet: the access code comes at the event, with the API doc. Credentials will come from
-    environment variables only (names fixed once the doc is in); never from the repo, never in an exception's text
-    (solve() does not show exception messages, but tracebacks and logs might).
+def ising_range(Q: np.ndarray) -> int:
+    """Largest |J| or |h| of the integer Ising form of x @ Q @ x (x = (1 + s) / 2, times 4 to stay integral):
+    J[k,l] = 2 Q[k,l], h[k] = 2 sum_l Q[k,l]. Metis checks this too, apart from the QUBO's own range."""
+    off = Q - np.diag(np.diag(Q))
+    return int(max(np.abs(2 * off).max(initial=0), np.abs(2 * Q.sum(1)).max(initial=0)))
 
-    Contract for the real adapter, to be put in place at the event:
-    - one overall deadline: connect, submit, poll and read together end within `timeout` seconds; past it, give up
-      (cancel the remote job if the API can) and raise. solve() stops waiting at `timeout` but cannot stop the call.
-    - at most one call in flight: while a timed-out call is still running, call_metis() starts no other (MetisBusy,
-      solve() falls back), so threads, connections and duplicate submissions do not pile up."""
-    raise MetisUnavailable("Metis 未接入：等比赛现场的兑换码和接口文档（见 docs/quantum.md 的接入清单）")
+
+def to_int(Q: np.ndarray) -> tuple[np.ndarray, float]:
+    """(M, s): the symmetric integer matrix Metis takes for a square Q (upper-triangular is fine), M = round(s * (Q +
+    Q.T)) at the largest s that keeps M and its Ising form within INT_MAX. x @ M @ x is about 2 s (x @ Q @ x): the
+    same minimum up to rounding, which grows as s falls."""
+    S = np.asarray(Q, float)
+    S = S + S.T
+    s = INT_MAX / max(np.abs(S).max(), ising_range(S), 1e-12)
+    while True:
+        M = np.rint(s * S).astype(np.int64)
+        if np.abs(M).max() <= INT_MAX and ising_range(M) <= INT_MAX:
+            return M, s
+        s *= 0.98
+
+
+def _http(method: str, url: str, key: str, body, deadline: float, headers: dict | None = None) -> dict:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("metis 超时")
+    req = urllib.request.Request(url, method=method, data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"} | (headers or {}))
+    try:
+        with urllib.request.urlopen(req, timeout=left) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            code = str(json.loads(e.read()).get("error_code", ""))
+        except (ValueError, AttributeError):
+            code = ""
+        raise MetisError(f"HTTP {e.code} {code}".strip()) from None
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, TimeoutError):
+            raise TimeoutError("metis 超时") from None
+        raise MetisError(f"连不上 metis：{type(e.reason).__name__}") from None
+
+
+def submit(M: np.ndarray, optimizer: str = "sa", *, level: str = "fast", samples: int = 10, timeout: float = 300.0,
+           parameters: dict | None = None, poll: float = 1.0) -> dict:
+    """Send integer M (to_int) to Metis and wait for it: the finished task as the API gives it (task_id, outcome,
+    value.values = the best answer, value.meta.samples = every sample with its energy, the times). One deadline over
+    submitting and polling; past it an SA task is killed (CIM cannot be) and TimeoutError raised. The key comes from
+    METIS_API_KEY only, the address from METIS_BASE_URL (default METIS_URL). optimizer "cim" spends the team's quota on
+    every call: level "fast" takes `samples` (at least 10), "ultra" one task."""
+    key = os.environ.get("METIS_API_KEY")
+    if not key:
+        raise MetisUnavailable("没有设置 METIS_API_KEY")
+    if optimizer not in ("sa", "cim") or level not in ("fast", "ultra"):
+        raise ValueError(f"optimizer sa|cim、level fast|ultra，不是 {optimizer!r} {level!r}")
+    M = np.asarray(M)
+    if not (M.ndim == 2 and M.shape[0] == M.shape[1] and 1 <= len(M) <= VARS_MAX and (M == M.T).all()
+            and M.dtype.kind in "iu" and np.abs(M).max() <= INT_MAX and ising_range(M) <= INT_MAX):
+        raise ValueError(f"metis 要 1–{VARS_MAX} 维、对称、整数、在 ±{INT_MAX} 内的矩阵（先用 to_int）")
+    url = os.environ.get("METIS_BASE_URL", METIS_URL).rstrip("/") + "/v0/optimization-tasks"
+    deadline = time.monotonic() + timeout
+    body = {"optimizer": optimizer, "type": "qubo", "matrix": M.tolist(), "offset": 0}
+    if optimizer == "cim":
+        body |= {"level": level} | ({"sample_number": samples} if level == "fast" else {})
+    elif parameters:
+        body["parameters"] = parameters
+    tid = _http("POST", url, key, body, deadline, {"Idempotency-Key": str(uuid.uuid4())})["task_id"]
+    while (task := _http("GET", f"{url}/{tid}", key, None, deadline))["status"] != "completed":
+        if time.monotonic() + poll >= deadline:
+            if optimizer == "sa":
+                with contextlib.suppress(MetisError, OSError):  # the timeout is what the caller needs to hear about
+                    _http("POST", f"{url}/{tid}/kill", key, None, time.monotonic() + 5)
+            raise TimeoutError(f"metis 任务 {tid} 超时")
+        time.sleep(poll)
+    return task
+
+
+def metis(Q: np.ndarray, timeout: float) -> np.ndarray:
+    """数耀量生 Metis: Q made integer (to_int), sent, the best answer's 0/1 values back. Which solver from the
+    environment: METIS_OPTIMIZER sa (default; no quota) or cim, METIS_LEVEL fast (default) or ultra, METIS_SAMPLES
+    (default 10). Raises MetisUnavailable without METIS_API_KEY, MetisError on a refused or failed task,
+    TimeoutError past `timeout`; solve() turns each into the classical answer with the reason."""
+    M, _ = to_int(Q)
+    task = submit(M, os.environ.get("METIS_OPTIMIZER", "sa"), level=os.environ.get("METIS_LEVEL", "fast"),
+                  samples=int(os.environ.get("METIS_SAMPLES", "10")), timeout=timeout)
+    if task.get("outcome") != "succeeded":
+        raise MetisError(f"任务 {task.get('task_id')} {task.get('error_code') or task.get('outcome')}")
+    return task["value"]["values"]
 
 
 def bits_or_none(raw, n: int):

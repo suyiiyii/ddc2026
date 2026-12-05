@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from ddc import qubo
+from ddc.qubo import ising_range
 
 W_ZONE = 0.50  # a slot in the wrong zone costs as much as moving 50 cm
 W_NEAR = 0.15  # a frequently used item away from the user costs as much as moving 15 cm
@@ -87,13 +88,6 @@ def problem(items: list[Item], slots: list[Slot], prefer: dict[str, str]) -> Pro
                 cost[i, j] = (math.dist(it.xy, s.xy) + W_ZONE * (prefer.get(it.category) not in (None, s.zone))
                               + W_NEAR * (it.frequent and not s.near))
     return Problem(kept, list(slots), pairs, cost, skipped)
-
-
-def ising_range(Q: np.ndarray) -> int:
-    """Largest |J| or |h| of the integer Ising form of x @ Q @ x (x = (1 + s) / 2, times 4 to stay integral):
-    J[k,l] = 2 Q[k,l], h[k] = 2 sum_l Q[k,l]. Metis checks this too, apart from the QUBO's own range."""
-    off = Q - np.diag(np.diag(Q))
-    return int(max(np.abs(2 * off).max(initial=0), np.abs(2 * Q.sum(1)).max(initial=0)))
 
 
 def build_qubo(p: Problem, limit: int = QUBO_MAX) -> dict:

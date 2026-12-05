@@ -18,3 +18,10 @@ def _collect_on_main_thread():
     # fake_piper thread of test_real_arm): free leftover sim objects here, on the main thread.
     yield
     gc.collect()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_metis(monkeypatch):
+    # a developer's METIS_API_KEY must not let a test reach the platform (CIM spends the team's quota)
+    for k in ("METIS_API_KEY", "METIS_BASE_URL", "METIS_OPTIMIZER", "METIS_LEVEL", "METIS_SAMPLES"):
+        monkeypatch.delenv(k, raising=False)
