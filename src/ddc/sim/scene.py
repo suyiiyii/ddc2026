@@ -48,6 +48,7 @@ class SimObject:
     mass: float = 0.05
     z: float = 0.0
     parts: tuple[SimPart, ...] = ()
+    pose: tuple[float, ...] = ()  # absolute body (x, y, z, qw, qx, qy, qz); overrides xy / yaw / z
 
     @property
     def half_height(self) -> float:
@@ -245,6 +246,171 @@ def real_objects() -> list[SimObject]:
     ]
 
 
+TABLE_COLOURS = {"wood": (0.72, 0.62, 0.50, 1.0), "black": (0.06, 0.06, 0.065, 1.0)}  # black: venue desk
+CLUTTER_SEED = 7
+CLUTTER_CACHE = REAL_ASSETS / "clutter"  # settled layouts, one JSON per seed
+_CLUTTER_REGION = ((0.13, 0.56), (-0.38, 0.38))  # x, y; inside the overhead view, corners past ~0.55 m out of reach
+_GRIPPER_ZONE = ((0.16, 0.34), (-0.07, 0.07))  # under the ready-pose gripper: nothing spawns here
+# name -> (mass kg, can lie on its side, "base" others get piled on, long thing that may lean)
+_CLUTTER = {
+    "notebook": (0.20, False, True, False),
+    "sugar_box": (0.51, True, True, False),
+    "pencil_case": (0.08, False, True, False),
+    "gelatin_box": (0.10, True, True, False),
+    "mug": (0.12, True, False, False),
+    "marker": (0.016, False, False, True),
+    "flat_screwdriver": (0.098, False, False, True),
+    "adjustable_wrench": (0.25, False, False, True),
+    "potted_meat_can": (0.37, True, False, False),
+    "banana": (0.066, False, False, True),
+    "apple": (0.068, False, False, False),
+    "rubiks_cube": (0.09, True, False, False),
+    "medium_clamp": (0.059, False, False, False),
+    "usb_stick": (0.010, False, False, False),
+    "mouse": (0.09, False, False, False),
+    "green_tape": (0.10, True, False, False),
+    "usb_cable": (0.03, False, False, False),
+}
+
+
+def _clutter_catalogue() -> list[SimObject]:
+    """Every clutter object at the origin: the 9 ``real`` tools plus everyday scans / self-built items."""
+    white, black = (1.0, 1.0, 1.0, 1.0), (0.04, 0.04, 0.045, 1.0)
+    new = []
+    for name, (mass, *_) in _CLUTTER.items():
+        vis = [("visual.obj", black, "")] if name == "usb_cable" else [("visual.obj", white, "texture.png")]
+        new.append(_real(name, (0, 0), 0.0, vis, mass=mass))
+    return real_objects() + new
+
+
+def _quat_mul(a, b) -> np.ndarray:
+    out = np.empty(4)
+    mujoco.mju_mulQuat(out, np.asarray(a, float), np.asarray(b, float))
+    return out
+
+
+def _spawn(objs: list[SimObject], seed: int) -> list[SimObject]:
+    """Seeded messy drop poses: bases first, then a little over half of the rest dropped onto something
+    already placed (stacks), long things tilted so they lean, tippable things sometimes on their side.
+    Each object starts just above everything under its footprint, so nothing starts interpenetrating."""
+    rng = np.random.default_rng(seed)
+    (x0, x1), (y0, y1) = _CLUTTER_REGION
+    info = {n: v for n, v in _CLUTTER.items()}
+    bases = [o for o in objs if info.get(o.name, (0, False, False, False))[2] or o.name == "rdk_x5_box"]
+    rest = [o for o in objs if o not in bases]
+    order = bases + [rest[i] for i in rng.permutation(len(rest))]
+    placed: list[tuple[np.ndarray, np.ndarray]] = []  # world AABB (lo, hi) of everything dropped so far
+    out = []
+    for o in order:
+        _, side, _, long_ = info.get(o.name, (0, False, False, o.name in ("tweezers", "phillips_screwdriver")))
+        q = np.array([1.0, 0, 0, 0])
+        if side and rng.random() < 0.35:
+            q = _quat_mul([math.cos(math.pi / 4), math.sin(math.pi / 4), 0, 0], q)  # on its side
+        if long_ and rng.random() < 0.5:
+            tilt = rng.uniform(0.25, 0.6)
+            q = _quat_mul([math.cos(tilt / 2), 0, math.sin(tilt / 2), 0], q)  # nose up: leans on what it hits
+        q = _quat_mul([math.cos(y := rng.uniform(-math.pi, math.pi) / 2), 0, 0, math.sin(y)], q)
+        R = np.empty(9)
+        mujoco.mju_quat2Mat(R, q)
+        half = np.abs(R.reshape(3, 3)) @ np.asarray(o.size[:3])
+        if placed and o not in bases and rng.random() < 0.55:  # onto (or against) something already there
+            lo, hi = placed[rng.integers(len(placed))]
+            xy = (lo[:2] + hi[:2]) / 2 + rng.uniform(-0.03, 0.03, 2)
+        elif o in bases and placed and rng.random() < 0.4:  # bases overlap each other too
+            lo, hi = placed[rng.integers(len(placed))]
+            xy = (lo[:2] + hi[:2]) / 2 + rng.uniform(-0.06, 0.06, 2)
+        else:
+            xy = _free_xy(rng)
+        xy = np.clip(xy, [x0 + half[0] * 0.5, y0 + half[1] * 0.5], [x1 - half[0] * 0.5, y1 - half[1] * 0.5])
+        lo, hi = xy - half[:2], xy + half[:2]
+        floor = max([h[2] for l, h in placed if np.all(l[:2] < hi) and np.all(lo < h[:2])], default=0.0)
+        z = floor + 0.004 + half[2]
+        placed.append((np.r_[lo, z - half[2]], np.r_[hi, z + half[2]]))
+        out.append(replace(o, pose=(float(xy[0]), float(xy[1]), float(z), *map(float, q))))
+    return out
+
+
+def _free_xy(rng) -> np.ndarray:
+    (x0, x1), (y0, y1) = _CLUTTER_REGION
+    (gx0, gx1), (gy0, gy1) = _GRIPPER_ZONE
+    while True:
+        x, y = rng.uniform(x0, x1), rng.uniform(y0, y1)
+        if not (gx0 < x < gx1 and gy0 < y < gy1):
+            return np.array([x, y])
+
+
+def clutter_objects(seed: int = CLUTTER_SEED, cache: bool = True) -> list[SimObject]:
+    """A messy desk (``--scene clutter``): 26 real-object meshes dropped from seeded poses with
+    deliberate stacking and leaning, then left to settle under physics. The settled poses are cached
+    in ``CLUTTER_CACHE/seed_<seed>.json`` (keyed by the spawn poses and objects) so startup does not
+    re-simulate; a stale or missing cache is rebuilt and rewritten."""
+    import hashlib
+    import json
+
+    spawned = _spawn(_clutter_catalogue(), seed)
+    key = hashlib.sha1(repr(spawned).encode()).hexdigest()
+    path = CLUTTER_CACHE / f"seed_{seed}.json"
+    try:
+        saved = json.loads(path.read_text())
+    except (OSError, ValueError):
+        saved = {}
+    if cache and saved.get("key") == key:
+        return [replace(o, pose=tuple(saved["poses"][o.name])) for o in spawned]
+    poses = _settle(spawned, seed)
+    if cache:
+        try:
+            CLUTTER_CACHE.mkdir(exist_ok=True)
+            path.write_text(json.dumps({"seed": seed, "key": key, "poses": poses}, indent=1) + "\n")
+        except OSError:
+            pass  # read-only checkout: use the freshly settled poses without caching
+    return [replace(o, pose=tuple(poses[o.name])) for o in spawned]
+
+
+def _settle(objs: list[SimObject], seed: int) -> dict[str, list[float]]:
+    """Run physics with the arm holding its ready pose until everything is still; anything that fell
+    off the table is put back flat on a free spot (at most 3 rounds). The fall runs through heavy
+    damping so thin parts land slowly instead of punching into each other (an impact at free-fall
+    speed left a pliers handle wedged 7 mm inside a tape roll); a last undamped second lets the pile
+    find its real equilibrium."""
+    from .world import SimWorld  # local: world imports this module
+
+    w = SimWorld(SceneConfig(objects=objs, pile_contacts=True))
+    m, d = w.model, w.data
+    dofs = {o.name: m.joint(f"{o.name}_free").dofadr[0] for o in objs}
+
+    def still(seconds: float, limit: float) -> None:
+        t = 0.0
+        while t < limit:
+            w.settle(0.25)
+            t += 0.25
+            if t >= seconds and max(np.linalg.norm(d.body(o.name).cvel[3:]) for o in objs) < 0.002:
+                return
+
+    rng = np.random.default_rng(seed + 1000)
+    for o in objs:
+        b = m.body(o.name)
+        m.dof_damping[dofs[o.name]:dofs[o.name] + 6] = 30 * np.r_[[b.mass[0]] * 3, b.inertia]  # ~0.3 m/s terminal speed
+    for _ in range(3):
+        still(2.0, 10.0)
+        fallen = [o for o in objs if d.body(o.name).xpos[2] < 0]
+        for o in fallen:
+            adr = m.joint(f"{o.name}_free").qposadr[0]
+            d.qpos[adr:adr + 7] = [*_free_xy(rng), 0.25, 1, 0, 0, 0]
+            d.qvel[dofs[o.name]:dofs[o.name] + 6] = 0
+        if not fallen:
+            break
+    for a in dofs.values():
+        m.dof_damping[a:a + 6] = 0
+    for _ in range(10):  # undamped until a whole second moves nothing by more than 1 mm / 1 degree
+        before = {o.name: (d.body(o.name).xpos.copy(), d.body(o.name).xquat.copy()) for o in objs}
+        w.settle(1.0)
+        if all(np.linalg.norm(d.body(n).xpos - p) < 0.001 and abs(np.dot(d.body(n).xquat, q)) > math.cos(math.radians(0.5))
+               for n, (p, q) in before.items()):
+            break
+    w.close()
+    return {o.name: [round(float(v), 6) for v in (*d.body(o.name).xpos, *d.body(o.name).xquat)] for o in objs}
+
+
 @dataclass
 class SceneConfig:
     objects: list[SimObject] = field(default_factory=default_objects)
@@ -260,6 +426,10 @@ class SceneConfig:
     board: str | None = None
     board_xy: tuple[float, float] = (0.30, 0.0)
     table_size: tuple[float, float] = (0.9, 1.0)  # x, y extent
+    table_rgba: tuple[float, float, float, float] = (0.72, 0.62, 0.50, 1)  # TABLE_COLOURS["wood"]
+    # Piled objects (clutter): rolling friction (condim 6, 1 mm) so a roll on its side stops, and stiffer
+    # contacts (solref 5 ms) so piles stop creeping; default soft contacts let a leaning box slide ~7 mm / 2 s.
+    pile_contacts: bool = False
     table_x_min: float = -0.2
     drawer_box: DrawerBox | None = None  # the 18-drawer parts box (ddc.drawers), None = not on the table
     # Collision proxy for the wrist camera and its bracket (Gemini 305 body ~ 6 x 2.5 x 3 cm, 待实测).
@@ -305,7 +475,7 @@ def build_spec(cfg: SceneConfig) -> mujoco.MjSpec:
         type=mujoco.mjtGeom.mjGEOM_BOX,
         size=[tx / 2, ty / 2, 0.02],
         pos=[cfg.table_x_min + tx / 2, 0.0, -0.02],
-        rgba=[0.72, 0.62, 0.50, 1],
+        rgba=list(cfg.table_rgba),
         friction=[1.0, 0.005, 0.0001],
     )
     world.add_geom(name="floor", type=mujoco.mjtGeom.mjGEOM_PLANE, size=[3, 3, 0.1], pos=[0, 0, -0.75], rgba=[0.3, 0.3, 0.32, 1])
@@ -320,6 +490,8 @@ def build_spec(cfg: SceneConfig) -> mujoco.MjSpec:
     for obj in cfg.objects:
         body = world.add_body(name=obj.name, pos=[obj.xy[0], obj.xy[1], obj.z + obj.half_height + 1e-4])
         body.quat = [math.cos(obj.yaw / 2), 0, 0, math.sin(obj.yaw / 2)]
+        if obj.pose:
+            body.pos, body.quat = list(obj.pose[:3]), list(obj.pose[3:])
         body.add_freejoint(name=f"{obj.name}_free")
         if obj.parts:
             for i, part in enumerate(obj.parts):
@@ -339,7 +511,8 @@ def build_spec(cfg: SceneConfig) -> mujoco.MjSpec:
                     rgba=list(part.rgba),
                     mass=part.mass,
                     friction=[1.2, 0.01, 0.001],
-                    condim=4,
+                    condim=6 if cfg.pile_contacts else 4,
+                    **({"solref": [0.005, 1.0]} if cfg.pile_contacts else {}),
                     contype=1 if part.collision else 0,
                     conaffinity=1 if part.collision else 0,
                 )

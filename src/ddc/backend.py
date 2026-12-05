@@ -93,18 +93,23 @@ def _mode(s: str) -> tuple[int, int, int]:
     return int(w), int(h), int(fps)
 
 
-def open_rig(backend: str, board: str | None = None, drawers: bool = False, scene: str = "default") -> Rig:
+def open_rig(backend: str, board: str | None = None, drawers: bool = False, scene: str = "default",
+             seed: int | None = None, table: str | None = None) -> Rig:
     """``board`` (sim only): place the calibration board on the "gripper" or the "table".
     ``drawers``: enable drawer skills; sim also populates the box from ``calib/inventory.json``.
-    ``scene``: keep the legacy tabletop by default, or opt into the detailed ``tools`` scene or the
-    ``real`` scene (scanned / modelled meshes of the bench tools)."""
-    if scene not in ("default", "tools", "real"):
-        raise ValueError(f"unknown scene {scene!r}; use 'default', 'tools' or 'real'")
+    ``scene``: keep the legacy tabletop by default, or opt into the detailed ``tools`` scene, the
+    ``real`` scene (scanned / modelled meshes of the bench tools) or the ``clutter`` messy desk.
+    ``seed``: clutter layout (default ``CLUTTER_SEED``). ``table``: "wood" or "black" (the venue desk);
+    default black for clutter, wood otherwise."""
+    if scene not in ("default", "tools", "real", "clutter"):
+        raise ValueError(f"unknown scene {scene!r}; use 'default', 'tools', 'real' or 'clutter'")
     if scene != "default" and (backend != "sim" or board is not None or drawers):
         raise ValueError("the detailed tools scene is available only in plain sim tabletop mode")
     if backend == "sim":
-        from .sim.scene import SceneConfig, real_objects, tool_objects
+        from .sim.scene import CLUTTER_SEED, TABLE_COLOURS, SceneConfig, clutter_objects, real_objects, tool_objects
         from .sim.world import SimWorld
+
+        rgba = {"table_rgba": TABLE_COLOURS[table or ("black" if scene == "clutter" else "wood")]}
 
         if drawers:
             from .drawers import DrawerBox, Inventory
@@ -118,11 +123,14 @@ def open_rig(backend: str, board: str | None = None, drawers: bool = False, scen
                 )
             )
         elif scene == "tools":
-            world = SimWorld(SceneConfig(objects=tool_objects()))
+            world = SimWorld(SceneConfig(objects=tool_objects(), **rgba))
         elif scene == "real":
-            world = SimWorld(SceneConfig(objects=real_objects()))
+            world = SimWorld(SceneConfig(objects=real_objects(), **rgba))
+        elif scene == "clutter":
+            objs = clutter_objects(CLUTTER_SEED if seed is None else seed)
+            world = SimWorld(SceneConfig(objects=objs, pile_contacts=True, **rgba))
         else:
-            world = SimWorld(SceneConfig(board=board, objects=[]) if board else None)
+            world = SimWorld(SceneConfig(board=board, objects=[], **rgba) if board else SceneConfig(**rgba))
         return Rig("sim", world.arm, world.cameras, world, [world.close])
 
     if backend == "real":

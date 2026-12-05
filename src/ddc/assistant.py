@@ -218,7 +218,9 @@ def main(argv=None) -> int:
     ap.add_argument("--backend", choices=["sim", "real", "ros-readonly"], default="sim")
     ap.add_argument("--perception", choices=PERCEPTIONS,
                     help="world (sim default: world model) | color | vlm (board default) | yoloe | hybrid")
-    ap.add_argument("--scene", choices=["default", "tools", "real"], default="default", help="sim tabletop: default blocks, detailed 2026-11-27 tools, or real-object meshes")
+    ap.add_argument("--scene", choices=["default", "tools", "real", "clutter"], default="default", help="sim tabletop: default blocks, detailed 2026-11-27 tools, real-object meshes, or a messy desk of 26 real objects")
+    ap.add_argument("--seed", type=int, help="--scene clutter layout (default fixed)")
+    ap.add_argument("--table", choices=["wood", "black"], help="sim table colour; black = the venue desk (default for clutter)")
     ap.add_argument("-c", "--command", action="append", default=[], help="utterance to run (repeatable)")
     ap.add_argument("-w", "--wav", action="append", default=[], type=Path, help="16 kHz mono WAV to transcribe as a command")
     mode = ap.add_mutually_exclusive_group()
@@ -243,7 +245,7 @@ def main(argv=None) -> int:
         if "hand_over" not in arm_poses and any("pick" in actions for actions in drawer_routines.values()):
             raise SystemExit(f"real drawer pick requires a taught hand_over pose in {poses.DEFAULT_PATH}")
 
-    rig = open_rig(args.backend, drawers=args.drawers, scene=args.scene)
+    rig = open_rig(args.backend, drawers=args.drawers, scene=args.scene, seed=args.seed, table=args.table)
     recorder = listener = None
     try:
         if args.record and rig.world is not None:

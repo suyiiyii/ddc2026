@@ -324,7 +324,9 @@ def main(argv=None) -> int:
     ap.add_argument("--backend", choices=["sim", "real", "ros-readonly"], default="sim")
     ap.add_argument("--perception", choices=["world", "color", "vlm", "yoloe", "hybrid"],
                     help="world (sim default: world model) | color | vlm (board default) | yoloe | hybrid")
-    ap.add_argument("--scene", choices=["default", "tools", "real"], default="default")
+    ap.add_argument("--scene", choices=["default", "tools", "real", "clutter"], default="default")
+    ap.add_argument("--seed", type=int, help="--scene clutter layout (default fixed)")
+    ap.add_argument("--table", choices=["wood", "black"], help="sim table colour (default black for clutter)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     args = ap.parse_args(argv)
@@ -339,7 +341,7 @@ def main(argv=None) -> int:
         from .backend import open_rig
         from .runlog import RunLog
 
-        return build_agent(open_rig(args.backend, scene=args.scene), args.perception, runlog=RunLog.create())
+        return build_agent(open_rig(args.backend, scene=args.scene, seed=args.seed, table=args.table), args.perception, runlog=RunLog.create())
 
     console = Console(build)
     threading.Thread(target=console.run, name="rig", daemon=True).start()
