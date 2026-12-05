@@ -21,7 +21,7 @@ JOINT_LIMITS = np.array(
 # Fingertips sit 0.1425 m along flange +z (agx_arm_ros docs/tcp_offset; matches the URDF meshes).
 # Fingers open along flange +-x; total opening 0..0.10 m.
 FINGERTIP_Z = 0.1425
-GRIPPER_MAX_WIDTH = 0.10
+GRIPPER_MAX_WIDTH = 0.098  # usable opening between the fingers, owner's ruler on the real gripper 2026-12-05 (~9.8 cm)
 # Grasp point: 2 cm back from the tips, the middle of the finger pads.
 T_FLANGE_TCP = make_transform(translation=(0.0, 0.0, FINGERTIP_Z - 0.02))
 

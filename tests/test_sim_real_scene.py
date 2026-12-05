@@ -35,3 +35,24 @@ def test_real_scene_rejects_incompatible_modes():
         open_rig("sim", drawers=True, scene="real")
     with pytest.raises(ValueError):
         open_rig("real", scene="real")
+
+
+def test_wide_tape_is_really_let_go_on_place():
+    """Regression: release used to open to a fixed 5 cm, so the 6.8 cm tape stayed squeezed and rode back up."""
+    from ddc.perception import ColorDetector
+    from ddc.skills import Skills
+
+    rig = open_rig("sim", scene="real")
+    try:
+        w = rig.world
+        s = Skills(rig.arm, rig.cameras["overhead"], rig.T_base_overhead(), ColorDetector(), wrist=rig.cameras.get("wrist"))
+        p = w.object_pose("red_tape")[:3, 3]
+        top = np.array([p[0], p[1], 2 * p[2]])  # body origin sits at half height
+        assert s.grasp(top, 0.068, 0.0)
+        assert s.release_at(np.array([0.30, -0.10, top[2]]))
+        w.settle(0.5)
+        after = w.object_pose("red_tape")[:3, 3]
+        assert after[2] < 0.03 and np.hypot(after[0] - 0.30, after[1] + 0.10) < 0.03  # on the table at the spot
+        assert not s.holding
+    finally:
+        rig.close()

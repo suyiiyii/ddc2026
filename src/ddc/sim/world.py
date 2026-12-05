@@ -204,9 +204,17 @@ class SimArm:
         d.ctrl[self._grip_act] = target / 2
         t0 = self.world.time
         self.world.settle(0.05)
+        last_w, last_t = self.gripper_width(), self.world.time
         while self.world.time - t0 < timeout:
-            if abs(d.qvel[self._finger_v]) < 1e-3:
+            w = self.gripper_width()
+            if abs(w - target) < 0.001:
                 return True
+            # Stalled short of the target = blocked by a grasped object. Judged on the opening itself over
+            # 0.1 s windows: one finger's velocity dipped below threshold mid-open and returned too early.
+            if self.world.time - last_t >= 0.1:
+                if abs(w - last_w) < 0.0005:
+                    return True
+                last_w, last_t = w, self.world.time
             self.world.step()
         return False
 
