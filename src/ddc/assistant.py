@@ -4,6 +4,7 @@
     python -m ddc.assistant --backend sim --scene tools --detector vlm -c "找黄色尖嘴钳"
     python -m ddc.assistant --backend sim --text
     python -m ddc.assistant --backend real --detector hybrid -c "杯子在哪"               # S100P: YOLOE + vision LLM
+    python -m ddc.assistant --backend ros-readonly --detector hybrid -c "桌上有什么"     # S100P beside the ROS stack: look only
     python -m ddc.assistant --backend real --voice --tts
     python -m ddc.assistant --backend real --voice --wake 小臂 --tts                     # only "小臂 ..." sentences
     python -m ddc.assistant --backend real --ptt --tts                                  # push-to-talk
@@ -173,7 +174,7 @@ def build_agent(rig, detector: str, *, arm_poses=None, drawer_routines=None) -> 
         memory = AlldayrecMemory.from_env()
     except (ImportError, RuntimeError):
         pass
-    agent = Agent(skills, LLM.from_env(), memory=memory)
+    agent = Agent(skills, LLM.from_env(), memory=memory, readonly=rig.backend == "ros-readonly")
     if drawer_routines is not None:
         agent.drawers = DrawerSkills(skills, DrawerBox(), drawer_routines, Inventory())
         if not agent.drawers.available():
@@ -185,7 +186,7 @@ def build_agent(rig, detector: str, *, arm_poses=None, drawer_routines=None) -> 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--backend", choices=["sim", "real"], default="sim")
+    ap.add_argument("--backend", choices=["sim", "real", "ros-readonly"], default="sim")
     ap.add_argument("--detector", choices=["vlm", "color", "yoloe", "hybrid"], default="vlm")
     ap.add_argument("--scene", choices=["default", "tools"], default="default", help="sim tabletop: default blocks or detailed 2026-11-27 tools")
     ap.add_argument("-c", "--command", action="append", default=[], help="utterance to run (repeatable)")

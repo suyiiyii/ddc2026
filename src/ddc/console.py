@@ -2,6 +2,7 @@
 
     python -m ddc.console --backend sim --detector vlm            # http://127.0.0.1:8080/
     DDC_CONSOLE_TOKEN=... python -m ddc.console --host 0.0.0.0    # LAN: open /?token=...
+    DDC_CONSOLE_TOKEN=... python -m ddc.console --backend ros-readonly --detector hybrid --host 0.0.0.0 --port 8090
 
 One worker thread owns the rig (MuJoCo's GL contexts are bound to the thread that made them) and
 runs one utterance at a time; HTTP threads only queue text, read cached JPEGs and events, and call
@@ -38,6 +39,7 @@ class Console:
         self._last_frame = 0.0
         self._world = None
         self._preview: dict = {}
+        self._annotated = None  # the skills.last_view already drawn into frames["detect"]
         self.ready = threading.Event()
 
     # -- worker thread -----------------------------------------------------------------------------
@@ -59,16 +61,40 @@ class Console:
                 r.update_scene(self._world.data, camera=name)
                 rgb = r.render()
             else:
-                rgb = cam.read().rgb
+                try:
+                    rgb = cam.read().rgb
+                except TimeoutError:  # ROS camera restarting: keep the last frame, keep serving
+                    continue
             ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 70])
             if ok:
                 self.frames[name] = jpg.tobytes()
+
+    def _annotate(self, tool: str) -> None:
+        """Draw the last find/look detections (mask outline, box, look id and score) into frames["detect"]."""
+        view = getattr(self.agent.skills, "last_view", None)
+        if view is None or view is self._annotated:
+            return
+        self._annotated = view
+        frame, dets = view
+        img = cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2BGR)
+        for i, d in enumerate(dets):
+            colour = (0, 220, 255)
+            if d.mask is not None:
+                contours = cv2.findContours(d.mask.astype("uint8"), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+                cv2.drawContours(img, contours, -1, colour, 2)
+            x0, y0, x1, y1 = (int(c) for c in d.bbox)
+            cv2.rectangle(img, (x0, y0), (x1 - 1, y1 - 1), colour, 1)
+            text = (f"{chr(ord('A') + i)} " if tool == "look" else "") + f"{d.score:.2f}"  # cv2 cannot draw CJK names
+            cv2.putText(img, text, (x0 + 3, max(y0 - 6, 16)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, colour, 2)
+        ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])
+        if ok:
+            self.frames["detect"] = jpg.tobytes()
 
     def run(self) -> None:
         self.agent = agent = self._build()
         agent.on_think = lambda text: self.emit("think", text=text)
         agent.on_tool_start = lambda name, args: self.emit("tool_start", name=name, args=args)
-        agent.on_tool = lambda name, args, res: (self.emit("tool", name=name, args=args, result=res), self._grab(force=True))
+        agent.on_tool = lambda name, args, res: (self.emit("tool", name=name, args=args, result=res), self._annotate(name), self._grab(force=True))
         world = self._world = getattr(agent.skills.arm, "world", None)
         if world is not None:  # sim: refresh the preview while the arm moves
             import mujoco
@@ -110,7 +136,7 @@ class Console:
         if a is None:
             return {"ready": False}
         objects = [{"id": k, "position_m": [round(float(v), 3) for v in loc.position]} for k, loc in a._scene.items()]
-        return {"ready": True, "busy": self.busy, "halted": bool(a.skills.arm.halted), "holding": bool(a.m.holding), "objects": objects}
+        return {"ready": True, "readonly": bool(getattr(a, "readonly", False)), "busy": self.busy, "halted": bool(a.skills.arm.halted), "holding": bool(a.m.holding), "objects": objects}
 
     def events_after(self, after: int) -> list[dict]:
         with self._lock:
@@ -194,8 +220,8 @@ button{font:inherit;border:0;border-radius:8px;padding:8px 14px;cursor:pointer}
 main{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:14px;padding:14px 16px}
 @media (max-width:820px){main{grid-template-columns:1fr}}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px}
-.cams{display:grid;grid-template-columns:2fr 1fr;gap:10px}.cams img{width:100%;border-radius:6px;background:#000;display:block}
-.cams p{margin:0 0 4px;font-size:13px;color:var(--mute)}
+.cams{display:grid;grid-template-columns:2fr 1fr;gap:10px}.cams:has(>div[hidden]){grid-template-columns:1fr}.cams img{width:100%;border-radius:6px;background:#000;display:block}
+.cams p,.det p{margin:0 0 4px;font-size:13px;color:var(--mute)}.det{margin-top:10px}.det img{width:100%;border-radius:6px;display:block}
 #log{height:56vh;overflow-y:auto;font-size:14px}#log div{padding:5px 2px;border-bottom:1px dashed var(--line);overflow-wrap:anywhere}
 .user{font-weight:600}.reply{color:var(--accent)}.think{color:var(--mute);font-style:italic}.bad{color:var(--bad)}.okc{color:var(--ok)}
 form{display:flex;gap:8px;margin-top:10px}input{flex:1;font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);min-width:0}
@@ -203,7 +229,8 @@ form{display:flex;gap:8px;margin-top:10px}input{flex:1;font:inherit;padding:8px 
 </style></head><body>
 <header><h1>有求臂应 · 控制台</h1><span id="status">连接中…</span><button id="resume">恢复</button><button id="estop">急停</button></header>
 <main>
-<section class="card"><div class="cams"><div><p>俯拍</p><img id="overhead" alt="俯拍画面"></div><div><p>腕部</p><img id="wrist" alt="腕部画面"></div></div>
+<section class="card"><div class="cams"><div><p id="overhead-label">俯拍</p><img id="overhead" alt="俯拍画面"></div><div><p>腕部</p><img id="wrist" alt="腕部画面"></div></div>
+<div class="det" hidden><p>最近一次识别（框上是 look 编号和置信度）</p><img id="detect" alt="识别结果"></div>
 <div id="objs"></div></section>
 <section class="card"><div id="log" aria-live="polite"></div>
 <form id="f"><input id="t" placeholder="对机械臂说点什么，例如：桌上有什么？把红色方块递给我" autocomplete="off"><button id="send">发送</button></form></section>
@@ -225,10 +252,12 @@ function show(e){const t=new Date(e.t*1000).toLocaleTimeString();
 async function poll(){try{const ev=await (await fetch(q('/api/events?after='+after),{headers:H})).json();
  if(Array.isArray(ev))for(const e of ev){show(e);after=e.seq}
  const s=await (await fetch(q('/api/state'),{headers:H})).json();
- document.getElementById('status').textContent=!s.ready?'启动中…':s.halted?'已急停':s.busy?'执行中…':'空闲'+(s.holding?' · 手里有东西':'');
+ document.getElementById('status').textContent=(s.readonly?'只读 · ':'')+(!s.ready?'启动中…':s.halted?'已急停':s.busy?'执行中…':'空闲'+(s.holding?' · 手里有东西':''));
+ if(s.readonly)document.getElementById('overhead-label').textContent='腕部相机（实时，只读模式下当桌面相机用）';
  document.getElementById('objs').textContent=s.objects&&s.objects.length?'物品清单：'+s.objects.map(o=>o.id+' '+o.position_m.join(',')).join('　'):'';
- for(const n of ['overhead','wrist'])document.getElementById(n).src=q('/api/frame/'+n+'.jpg?'+Date.now());
+ for(const n of ['overhead','wrist','detect'])document.getElementById(n).src=q('/api/frame/'+n+'.jpg?'+Date.now());
 }catch(e){document.getElementById('status').textContent='连接断开'}}
+for(const n of ['overhead','wrist','detect']){const i=document.getElementById(n);i.onerror=()=>{i.parentElement.hidden=true};i.onload=()=>{i.parentElement.hidden=false}}
 setInterval(poll,700);poll();
 document.getElementById('f').onsubmit=async ev=>{ev.preventDefault();const i=document.getElementById('t');const text=i.value.trim();if(!text)return;
  const r=await (await fetch(q('/api/say'),{method:'POST',headers:H,body:JSON.stringify({text})})).json();if(r.ok)i.value='';else line('bad',r.error)};
@@ -240,8 +269,8 @@ document.getElementById('resume').onclick=()=>fetch(q('/api/resume'),{method:'PO
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--backend", choices=["sim", "real"], default="sim")
-    ap.add_argument("--detector", choices=["vlm", "color"], default="vlm")
+    ap.add_argument("--backend", choices=["sim", "real", "ros-readonly"], default="sim")
+    ap.add_argument("--detector", choices=["vlm", "color", "yoloe", "hybrid"], default="vlm")
     ap.add_argument("--scene", choices=["default", "tools"], default="default")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)

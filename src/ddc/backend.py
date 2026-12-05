@@ -1,4 +1,8 @@
-"""One switch between the MuJoCo sim and the hardware: ``open_rig("sim" | "real")``.
+"""One switch between the MuJoCo sim and the hardware: ``open_rig("sim" | "real" | "ros-readonly")``.
+
+``ros-readonly`` reads the wrist camera and arm state from the teammate's ROS 2 topics on the S100P
+and never moves the arm (``ros_backend.ReadOnlyArm``); the wrist camera stands in for the overhead
+one, with extrinsics recomputed from the live flange pose on every look.
 
 Real-backend settings come from the environment so the same command lines work on every machine::
 
@@ -28,9 +32,13 @@ class Rig:
     cameras: dict[str, Camera]
     world: object | None = None  # SimWorld for the sim backend (ground truth, stepping)
     _closers: list[Callable[[], None]] = field(default_factory=list)
+    live_extrinsics: Callable[[], np.ndarray] | None = None  # "overhead" camera rides on the arm
 
-    def T_base_overhead(self, path: Path = calib.DEFAULT_PATH) -> np.ndarray:
-        """Calibrated overhead extrinsics; the sim falls back to ground truth when uncalibrated."""
+    def T_base_overhead(self, path: Path = calib.DEFAULT_PATH) -> np.ndarray | Callable[[], np.ndarray]:
+        """Calibrated overhead extrinsics; the sim falls back to ground truth when uncalibrated.
+        A camera on the arm gets a callable instead, evaluated per frame by ``Skills``."""
+        if self.live_extrinsics is not None:
+            return self.live_extrinsics
         if Path(path).exists() and "T_base_overhead" in (c := calib.load(path)):
             return c["T_base_overhead"]
         if self.world is not None:
@@ -137,4 +145,12 @@ def open_rig(backend: str, board: str | None = None, drawers: bool = False, scen
             raise
         return rig
 
-    raise ValueError(f"backend must be 'sim' or 'real', got {backend!r}")
+    if backend == "ros-readonly":
+        from .ros_backend import ReadOnlyArm, RosArmState, RosCamera
+
+        T_flange_wrist = calib.load()["T_flange_wrist"]  # copy of the teammate's calib/handeye.json
+        arm, cam = ReadOnlyArm(RosArmState()), RosCamera("wrist", "/wrist")
+        return Rig(backend, arm, {"overhead": cam}, None, [arm.close, cam.close],
+                   live_extrinsics=lambda: arm.flange_pose() @ T_flange_wrist)
+
+    raise ValueError(f"backend must be 'sim', 'real' or 'ros-readonly', got {backend!r}")

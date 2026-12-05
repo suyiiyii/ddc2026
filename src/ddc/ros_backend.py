@@ -201,3 +201,42 @@ class RosArmState:
 
     def close(self):
         self._ros.close()
+
+
+class ReadOnlyArm:
+    """``ddc.interfaces.Arm`` that reads the real arm's state and refuses every motion.
+
+    For the ``ros-readonly`` backend: the teammate's stack owns the arm, so every move/gripper call
+    returns False without doing anything, and stop()/resume() only flip the local flag.
+    """
+
+    def __init__(self, state):
+        self.state = state  # RosArmState, or a stand-in with joint_angles() / flange_pose()
+        self.halted = False
+
+    def joint_angles(self) -> np.ndarray:
+        return self.state.joint_angles()
+
+    def flange_pose(self) -> np.ndarray:
+        return self.state.flange_pose()
+
+    def move_j(self, joints, timeout: float = 10.0) -> bool:
+        return False
+
+    def move_p(self, T_base_flange, timeout: float = 10.0) -> bool:
+        return False
+
+    def set_gripper(self, width_m: float, timeout: float = 3.0) -> bool:
+        return False
+
+    def gripper_width(self) -> float:
+        return 0.0
+
+    def stop(self) -> None:
+        self.halted = True
+
+    def resume(self) -> None:
+        self.halted = False
+
+    def close(self) -> None:
+        self.state.close()

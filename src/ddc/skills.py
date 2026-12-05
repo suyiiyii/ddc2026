@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -47,7 +48,7 @@ class Skills:
         self,
         arm: Arm,
         overhead: Camera,
-        T_base_overhead: np.ndarray,
+        T_base_overhead: np.ndarray | Callable[[], np.ndarray],  # callable: camera moves with the arm
         detector: Detector,
         workspace: Workspace | None = None,
         wrist: Camera | None = None,
@@ -61,6 +62,7 @@ class Skills:
         self.wrist = wrist
         self.poses = poses or {"ready": robot.READY_JOINTS, "park": np.zeros(6)}
         self.holding = False
+        self.last_view: tuple[RGBDFrame, list[Detection]] | None = None  # last find/scan, for the console
 
     # -- perception ------------------------------------------------------------------------------
     def find(self, query: str, park: bool = True) -> FindResult | None:
@@ -70,21 +72,32 @@ class Skills:
         the box would otherwise be taken for the object.
         """
         frame = self._overhead_frame(park)
+        T = self._T_overhead()
+        self.last_view = (frame, [])
         for det in self.detector.detect(frame.rgb, query):
-            loc = locate(det, frame, self.T_base_overhead)
+            loc = locate(det, frame, T)
             if loc is not None:
+                self.last_view = (frame, [det])
                 return FindResult(det, loc, frame)
         return None
 
     def scan(self, park: bool = True) -> list[FindResult]:
         """Every graspable-looking object in the overhead view, localised; detector order (best first)."""
         frame = self._overhead_frame(park)
+        T = self._T_overhead()
         out = []
         for det in self.detector.detect(frame.rgb, SCAN_QUERY):
-            loc = locate(det, frame, self.T_base_overhead)
+            loc = locate(det, frame, T)
             if loc is not None:
                 out.append(FindResult(det, loc, frame))
+        self.last_view = (frame, [r.detection for r in out])
         return out
+
+    def _T_overhead(self) -> np.ndarray:
+        # shortcut: a camera on the arm uses the flange pose read just after the frame, not at its
+        # stamp; fine while the arm stands still, interpolate /feedback/tcp_pose if it looks while moving.
+        T = self.T_base_overhead
+        return T() if callable(T) else T
 
     def _overhead_frame(self, park: bool) -> RGBDFrame:
         if park and "park" in self.poses and np.max(np.abs(self.arm.joint_angles() - self.poses["park"])) > 0.05:

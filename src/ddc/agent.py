@@ -56,6 +56,12 @@ DRAWER_TOOLS = [
     ("close_drawer", "重放当前抽屉的关合示教。手里拿着东西时先递出去。完成轨迹不等于传感器确认位置。", {"drawer": "当前抽屉编号，如 r1c2"}),
 ]
 DRAWER_TOOL_NAMES = frozenset({"pick", "hand_over", "recall"})
+# Read-only backend (the teammate's stack drives the arm): look, never move.
+READONLY_TOOL_NAMES = frozenset({"look", "find", "recall"})
+READONLY = """
+- 现在机械臂只读，只能看不能动：只有 look、find、recall 可用。要求移动、指、拍特写、抓取时，直接说明现在是只读模式做不到。
+- 画面来自机械臂腕部相机。这是网页文字控制台，不播报语音，这条覆盖上面"不要报坐标数字"：每个物体都照抄工具返回的 position_m，写成"基座坐标 (x, y, z) 米"，保留两位小数；不要自己换算成前后左右的方位词。
+- 物体名字由大模型从检测框里挑选，画面里没有要找的东西时也可能硬挑一个；score 是检测框的置信度（0-1）。score 低于 0.5 或名字和要找的东西对不上时，说"不太确定"。"""
 
 
 def tool_schemas(tools=TOOLS) -> list[dict]:
@@ -122,6 +128,7 @@ class Agent:
     overhear: bool = False  # continuous listening: the LLM decides whether it was addressed
     timings: list[tuple[str, float]] = field(default_factory=list)  # last handle(): (step, seconds)
     drawers: DrawerSkills | None = None  # the drawer parts box, when it is on the bench
+    readonly: bool = False  # arm is read-only: offer only READONLY_TOOL_NAMES
     _scene: dict[str, Located] = field(default_factory=dict)  # last look(): id -> object
 
     @property
@@ -135,6 +142,9 @@ class Agent:
         if self.drawers:
             tools = [tool for tool in TOOLS if tool[0] in DRAWER_TOOL_NAMES] + DRAWER_TOOLS
             system += "\n- 当前是抽屉模式：先查清单，按请求开抽屉；取物时按开、取、递、关的顺序。不要把轨迹执行完说成实物已确认。"
+        if self.readonly:
+            tools = [tool for tool in tools if tool[0] in READONLY_TOOL_NAMES]
+            system += READONLY
         messages = [{"role": "system", "content": system}, *self._history, {"role": "user", "content": utterance}]
         reply = "抱歉，这件事我没能在限定步数内完成。"
         self.timings = []
@@ -178,6 +188,8 @@ class Agent:
 
     # -- tools -----------------------------------------------------------------------------------
     def run_tool(self, name: str, args: dict) -> dict:
+        if self.readonly and name not in READONLY_TOOL_NAMES:
+            return {"ok": False, "error": "只读模式：机械臂不能动"}
         if self.skills.arm.halted and name != "recall":
             return {"ok": False, "error": "机械臂已急停，需要先恢复"}
         if self.drawers:
@@ -213,6 +225,7 @@ class Agent:
             {
                 "id": k,
                 "name": r.detection.label,
+                "score": round(float(r.detection.score), 2),
                 "position_m": [round(float(v), 3) for v in r.located.position],
                 "size_cm": [round(r.located.length * 100, 1), round(r.located.width * 100, 1)],
                 "reachable": bool(self.skills.ws.contains_xy(r.located.position)),
@@ -222,13 +235,17 @@ class Agent:
         return {"ok": True, "objects": objects} if objects else {"ok": False, "error": "桌面上没看到物体"}
 
     def _t_find(self, query: str) -> dict:
-        loc = self._find(query)
+        loc = self._scene.get(query.strip().upper())  # an id from the last look()
+        res = None if loc else self.skills.find(query)
+        loc = loc or (res and res.located)
         self._record("find", query, loc is not None, loc)
         if loc is None:
             return {"ok": False, "error": "没有在桌面上找到"}
         reachable = bool(self.skills.ws.contains_xy(loc.position))  # numpy bool is not JSON
+        seen = {"name": res.detection.label, "score": round(float(res.detection.score), 2)} if res else {}
         return {
             "ok": True,
+            **seen,
             "position_m": [round(float(v), 3) for v in loc.position],
             "size_cm": [round(loc.length * 100, 1), round(loc.width * 100, 1)],
             "reachable": reachable,
