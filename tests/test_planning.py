@@ -76,6 +76,28 @@ def test_u_shape_is_gripped_on_one_arm_not_across_the_gap(feas):
         assert d < 0.005, c.point  # on the object, not in the gap
 
 
+def test_tape_is_gripped_across_its_middle_with_a_clean_hole(feas):
+    """A tape ring (6.5 cm across, hole 3.8 cm) whose points leave the hole empty, as the geometry layer gives them:
+    the grip goes across the middle (fingers on both walls). Before, the middle was dropped as "in a gap" unless
+    stray points sat in the hole (YOLOE masks), and the best grip was a chord ~1 cm off the diameter that slipped
+    (real-owner, 2026-12-06)."""
+    pts = flat(lambda x, y: (np.hypot(x - 0.25, y + 0.10) <= 0.0325) & (np.hypot(x - 0.25, y + 0.10) >= 0.019), z=0.019)
+    plan = plan_grasp(pts, {}, feas)
+    assert isinstance(plan, list) and plan
+    best = plan[0]
+    assert np.linalg.norm(best.point[:2] - [0.25, -0.10]) < 0.003, best.point
+    assert best.width == pytest.approx(0.065, abs=0.004)
+    # A candidate source that replaces the grid (grasp network) still gets the ring's middle from geometry.
+    class OffMiddle:  # seeds on the wall only, no grid, geometry's own ranking
+        seeds, grid = [(np.array([0.25, -0.074]), 0.0)], False
+
+        def score(self, p, yaw, score):
+            return score
+
+    plan = plan_grasp(pts, {}, feas, source=lambda p, o: OffMiddle())
+    assert isinstance(plan, list) and np.linalg.norm(plan[0].point[:2] - [0.25, -0.10]) < 0.003, plan
+
+
 def test_covered_object_is_reported_with_who_covers_it(feas):
     """Covered is per grip: B over the middle of A leaves no grip on A without B on or beside it."""
     a = box(0.30, 0.0, 0.06, 0.06, z=0.01)

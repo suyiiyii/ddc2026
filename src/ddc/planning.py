@@ -24,6 +24,7 @@ import logging
 from dataclasses import dataclass, field
 
 import numpy as np
+from scipy.ndimage import binary_dilation, binary_fill_holes
 from scipy.spatial import cKDTree
 
 from . import robot
@@ -168,6 +169,17 @@ def _segment(t: np.ndarray, tc: float) -> np.ndarray:
     return out
 
 
+def _in_hole(xy: np.ndarray, p: np.ndarray, cell: float = THIN_M) -> bool:
+    """``p`` lies in a hole the points ``xy`` enclose (their 3 mm occupancy, one cell's gaps closed)."""
+    lo = xy.min(0) - 2 * cell
+    q = np.floor((xy - lo) / cell).astype(int)
+    occ = np.zeros(q.max(0) + 3, bool)
+    occ[tuple(q.T)] = True
+    occ = binary_dilation(occ)
+    i = tuple(np.floor((p - lo) / cell).astype(int))
+    return all(0 <= a < n for a, n in zip(i, occ.shape)) and not occ[i] and binary_fill_holes(occ)[i]
+
+
 def _count(d: dict, who) -> None:
     for k in set(who):
         d[k] = d.get(k, 0) + 1
@@ -199,14 +211,20 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
     owner = np.concatenate([np.full(len(P), "")] + [np.full(len(Q), k) for k, Q in obst]) if obst else np.full(len(P), "")
     centroid = P[:, :2].mean(0)
     g = np.mgrid[P[:, 0].min() : P[:, 0].max() + 1e-9 : CENTRE_STEP_M, P[:, 1].min() : P[:, 1].max() + 1e-9 : CENTRE_STEP_M].reshape(2, -1).T
-    g = np.vstack([g, centroid])
     d = np.linalg.norm(g[:, None, :] - P[None, :, :2], axis=2)
     g = g[d.min(1) < 0.004]  # on the object, not in a gap of it
+    # The middle too when it lies in a hole of the object (a tape, a ring), held across the outside of it. Without it
+    # the only grips on a tape were chords ~1 cm off the diameter, which slipped; YOLOE got the middle only from
+    # stray points its mask put into the hole (real-owner, geometry layer, 2026-12-06). Not the gap of an open U
+    # (pliers): that one is not enclosed.
+    # Also with a network source (its own seeds instead of the grid): the middle of a ring is geometry's to offer.
+    g = np.vstack([g, centroid]) if np.linalg.norm(P[:, :2] - centroid, axis=1).min() < 0.004 else g
     cands, min_width = [], np.inf
     died = {"covered": {}, "crowded": {}, "too_flat": {}}  # why grips that fit the fingers were dropped: reason -> {who: count}
-    groups = [(yaw, g) for yaw in YAWS] if hint is None or hint.grid else []
-    groups += [(yaw, np.array([xy])) for xy, yaw in (hint.seeds if hint else [])]  # network grips go through the same checks
-    for yaw, cs in groups:
+    groups = [(yaw, g, False) for yaw in YAWS] if hint is None or hint.grid else []
+    groups += [(yaw, centroid[None], True) for yaw in YAWS] if _in_hole(P[:, :2], centroid) else []  # across the whole ring
+    groups += [(yaw, np.array([xy]), False) for xy, yaw in (hint.seeds if hint else [])]  # network grips go through the same checks
+    for yaw, cs, across in groups:
         a, b = np.array([np.cos(yaw), np.sin(yaw)]), np.array([-np.sin(yaw), np.cos(yaw)])
         t, n_ = P[:, :2] @ a, P[:, :2] @ b
         to, no = O[:, :2] @ a, O[:, :2] @ b
@@ -217,7 +235,8 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
                 continue
             top = float(np.percentile(P[band, 2], 80))
             tip = grasp_heights(top)[0] - FINGERTIP_BELOW_TCP
-            band[band] = _segment(t[band], tc)  # the piece the fingers close on: a finger fits in the gaps beside it
+            if not across:
+                band[band] = _segment(t[band], tc)  # the piece the fingers close on: a finger fits in the gaps beside it
             side = n_[band] < nc
             if side.all() or not side.any():
                 continue  # the pad would hang off the object's edge
