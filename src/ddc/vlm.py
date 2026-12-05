@@ -28,6 +28,14 @@ Output JSON only, no prose:
 [{{"label": "<short name of the object>", "bbox_2d": [x1, y1, x2, y2], "confidence": <0..1>}}]
 Coordinates are integer pixels in this image (x right, y down). If nothing matches, output []."""
 
+# Qwen3-style models answer in 0-1000 normalised coordinates whatever the prompt says, sometimes
+# mixing in pixels (2026-12-05, qwen4-max: boxes clamped into a corner); asking for 0-1000 outright
+# makes them consistent. Select with DDC_VLM_COORDS=norm1000.
+PROMPT_NORM1000 = PROMPT.replace(
+    "Coordinates are integer pixels in this image (x right, y down).",
+    "Coordinates are integers normalised to 0-1000 on both axes (0,0 top-left, 1000,1000 bottom-right).",
+)
+
 Transport = Callable[[str, dict, dict, float], dict]
 
 
@@ -50,6 +58,7 @@ class VLMDetector:
         timeout: float = 60.0,
         transport: Transport = _http_post,
         max_width: int = 640,
+        coords: str = "pixel",
     ):
         self.url = base_url.rstrip("/") + "/chat/completions"
         self._headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
@@ -59,11 +68,15 @@ class VLMDetector:
         # Wider frames are downscaled before upload: on RDK X3 Wi-Fi a 1280x720 PNG took ~9 s per call
         # with gpt-6.2-sol, 640x360 ~3 s, and the boxes (scaled back) agreed to a few pixels.
         self.max_width = max_width
+        if coords not in ("pixel", "norm1000"):
+            raise ValueError(f"coords must be 'pixel' or 'norm1000', got {coords!r}")
+        self.coords = coords
 
     @classmethod
     def from_env(cls, **kw) -> VLMDetector:
         try:
-            return cls(os.environ["DDC_VLM_BASE_URL"], os.environ["DDC_VLM_API_KEY"], os.environ.get("DDC_VLM_MODEL", "gpt-6-luna"), **kw)
+            return cls(os.environ["DDC_VLM_BASE_URL"], os.environ["DDC_VLM_API_KEY"], os.environ.get("DDC_VLM_MODEL", "gpt-6-luna"),
+                       coords=os.environ.get("DDC_VLM_COORDS", "pixel"), **kw)
         except KeyError as e:
             raise VLMError(f"missing environment variable {e.args[0]}") from None
 
@@ -83,7 +96,7 @@ class VLMDetector:
                     "role": "user",
                     "content": [
                         {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}},
-                        {"type": "text", "text": PROMPT.format(w=w, h=h, query=query)},
+                        {"type": "text", "text": (PROMPT_NORM1000 if self.coords == "norm1000" else PROMPT).format(w=w, h=h, query=query)},
                     ],
                 }
             ],
@@ -93,8 +106,12 @@ class VLMDetector:
             text = resp["choices"][0]["message"]["content"]
         except (OSError, KeyError, IndexError, TypeError, ValueError) as e:
             raise VLMError(f"VLM request failed: {e!r}") from e
-        dets = parse_detections(text, w, h)
-        if s < 1.0:  # back to the caller's pixel grid
+        if self.coords == "norm1000":
+            dets = parse_detections(text, 1000, 1000)
+            w = h = 1000  # rescaled to the caller's grid below
+        else:
+            dets = parse_detections(text, w, h)
+        if (w, h) != (W, H):  # back to the caller's pixel grid
             for d in dets:
                 x0, y0, x1, y1 = d.bbox
                 d.bbox = (int(x0 * W / w), int(y0 * H / h), min(W, int(np.ceil(x1 * W / w))), min(H, int(np.ceil(y1 * H / h))))

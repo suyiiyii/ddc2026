@@ -107,3 +107,10 @@ def test_bbox_locate_ignores_neighbour_in_box(world):
     loc = locate(loose, frame, cam.true_pose())
     np.testing.assert_allclose(loc.position[:2], red[:2], atol=0.01)
     assert abs(loc.top_z - 0.04) < 0.006
+
+
+def test_norm1000_boxes_map_to_image_pixels():
+    reply = '[{"label": "red cube", "bbox_2d": [500, 250, 600, 500]}]'
+    det = VLMDetector("http://x.invalid/v1", "k", "m", coords="norm1000", transport=lambda *a: {"choices": [{"message": {"content": reply}}]})
+    (d,) = det.detect(np.zeros((720, 1280, 3), np.uint8), "red")
+    assert d.bbox == (640, 180, 768, 360)
