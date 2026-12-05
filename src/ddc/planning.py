@@ -183,7 +183,7 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
     """Up to ``n`` feasible grip candidates for the object made of ``pts`` (base frame, N x 3), best first;
     ``others``: id -> points of every other object (obstacles for the fingers, may lie on top).
     ``source``: (pts, others) -> a hint (``grasp_net.Hint``: extra seeds, keep the grid or not, final
-    score) or None; default ``candidate_source`` (the grasp network), ``False`` = geometry only."""
+    score) or None; default ``candidate_source`` (the grasp network if DDC_GRASP_NET is set), ``False`` = geometry only."""
     if (k := covered_by(pts, others)) is not None:
         return Failure("covered", {"by": k})
     hint = None
@@ -356,4 +356,4 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
 
 from . import grasp_net  # noqa: E402
 
-candidate_source = grasp_net.candidate_source  # the grasp network re-ranks by default; None without its model (DDC_GRASP_NET=off)
+candidate_source = grasp_net.candidate_source  # None (geometry only) unless DDC_GRASP_NET names a grasp network

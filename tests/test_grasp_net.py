@@ -89,17 +89,28 @@ def test_network_seed_goes_through_the_same_checks(feas):
     assert isinstance(wide, planning.Failure) and wide.reason == "too_wide"  # the network does not get past the width check
 
 
-def test_merge_ranks_by_network_quality(feas):
-    """Merged: the geometric grid plus seeds, the network's quality moving a grip it likes to the front."""
-    pts = bar(0.30, 0.0, 0.02, 0.08)  # 8 cm along y: geometry prefers the middle
-    geo = plan_grasp(pts, {}, feas, 1, source=False)
+def test_rescore_picks_the_networks_yaw_near_the_middle_only(feas):
+    """Re-ranking: among grips at the middle the network's preferred yaw wins; a grip it likes 3 cm off the
+    middle does not (held off-centre a tape ring swings and lands off: bench 2026-12-06)."""
+    block = bar(0.30, 0.0, 0.025, 0.025)
+    geo = plan_grasp(block, {}, feas, 1, source=False)
+    q = np.ones((gn.N, gn.N), np.float32)
+    h = _fake_hint([], grid=True, quality=q)
+    h.view.centre = block[:, :2].mean(0)
+    want = geo[0].yaw + np.pi / 2
+    h.view.maps = (q, np.full_like(q, gn.yaw_to_angle(want)), np.zeros_like(q))
+    net = plan_grasp(block, {}, feas, 1, source=lambda *_: h)
+    assert abs(np.sin(net[0].yaw - want)) < 0.3 and abs(np.sin(net[0].yaw - geo[0].yaw)) > 0.9, (geo[0].yaw, net[0].yaw)
+
+    long = bar(0.30, 0.0, 0.02, 0.08)  # geometry grips its middle
     q = np.zeros((gn.N, gn.N), np.float32)
     h = _fake_hint([], grid=True, quality=q)
+    h.view.centre = long[:, :2].mean(0)
     u, v = np.round(h.view.to_px([0.30, 0.03])).astype(int)
-    q[v - 3 : v + 4, u - 3 : u + 4] = 1.0  # the network likes a grip 3 cm off the middle
-    h.view.maps = (q, np.full_like(q, gn.yaw_to_angle(0.0)), np.zeros_like(q))  # closing along x, across the bar
-    net = plan_grasp(pts, {}, feas, 1, source=lambda *_: h)
-    assert abs(geo[0].point[1]) < 0.012 and abs(net[0].point[1] - 0.03) < 0.006, (geo[0].point, net[0].point)
+    q[v - 3 : v + 4, u - 3 : u + 4] = 1.0
+    h.view.maps = (q, np.full_like(q, gn.yaw_to_angle(0.0)), np.zeros_like(q))
+    net = plan_grasp(long, {}, feas, 1, source=lambda *_: h)
+    assert abs(net[0].point[1]) < 0.012, net[0].point
 
 
 def test_source_failure_and_missing_model_fall_back_to_geometry(feas, monkeypatch):
@@ -110,22 +121,26 @@ def test_source_failure_and_missing_model_fall_back_to_geometry(feas, monkeypatc
 
     geo = plan_grasp(pts, {}, feas, 1, source=False)
     assert isinstance(plan_grasp(pts, {}, feas, 1, source=boom), list)
-    monkeypatch.setenv("DDC_GRASP_NET", "off")
-    monkeypatch.setattr(gn, "_net", None)
-    monkeypatch.setattr(gn, "_failed", False)
-    assert gn.candidate_source(pts, {}) is None
+    for env in ("off", None):  # unset is off too: the network did not beat geometry (grasp_net docstring)
+        monkeypatch.setattr(gn, "_net", None)
+        monkeypatch.setattr(gn, "_failed", False)
+        if env:
+            monkeypatch.setenv("DDC_GRASP_NET", env)
+        else:
+            monkeypatch.delenv("DDC_GRASP_NET", raising=False)
+        assert gn.candidate_source(pts, {}) is None
     same = plan_grasp(pts, {}, feas, 1)
     np.testing.assert_allclose(same[0].point, geo[0].point)
 
 
 @pytest.mark.skipif(not HAVE_MODEL, reason="models/ has no grasp net (scripts/fetch_grasp_net_onnx.sh)")
-def test_default_source_runs_the_model(feas, monkeypatch):
-    monkeypatch.delenv("DDC_GRASP_NET", raising=False)
+def test_opt_in_source_runs_the_model(feas, monkeypatch):
+    monkeypatch.setenv("DDC_GRASP_NET", gn.DEFAULT_MODEL)
     monkeypatch.setattr(gn, "_net", None)
     monkeypatch.setattr(gn, "_failed", False)
     pts = bar(0.30, 0.0, 0.02, 0.08)
     h = gn.candidate_source(pts, {"B": bar(0.30, 0.08, 0.03, 0.03, z=0.04)})
     assert isinstance(h, gn.Hint) and h.view.maps[0].shape == (gn.N, gn.N)
-    assert h.grid and not h.seeds  # re-ranks geometry's own candidates (the evaluated default)
+    assert h.grid and not h.seeds  # re-ranks geometry's own candidates
     plan = plan_grasp(pts, {}, feas, 2)
-    assert isinstance(plan, list) and plan[0].width < 0.035  # across the 2 cm bar, maybe at a slant
+    assert isinstance(plan, list) and np.linalg.norm(plan[0].point[:2] - (0.30, 0.0)) <= gn.NEAR_MIDDLE_M + 0.005  # the model's choice, near the middle

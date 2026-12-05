@@ -8,11 +8,13 @@ size on the table and the angle is a yaw. Its peaks inside the object can become
 candidates and its quality re-ranks the geometric ones (``Hint``); every candidate still goes
 through ``planning.plan_grasp``'s width / finger-spot / covered / reach checks.
 
-Planning's default (``candidate_source``): the Jacquard depth network on a top-down depth view
-rendered from the points planning already has, re-ranking the geometric candidates. Chosen by
-``scripts/grasp_net_eval.py`` (2026-12-06, 128 direct grasps in the sim): geometry 61, this 63
-(irregular tools 20 -> 23 of 67); the overhead RGB-D view did the same (62), the wrist view no
-better and 2-3 s slower, Grasp-Anything's RGB weights worse (alone 17 of 64), the oblique crop worst.
+Planning uses it only with ``DDC_GRASP_NET`` set (a model file in models/ or a path): the
+Jacquard depth network on a top-down depth view rendered from the points planning already has,
+re-ranking the geometric candidates near the object's middle. Off by default because it did not beat
+geometry in the sim (``scripts/grasp_net_eval.py``, 2026-12-06, 133 direct grasps each): geometry 62;
+re-ranking every candidate 64 lifted but held tape rings by the wall, so placing them missed (bench
+real-owner 3/6 -> 0/6); re-ranking near the middle only 60. Overhead RGB-D view about the same, wrist
+view no better and 2-3 s slower, Grasp-Anything's RGB weights worse (alone 17 of 64), oblique crop worst.
 No model file or an error: None, planning is geometry only (logged once).
 
 Models: ``scripts/fetch_grasp_net_onnx.sh`` (exported from the official weights; not in git).
@@ -35,11 +37,12 @@ log = logging.getLogger(__name__)
 N = 224  # network input / output size
 WIDTH_SCALE = N / 2  # training labels: opening in pixels clipped to N/2, divided by N/2
 MODELS = Path(__file__).resolve().parents[2] / "models"
-DEFAULT_MODEL = "jacquard-grconvnet3-d.onnx"  # depth only: the view is rendered from points
+DEFAULT_MODEL = "jacquard-grconvnet3-d.onnx"  # the one to set DDC_GRASP_NET to: depth only, the view is rendered from points
 VIEW_FILL = 0.5  # the object spans this share of the view (Jacquard / Grasp-Anything objects fill about half)
 VIEW_MIN_M, VIEW_MAX_M = 0.10, 0.30
 NET_WEIGHT = 2.0  # combined score = geometric score - NET_WEIGHT * quality (geometric: ~1 per 2 cm off the centroid)
 PEAKS = 8  # network grip candidates per object
+NEAR_MIDDLE_M = 0.01  # the network re-ranks only grips this close to the object's middle (view centre)
 TABLE_M = 0.003  # lower is the table (as planning.track_points)
 
 
@@ -185,8 +188,11 @@ class Hint:
         return float(q[v, u]) * (1 + np.cos(2 * (yaw_to_angle(yaw) - ang[v, u]))) / 2
 
     def score(self, xy, yaw: float, geometric: float) -> float:
-        q = self.quality(xy, yaw)
-        return geometric - self.weight * q if self.grid else -q
+        if not self.grid:
+            return -self.quality(xy, yaw)
+        if np.linalg.norm(np.asarray(xy[:2]) - self.view.centre) > NEAR_MIDDLE_M:
+            return geometric  # far from the middle it swings when lifted and lands off (a tape held by its wall)
+        return geometric - self.weight * self.quality(xy, yaw)
 
 
 def peaks(view: View, k: int = PEAKS, min_q: float = 0.05) -> list[tuple[np.ndarray, float, float]]:
@@ -213,10 +219,10 @@ _failed = False
 
 
 def model() -> GraspNet | None:
-    """The default network (``DDC_GRASP_NET``: a path, or "off"), loaded once; None if missing."""
+    """The network ``DDC_GRASP_NET`` names (a file in models/ or a path; unset / "off": none), loaded once."""
     global _net, _failed
     if _net is None and not _failed:
-        name = os.environ.get("DDC_GRASP_NET", DEFAULT_MODEL)
+        name = os.environ.get("DDC_GRASP_NET", "off")
         path = Path(name) if os.sep in name else MODELS / name
         try:
             if name == "off":
