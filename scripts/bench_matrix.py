@@ -32,9 +32,10 @@ sys.path.insert(0, str(ROOT / "src"))
 from ddc import bench  # noqa: E402
 
 JOB_TIMEOUT_S = 40 * 60
+RATE_LIMIT_RETRIES = 3  # a run that hit the gateway's 429 anywhere (naming runs in the background too) says nothing about the scheme
 # failure text (bench.judge / score) -> category, first match wins
 CATEGORIES = [("没放到位", r"不在 |没放回|超过 |没排成|太挤|不到 .* m"), ("乱动", r"动了不该动"), ("没说原因", r"回复没说原因"),
-              ("手里有东西", r"手里还拿着"), ("没回 park", r"没回 park"), ("异常", r"Error|Exception|Timeout|超时")]
+              ("手里有东西", r"手里还拿着"), ("没回 park", r"没回 park"), ("限流", r"429|Too Many Requests"), ("异常", r"Error|Exception|Timeout|超时")]
 
 
 def category(failure: str) -> str:
@@ -64,7 +65,25 @@ def jobs(cfg: dict, schemes: list[str], only: list[str], repeat: int, out: Path)
     return todo, skipped
 
 
+def rate_limited(runs: Path) -> bool:
+    return any("429" in (json.loads(line).get("error") or "") for p in runs.glob("*/llm.jsonl")
+               for line in p.read_text(encoding="utf-8").splitlines())
+
+
 def run(job: dict, threads: int) -> int:
+    """One job; rerun (after a pause) while the gateway rate-limited it, the limited attempt's run dirs kept aside."""
+    for attempt in range(RATE_LIMIT_RETRIES + 1):
+        rc = run_once(job, threads)
+        if rc != 0 or not rate_limited(job["runs"]) or attempt == RATE_LIMIT_RETRIES:
+            return rc
+        job["out"].unlink()
+        job["runs"].rename(job["runs"].with_name(f"{job['runs'].name}.429-{attempt}"))
+        print(f"  {job['scheme']} / {job['scenario']}#{job['rep']}: 429，{60 * (attempt + 1)} s 后重跑", flush=True)
+        time.sleep(60 * (attempt + 1))
+    return rc
+
+
+def run_once(job: dict, threads: int) -> int:
     if job["out"].exists():  # resume: a finished job is not paid for twice
         return 0
     job["out"].parent.mkdir(parents=True, exist_ok=True)

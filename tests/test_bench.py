@@ -106,3 +106,28 @@ def test_matrix_report(tmp_path):
     assert text.splitlines()[3].startswith("2 | a | 1/2 (50%) | 0/1 (0%) |") and "没放到位 1" in text
     assert m.category("手里还拿着东西") == "手里有东西" and m.category("动了不该动的：a 0.1 m") == "乱动"
     assert (tmp_path / "summary.md").exists()
+
+
+def test_matrix_retries_rate_limited_jobs(tmp_path, monkeypatch):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("bench_matrix", bench.ROOT / "scripts" / "bench_matrix.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    job = {"scheme": "a", "scenario": "s", "rep": 0, "env": {}, "out": tmp_path / "a" / "s-0.json", "runs": tmp_path / "runs" / "a" / "s-0"}
+    calls = []
+
+    def fake(j, threads):  # first attempt rate-limited, second clean
+        (j["runs"] / f"r{len(calls)}").mkdir(parents=True)
+        err = "HTTPError: HTTP Error 429: Too Many Requests" if not calls else None
+        (j["runs"] / f"r{len(calls)}" / "llm.jsonl").write_text(json.dumps({"error": err}) + "\n")
+        j["out"].parent.mkdir(parents=True, exist_ok=True)
+        j["out"].write_text("{}")
+        calls.append(1)
+        return 0
+
+    monkeypatch.setattr(m, "run_once", fake)
+    monkeypatch.setattr(m.time, "sleep", lambda s: None)
+    assert m.run(job, 1) == 0 and len(calls) == 2
+    assert (tmp_path / "runs" / "a" / "s-0.429-0" / "r0").exists() and not m.rate_limited(job["runs"])
+    assert m.category("HTTPError: HTTP Error 429: Too Many Requests") == "限流"

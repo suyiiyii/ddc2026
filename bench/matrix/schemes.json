@@ -1,5 +1,5 @@
 {
- "note": "方案开关对照，模型固定为第一轮第一名 deepseek-v4-pro + qwen4-max。needs 里的环境变量代码里还没有时自动跳过：G1 快层 DDC_FAST（yoloe 默认 / geometry）；GN 抓取候选、R1 视角 / 复检的变量名合并时按实际改",
+ "note": "方案开关对照，模型固定为第一轮第一名 deepseek-v4-pro + qwen4-max。needs 里的环境变量代码里还没有时自动跳过：G1 快层 DDC_FAST（yoloe 默认 / geometry），R1 DDC_CLOSEUP（on 默认）/ DDC_OVERVIEW（仿真默认 overhead），GN DDC_GRASP_NET。组合方案（如 geometry + closeup-off）在 env 里写两个变量即可",
  "repeat": 2,
  "jobs": 2,
  "scenarios": ["real-owner", "clutter-2", "clutter-7", "irregular-real", "irregular-clutter-1", "irregular-clutter-2", "irregular-clutter-7", "world-real"],
@@ -7,10 +7,9 @@
  "schemes": {
   "fast-yoloe": {"env": {"DDC_FAST": "yoloe"}, "needs": ["DDC_FAST"], "note": "G1：快层 YOLOE（默认）"},
   "fast-geometry": {"env": {"DDC_FAST": "geometry"}, "needs": ["DDC_FAST"], "note": "G1：几何快层"},
-  "grasp-geometry": {"env": {"DDC_GRASP": "geometry"}, "needs": ["DDC_GRASP"], "note": "GN 占位：几何抓取候选（变量名待 GN 合并确认）"},
-  "grasp-net": {"env": {"DDC_GRASP": "grasp-anything"}, "needs": ["DDC_GRASP"], "note": "GN 占位：Grasp-Anything 网络（变体按 GN 实际补）"},
-  "view-overhead": {"env": {"DDC_VIEW": "overhead"}, "needs": ["DDC_VIEW"], "note": "R1 占位：全局视角 overhead（变量名待 R1 合并确认）"},
-  "view-wrist-scan": {"env": {"DDC_VIEW": "wrist"}, "needs": ["DDC_VIEW"], "note": "R1 占位：wrist 扫描"},
-  "view-recheck": {"env": {"DDC_RECHECK": "1"}, "needs": ["DDC_RECHECK"], "note": "R1 占位：抓前近景复检"}
+  "closeup-on": {"env": {"DDC_CLOSEUP": "on"}, "needs": ["DDC_CLOSEUP"], "note": "R1：抓前近景复检（bfe9212 起默认 on）"},
+  "closeup-off": {"env": {"DDC_CLOSEUP": "off"}, "needs": ["DDC_CLOSEUP"], "note": "R1：不复检（a5f2f55 及以前的行为）"},
+  "overview-wrist": {"env": {"DDC_OVERVIEW": "wrist"}, "needs": ["DDC_OVERVIEW"], "note": "R1：腕部相机当全局视角（仿真默认 overhead）"},
+  "grasp-net": {"env": {"DDC_GRASP_NET": "1"}, "needs": ["DDC_GRASP_NET"], "note": "GN 占位：Grasp-Anything 网络（opt-in，取值按 GN 合并时的实际改）"}
  }
 }
