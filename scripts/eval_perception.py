@@ -25,7 +25,7 @@ import numpy as np
 
 from ddc.backend import open_rig
 from ddc.geometry import transform_points
-from ddc.occupancy import base_xyz, fit_plane
+from ddc.occupancy import arm_line, base_xyz, fit_plane
 from ddc.robot import READY_JOINTS
 from ddc.skills import Workspace
 from ddc.geomperception import GeometryFastPerception
@@ -78,7 +78,7 @@ def evaluate(scene: str, seed: int | None, det: YoloeDetector, verbose: bool) ->
                     segs = fp.segments(frame, masks, T)  # timed with the segments, like geometry's full step
                 else:
                     fp.plane = fp.plane if fp.plane is not None else fit_plane(base_xyz(frame, T, 2).reshape(-1, 3))
-                    segs = fp.instances(frame, T, rig.arm.flange_pose())[0]
+                    segs = fp.instances(frame, T, arm_line(rig.arm))[0]
                     masks = segs
                 ms = 1000 * (time.monotonic() - t0)
                 rows.append(score(f"{scene}{'' if seed is None else f' seed {seed}'}", pose_name, layer, frame, T, clean, T_true, gt, old,
@@ -162,7 +162,7 @@ def stability(scene: str, seed: int | None, det: YoloeDetector) -> list[dict]:
             at_start = found([fp.world.tracks[i] for i in start[k]])
             at_end = found(fp.world.objects())
             rows.append(dict(scene=f"{scene}{'' if seed is None else f' seed {seed}'}", layer=k, truth=len(truth), start=len(at_start),
-                             end=len(at_end), kept=len(start[k] & {t.id for t in fp.world.objects()}), n_start=len(start[k]), lost=sorted(at_start - at_end), absent=sorted(set(truth) - at_end), gone=sum(not t.present for t in fp.world.tracks.values()),
+                             end=len(at_end), kept=len(start[k] & {t.id for t in fp.world.objects()}), n_obj=len(fp.world.objects()), n_start=len(start[k]), lost=sorted(at_start - at_end), absent=sorted(set(truth) - at_end), gone=sum(not t.present for t in fp.world.tracks.values()),
                              ms=1000 * float(np.mean(still[k])), read_ms=1000 * float(np.mean(reads))))
     finally:
         rig.close()
@@ -188,10 +188,10 @@ def main() -> None:
     if a.stability:
         st = [r for s in a.seed for r in stability(a.scene, s, det)]
         print()
-        print("| 场景 | 快层 | 视野内物体 | 开局在世界模型 | 动一圈回 park 后还在 | 丢了 | 最后不在世界模型里 | 开局物体编号仍在 | gone 记录 | 静止每步 ms（含读相机 ms） |")
-        print("|---|---|---|---|---|---|---|---|---|---|")
+        print("| 场景 | 快层 | 视野内物体 | 开局在世界模型 | 动一圈回 park 后还在 | 丢了 | 最后不在世界模型里 | 开局物体编号仍在 | 最后世界模型物体数 | gone 记录 | 静止每步 ms（含读相机 ms） |")
+        print("|---|---|---|---|---|---|---|---|---|---|---|")
         for r in st:
-            print(f"| {r['scene']} | {r['layer']} | {r['truth']} | {r['start']} | {r['end']} | {', '.join(r['lost']) or '-'} | {', '.join(r['absent']) or '-'} | {r['kept']}/{r['n_start']} | {r['gone']} | {r['ms']:.1f}（{r['read_ms']:.1f}） |")
+            print(f"| {r['scene']} | {r['layer']} | {r['truth']} | {r['start']} | {r['end']} | {', '.join(r['lost']) or '-'} | {', '.join(r['absent']) or '-'} | {r['kept']}/{r['n_start']} | {r['n_obj']} | {r['gone']} | {r['ms']:.1f}（{r['read_ms']:.1f}） |")
 
 
 if __name__ == "__main__":
