@@ -16,6 +16,7 @@ Each run writes ``runs/<time>/`` (``python -m ddc.trace``) and the whole benchma
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import subprocess
@@ -98,6 +99,26 @@ def judge(check: dict, pos, *, before: dict | None = None, start: dict | None = 
     return None if gap >= check.get("gap", 0.04) else f"排得太挤：最近两个相距 {gap:.3f} m"
 
 
+@contextlib.contextmanager
+def committed_clutter_layout():
+    """Clutter scenes exactly as committed in ``CLUTTER_CACHE``, on any machine. The cache key hashes the spawn
+    poses' repr, which differs off the Mac (x86 float noise), so Linux re-settled seed 7 with objects up to 11 cm
+    elsewhere than the layout the scenarios were picked on, and rewrote the file. Bench-only: the app never sees this."""
+    from .sim import scene as sc
+
+    settle, objects_ = sc._settle, sc.clutter_objects
+
+    def settled(objs, seed):
+        path = sc.CLUTTER_CACHE / f"seed_{seed}.json"
+        return json.loads(path.read_text())["poses"] if path.exists() else settle(objs, seed)
+
+    sc._settle, sc.clutter_objects = settled, lambda seed=sc.CLUTTER_SEED, cache=True: objects_(seed, cache=False)
+    try:
+        yield
+    finally:
+        sc._settle, sc.clutter_objects = settle, objects_
+
+
 def run_scenario(s: dict, rep: int = 0) -> dict:
     """Open the sim rig, build the agent the way ``ddc.assistant`` does, handle every utterance."""
     from .assistant import build_agent
@@ -106,7 +127,8 @@ def run_scenario(s: dict, rep: int = 0) -> dict:
 
     root = logging.getLogger()
     handlers = list(root.handlers)
-    rig = open_rig("sim", scene=s["scene"], seed=s["seed"])
+    with committed_clutter_layout():
+        rig = open_rig("sim", scene=s["scene"], seed=s["seed"])
     agent = None
     try:
         rig.world.settle(0.3)

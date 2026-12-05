@@ -131,3 +131,16 @@ def test_matrix_retries_rate_limited_jobs(tmp_path, monkeypatch):
     assert m.run(job, 1) == 0 and len(calls) == 2
     assert (tmp_path / "runs" / "a" / "s-0.429-0" / "r0").exists() and not m.rate_limited(job["runs"])
     assert m.category("HTTPError: HTTP Error 429: Too Many Requests") == "限流"
+
+
+def test_clutter_layout_is_the_committed_one_even_when_the_key_differs(tmp_path, monkeypatch):
+    from ddc.sim import scene as sc
+
+    saved = json.loads((sc.CLUTTER_CACHE / "seed_7.json").read_text())
+    (tmp_path / "seed_7.json").write_text(json.dumps({**saved, "key": "other-platform"}))
+    monkeypatch.setattr(sc, "CLUTTER_CACHE", tmp_path)
+    monkeypatch.setattr(sc, "_settle", lambda objs, seed: pytest.fail("re-settled"))
+    with bench.committed_clutter_layout():
+        objs = sc.clutter_objects(7)
+    assert {o.name: list(o.pose) for o in objs} == saved["poses"]
+    assert json.loads((tmp_path / "seed_7.json").read_text())["key"] == "other-platform"  # not rewritten
