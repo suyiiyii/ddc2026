@@ -283,7 +283,7 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
     order of preference) that the held object's middle can go to, fitting and re-graspable. ``yaw``: the
     gripper's yaw now; ``shape``: the held object's outline relative to the grip point when the gripper's
     yaw was ``shape_yaw``; ``width``: its width between the fingers; ``others``: the points of everything
-    else on the table; ``j6``: joint 6 now (L1 turns the wrist least, as checked here)."""
+    else on the table; ``j6``: joint 6 now (carrying: only ``yaw``, the wrist stays locked, as L1 does)."""
     ws = feas.ws
     O = np.concatenate(list(others.values())) if others else np.zeros((0, 3))
     tree = cKDTree(O[:, :2]) if len(O) else None

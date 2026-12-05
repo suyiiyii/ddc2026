@@ -161,6 +161,8 @@ class Skills:
         the line is infeasible; ``self.infeasible`` says why. Callers go down and back up with ``move_j``
         to ``ap.low`` / ``ap.above``: the checked solution, never a fresh IK that could pick another branch
         near the table (the real ``move_l`` is joint-interpolated anyway)."""
+        if j6 is None and self.holding:  # carrying: the wrist stays as it picked up (Feasibility.yaws)
+            j6 = float(self.arm.joint_angles()[5])
         ap = self.feas.top_down(xy, z_low, yaw, z_high, j6)
         if isinstance(ap, Infeasible):
             self.infeasible = ap
@@ -170,6 +172,12 @@ class Skills:
         if here[2] < self.ws.transit_z - 0.01 and not self.move_tcp((here[0], here[1], self.ws.transit_z), self._yaw()):
             return None
         return ap if self.arm.move_j(ap.above) else None
+
+    def _down(self, ap: Approach) -> bool:
+        """Down the checked line: to ``ap.near`` in one move, then the last ``SLOW_M`` as a move of its own, which
+        starts and ends at rest, so the fingers meet the object (or set it down) slowly.
+        shortcut: the Arm interface has no per-move speed; a real L1 with one should slow this last move further."""
+        return (ap.near is None or self.arm.move_j(ap.near)) and self.arm.move_j(ap.low)
 
     def _travel(self, xy, z: float, yaw: float) -> bool:
         """Rise in place, cross at transit height, descend to ``z``: never sweep low over the table."""
@@ -205,7 +213,7 @@ class Skills:
         ap = self._over(p, grip_z, yaw, max(pre_z, self.ws.transit_z))  # the whole down-and-up line, checked first
         if ap is None or not self.arm.set_gripper(open_w):
             return False
-        if not self.arm.move_j(ap.low):
+        if not self._down(ap):
             return False
         self.arm.set_gripper(0.0, force)
         lifted = self.arm.move_j(ap.above)
@@ -228,11 +236,11 @@ class Skills:
 
     def _release_at_point(self, p) -> bool:
         down = release_height(p[2])
-        ap = self._over(p, down, self._yaw(), j6=self.arm.joint_angles()[5])  # least wrist turn: the object keeps its heading
+        ap = self._over(p, down, self._yaw(), j6=self.arm.joint_angles()[5])  # the wrist locked as it picked up: the object keeps its heading
         if ap is None:
             return False
         yaw = ap.yaw
-        if not self.arm.move_j(ap.low):
+        if not self._down(ap):
             # The held object touched down early (it slid in the fingers while carried): that is "placed".
             # Anything else (no IK, e-stop, still far above) is a real failure.
             if self.arm.status()["arm_status"] != "NORMAL" or self.tcp_pose()[2, 3] - down > 0.03:
