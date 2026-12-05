@@ -76,3 +76,36 @@ def test_find_and_point_with_calibrated_extrinsics(world):
     tip = world.arm.flange_pose() @ robot.T_FLANGE_TCP
     tip_xyz = tip[:3, 3] + tip[:3, 2] * (robot.FINGERTIP_Z - robot.T_FLANGE_TCP[2, 3])
     assert np.linalg.norm(tip_xyz[:2] - T[:2, 3]) < 0.01
+
+
+def test_locate_aims_inside_a_u_shaped_mask():
+    """Pliers seen from above are a U: the centroid lies in the gap between the handles (task G)."""
+    from ddc.interfaces import CameraIntrinsics, RGBDFrame
+    from ddc.perception import Detection, locate
+
+    intr = CameraIntrinsics(200, 200, 200.0, 200.0, 99.5, 99.5)
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = np.diag([1.0, -1.0, -1.0]), (0, 0, 0.5)  # looking straight down from 0.5 m
+    mask = np.zeros((200, 200), bool)
+    mask[50:150, 60:76] = mask[50:150, 124:140] = mask[134:150, 60:140] = True
+    depth = np.where(mask, 0.47, 0.5).astype(np.float32)
+    loc = locate(Detection("", (60, 50, 140, 150), 1.0, mask), RGBDFrame(np.zeros((200, 200, 3), np.uint8), depth, intr, 0.0), T)
+    u, v = intr.project(np.array([[loc.position[0], -loc.position[1], 0.5 - loc.top_z]]))[0]
+    assert mask[round(v), round(u)], (u, v)
+    assert abs(loc.top_z - 0.03) < 2e-3
+
+
+def test_locate_keeps_thin_objects_whole():
+    """Tweezers: 5 px wide at the joint, 3 px along the arms. Eroding would leave a speck at the joint."""
+    from ddc.interfaces import CameraIntrinsics, RGBDFrame
+    from ddc.perception import Detection, locate
+
+    intr = CameraIntrinsics(200, 200, 200.0, 200.0, 99.5, 99.5)
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = np.diag([1.0, -1.0, -1.0]), (0, 0, 0.5)
+    mask = np.zeros((200, 200), bool)
+    mask[99:102, 40:160] = True  # 120 px = 0.30 m at 0.5 m
+    mask[98:103, 40:50] = True
+    depth = np.where(mask, 0.497, 0.5).astype(np.float32)
+    loc = locate(Detection("", (40, 99, 160, 102), 1.0, mask), RGBDFrame(np.zeros((200, 200, 3), np.uint8), depth, intr, 0.0), T)
+    assert loc.length > 0.25 and abs(loc.position[0]) < 0.02

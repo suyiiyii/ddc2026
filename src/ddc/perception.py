@@ -122,7 +122,7 @@ def locate(
         region = det.mask.astype(np.uint8)
         if erode_px > 0:
             eroded = cv2.erode(region, np.ones((2 * erode_px + 1,) * 2, np.uint8))
-            if eroded.sum() >= 5:
+            if eroded.sum() >= max(5, 0.3 * region.sum()):  # thin things (tweezers) would erode to a speck
                 region = eroded
         region = region.astype(bool) & valid
         vs, us = np.nonzero(region)
@@ -157,13 +157,31 @@ def locate(
             centre[0] = 0
             keep = labels[vs, us] == int(np.argmax(centre))
             above &= keep
-        pts = pts[above]
+        pts, us, vs = pts[above], us[above], vs[above]
 
     top_z = float(np.percentile(pts[:, 2], 80))
-    top = pts[pts[:, 2] >= top_z - 0.01]  # points on (or near) the top face
-    xy = np.median(top[:, :2], axis=0)
+    on_top = pts[:, 2] >= top_z - 0.01  # points on (or near) the top face
+    top = pts[on_top]
+    xy = _inside_point(us[on_top], vs[on_top], top[:, :2], (H, W))
     length, width, yaw = _footprint(top[:, :2])
     return Located(np.array([xy[0], xy[1], top_z]), top_z, len(pts), length, width, yaw)
+
+
+def _inside_point(us, vs, xy, shape) -> np.ndarray:
+    """A top-face point that lies on the object: the centre if it is well inside the top-face mask,
+    else, of the pixels deepest inside it (distance transform >= 80 % of its max), the one nearest the
+    centre. The centre of pliers or an open U lies in the gap between the handles (task G, 2026-12-05:
+    picks missed there; aiming 1-2 cm toward the jaws worked)."""
+    m = np.zeros(shape, np.uint8)
+    m[vs, us] = 1
+    dist = cv2.distanceTransform(np.pad(m, 1), cv2.DIST_L2, 3)[1:-1, 1:-1][vs, us]
+    c = np.median(xy, axis=0)
+    near = np.linalg.norm(xy - c, axis=1)
+    j = int(np.argmin(near))
+    if near[j] < 0.003 and dist[j] >= 0.5 * dist.max():
+        return c
+    cand = xy[dist >= 0.8 * dist.max()]
+    return cand[np.argmin(np.linalg.norm(cand - c, axis=1))]
 
 
 def _footprint(xy: np.ndarray) -> tuple[float, float, float]:
