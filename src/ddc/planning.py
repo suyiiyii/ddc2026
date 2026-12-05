@@ -89,16 +89,23 @@ def track_points(t: Track, frame, T_base_cam: np.ndarray, frame_seq: int) -> np.
     frame, else a 5 mm grid over its footprint rectangle at its top height. Table points a mask spills onto
     (YOLOE masks run a few pixels past the edge; sim 2026-12-06: a 6.5 cm tape came out 10 cm long) are dropped."""
     if t.mask is not None and frame is not None and t.frame_seq == frame_seq and t.mask.shape == frame.depth_m.shape:
-        vs, us = np.nonzero(t.mask & (frame.depth_m > 0))
-        if len(us) >= 5:
-            P = transform_points(T_base_cam, frame.intrinsics.deproject(us, vs, frame.depth_m[vs, us]))
-            up = P[:, 2] > min(0.003, np.percentile(P[:, 2], 80) / 2)
-            return P[up] if up.sum() >= 5 else P
+        if (P := mask_points(t.mask, frame, T_base_cam)) is not None:
+            return P
     loc = t.located
     a = np.array([np.cos(loc.grasp_yaw), np.sin(loc.grasp_yaw)])  # short axis
     s, l = np.meshgrid(np.arange(-loc.width / 2, loc.width / 2 + 1e-9, 0.005), np.arange(-loc.length / 2, loc.length / 2 + 1e-9, 0.005))
     xy = loc.position[:2] + s.reshape(-1, 1) * a + l.reshape(-1, 1) * np.array([-a[1], a[0]])
     return np.column_stack([xy, np.full(len(xy), loc.top_z)])
+
+
+def mask_points(mask: np.ndarray, frame, T_base_cam: np.ndarray) -> np.ndarray | None:
+    """Base-frame points of a mask over the depth frame, minus the table points it spills onto; None if < 5."""
+    vs, us = np.nonzero(mask & (frame.depth_m > 0))
+    if len(us) < 5:
+        return None
+    P = transform_points(T_base_cam, frame.intrinsics.deproject(us, vs, frame.depth_m[vs, us]))
+    up = P[:, 2] > min(0.003, np.percentile(P[:, 2], 80) / 2)
+    return P[up] if up.sum() >= 5 else P
 
 
 THIN_M = 0.003  # planning works on one point per 3 mm cell

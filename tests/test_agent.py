@@ -542,3 +542,54 @@ def test_wrist_overview_looks_from_the_scan_pose_and_ends_parked(world, make_age
     for q in looks:
         np.testing.assert_allclose(q, agent.skills.poses["scan"], atol=0.01)
     np.testing.assert_allclose(world.arm.joint_angles(), agent.skills.poses["park"], atol=0.01)
+
+
+def test_close_up_match_by_projection():
+    """抓前近景复检 finds the object again by where its points from the global view project in the close-up frame."""
+    from ddc.agent import _projected_match
+    from ddc.interfaces import CameraIntrinsics, RGBDFrame
+    from ddc.perception import Located
+    from ddc.world import Segment
+
+    K = CameraIntrinsics(100, 80, 100.0, 100.0, 49.5, 39.5)
+    frame = RGBDFrame(np.zeros((80, 100, 3), np.uint8), np.full((80, 100), 0.2, np.float32), K, 0.0)
+    T = np.eye(4)  # camera = base frame: points 0.2 m in front
+    def seg(cols):
+        m = np.zeros((80, 100), bool)
+        m[30:50, cols[0]:cols[1]] = True
+        return Segment(Located(np.zeros(3), 0.02, 100), (cols[0], 30, cols[1], 50), m, np.zeros(14), area=1e-3)
+    left, right = seg((10, 30)), seg((60, 80))
+    u, v = np.meshgrid(np.arange(62, 78), np.arange(32, 48))
+    pts = K.deproject(u.ravel(), v.ravel(), np.full(u.size, 0.2))  # the object's points from the far view land on `right`
+    assert _projected_match([left, right], pts, frame, T) is right
+    assert _projected_match([left], pts, frame, T) is None  # not seen close up: the caller keeps the far view
+    assert _projected_match([], pts, frame, T) is None
+
+
+@pytest.mark.skipif(not (__import__("ddc.yoloe", fromlist=["ONNX_PATH"]).ONNX_PATH.exists()), reason="YOLOE ONNX not fetched")
+def test_close_up_replaces_the_global_geometry_before_the_grasp():
+    from ddc.backend import open_rig
+    from ddc.world import YoloeFastPerception
+    from ddc.yoloe import YoloeDetector
+
+    rig = open_rig("sim", scene="real")
+    try:
+        rig.world.settle(0.3)
+        det, view, T = YoloeDetector(), rig.cameras["wrist"], rig.T_base_wrist()
+        skills = Skills(rig.arm, view, T, det, wrist=view, poses=poses.load(), T_base_wrist=T)
+        agent = Agent(skills, LLM("http://llm.invalid/v1", "k", "m"))
+        agent.fast, agent.scan_pose = YoloeFastPerception(agent.world, view, det, T, rig.arm, skills.ws), "scan"
+        events = []
+        agent.world.listeners.append(events.append)
+        agent._perceive("test")
+        truth = rig.world.object_pose("phillips_screwdriver")[:2, 3]
+        t = min(agent.world.objects(), key=lambda t: np.linalg.norm(t.position[:2] - truth))
+        far = agent._points(t)
+        agent._close_up(t)
+        assert t.id in agent._close and agent._points(t) is agent._close[t.id][1] is not far
+        assert any(e["kind"] == "refined" and e["id"] == t.id for e in events)
+        np.testing.assert_allclose(np.median(agent._points(t)[:, :2], axis=0), np.median(far[:, :2], axis=0), atol=0.02)
+        agent._perceive("test")  # a new global look: its own points again
+        assert agent._points(t) is not agent._close[t.id][1]
+    finally:
+        rig.close()

@@ -196,7 +196,8 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
         arm_poses = poses.load(include_sim_handover=rig.backend == "sim")
     # The global view: the overhead camera, or (scan) the wrist camera with its pose from the flange on every frame.
     view, T_view = (rig.cameras["wrist"], rig.T_base_wrist()) if scan else (rig.cameras["overhead"], rig.T_base_overhead())
-    skills = Skills(rig.arm, view, T_view, det, wrist=rig.cameras.get("wrist"), poses=arm_poses)
+    T_wrist = rig.T_base_wrist() if perception == "world" and "wrist" in rig.cameras and rig.backend != "ros-readonly" else None
+    skills = Skills(rig.arm, view, T_view, det, wrist=rig.cameras.get("wrist"), poses=arm_poses, T_base_wrist=T_wrist)
     memory = None
     try:
         from .memory import AlldayrecMemory

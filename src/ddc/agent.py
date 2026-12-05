@@ -25,7 +25,8 @@ from .perception import SCAN_QUERY, Detection
 from .runlog import MOTION_TOOLS, RunLog
 from .skills import FindResult, Skills
 from .vlm import Transport, _http_post
-from .world import FastPerception, Segment, Track, WorldModel, _alike, appearance, box_mask, metric_area
+from .geometry import invert, transform_points
+from .world import ASSOC_M, FastPerception, Segment, Track, WorldModel, _alike, appearance, box_mask, metric_area, segment_of
 
 log = logging.getLogger(__name__)
 
@@ -90,6 +91,14 @@ GRID = {"左上": (-1, -1), "上": (0, -1), "右上": (1, -1), "左": (-1, 0), "
 # user zone, a strip along the image bottom edge; plain X is X on the whole-table grid.
 USER_ZONE_M = 0.08  # user-zone centre: this far image-down of the table grid centre
 USER_ROW_M = 0.035  # row pitch inside the (shallow) user zone; columns keep GRID_STEP_M
+# 抓前近景复检: fingertips this high over the object's top put it mid-image ~19 cm under the wrist camera (its axis
+# crosses the tool axis ~12 cm past the fingertips); lower ones are fallbacks, as for inspect().
+CLOSE_UP_M = (0.12, 0.09, 0.06)
+CLOSE_SHARE = 0.6  # a close-up's background threshold (YOLOE masks over this share of the frame: the table)
+CLOSE_MATCH = 0.3  # share of the global view's points of the object that must project into a close-up mask
+# The close-up mask's area (m², so views compare) over the global view's: YOLOE close up sometimes masks one handle of
+# a pair of cutters (centre 3 cm off, sim 2026-12-06) or runs into a neighbour; then the global view's geometry stays.
+CLOSE_AREA = (0.6, 1.5)
 ID = re.compile(r"[A-Z]\d*")  # a scene id as look() hands them out (see _letter)
 USER_WORDS = ("user", "me", "我", "我的", "我这里", "我这边", "我面前", "给我")
 # Why an L1 action failed: state()["arm_status"] (pyAgxArm names) in words the model can pass on.
@@ -188,6 +197,7 @@ class Agent:
     _held_shape: tuple | None = None  # (outline relative to the grip point, gripper yaw, width) of what pick took
     _pts_cache: dict = field(default_factory=dict)  # id -> (frame key, its 3D points): one deprojection per frame
     _pick_notes: dict = field(default_factory=dict)  # (id, frame_seq, held) -> the planner's 能抓 / 不能抓 for the world note
+    _close: dict = field(default_factory=dict)  # id -> (world frame_seq, its 3D points from the close-up look before the grasp)
 
     @property
     def m(self) -> Manipulator:
@@ -566,6 +576,7 @@ class Agent:
                               "等用户下一句确认后再带 confirmed=true 调 pick（同一轮里带 confirmed=true 无效）"}
         tried: list[planning.GraspCandidate] = []
         for attempt in range(1, 4):  # the planner's candidates, best first; a miss looks again and moves on
+            self._close_up(seen)
             plan = self._grasp_plan(seen, n=3 + len(tried))
             cand = plan if isinstance(plan, planning.Failure) else next(
                 (c for c in plan if all(np.linalg.norm(c.point[:2] - q.point[:2]) > 0.01 for q in tried)), None)  # a miss: elsewhere
@@ -602,7 +613,45 @@ class Agent:
         return {"ok": False, "reason": "grasp_missed", "attempts": len(tried), "error": f"试了 {len(tried)} 个抓取点都没抓住",
                 "suggestion": "请用户看一下它是不是卡住了或形状特殊"}
 
+    def _close_up(self, t: Track) -> None:
+        """抓前近景复检 (the teammate's grasp flow, step ③): the wrist camera ~19 cm over the object, one frame through
+        YOLOE only (no LLM), the same object found by where the global view's points of it project (else the segment
+        nearest it), and its close-up points and geometry replace the global view's for planning this grasp. Fixes
+        the grip point jumping a few cm between global looks. Not found: the global view's, logged."""
+        if self.fast is None or self.skills.wrist is None or self.skills.T_base_wrist is None or not hasattr(self.fast, "masks"):
+            return
+        if self._close.get(t.id, (None,))[0] == self.world.frame_seq:
+            return  # this global look's object was already seen close up
+        t0, far, loc = time.monotonic(), self._points(t), t.located
+
+        def done(ok: bool, **kw) -> None:
+            self.runlog.event("close_up", id=t.id, ok=ok, seconds=round(time.monotonic() - t0, 3), **kw)
+
+        if not any(self.m.move_to(np.array([*loc.position[:2], loc.top_z + c])) for c in CLOSE_UP_M):
+            return done(False, why="没法凑近看，用远景结果")
+        frame, T = self.skills.wrist.read(), self.skills.T_base_wrist()
+        # Not the fast layer's keep(): it drops whatever lies right under a low gripper, i.e. the object itself here.
+        # The fingers in view are 6 cm or more above its top.
+        segs = [x for m in self.fast.masks(frame.rgb, CLOSE_SHARE) if m.sum() >= self.fast.min_area
+                and (x := segment_of(frame, T, m, with_crop=False)) is not None and x.located.top_z < loc.top_z + 0.03]
+        best = _projected_match(segs, far, frame, T)
+        if best is None:  # the global view's points missed every mask (a big shift): the nearest segment, if near enough
+            best = min(segs, key=lambda s: np.linalg.norm(s.located.position[:2] - loc.position[:2]), default=None)
+            if best is not None and np.linalg.norm(best.located.position[:2] - loc.position[:2]) > max(ASSOC_M, np.hypot(loc.length, loc.width) / 2):
+                best = None
+        if best is not None and not CLOSE_AREA[0] <= best.area / max(t.area, 1e-6) <= CLOSE_AREA[1]:
+            return done(False, why="近景只认出一部分（或连着别的），用远景结果", area_ratio=round(best.area / max(t.area, 1e-6), 2))
+        pts = None if best is None else planning.mask_points(best.mask, frame, T)
+        if pts is None:
+            return done(False, why="近景没找回，用远景结果", segments=len(segs))
+        shift = float(np.linalg.norm(best.located.position[:2] - loc.position[:2]))
+        self.world.refine(t.id, best.located, source=f"close@{frame.timestamp:.2f}")
+        self._close[t.id] = (self.world.frame_seq, pts)
+        done(True, shift_m=round(shift, 4))
+
     def _points(self, t: Track) -> np.ndarray:
+        if (c := self._close.get(t.id)) is not None and c[0] == self.world.frame_seq:
+            return c[1]  # seen close up since the last global look
         key = (t.id, self.world.frame_seq, t.frame_seq, tuple(np.round(t.position, 4)))
         if self._pts_cache.get(t.id, (None,))[0] != key:
             self._pts_cache[t.id] = (key, planning.track_points(t, self.world.frame, self._frame_T(), self.world.frame_seq))
@@ -825,6 +874,21 @@ class Agent:
                 out["conversation_error"] = f"{type(e).__name__}: {e}"
         return out
 
+
+
+def _projected_match(segs: list[Segment], pts: np.ndarray, frame, T_base_cam: np.ndarray) -> Segment | None:
+    """The segment of a close-up frame most of an object's 3D points (from another view) project into, if at least
+    ``CLOSE_MATCH`` of them do."""
+    p = transform_points(invert(T_base_cam), pts)
+    p = p[p[:, 2] > 0]
+    if not len(p) or not segs:
+        return None
+    uv = np.round(frame.intrinsics.project(p)).astype(int)
+    H, W = frame.depth_m.shape
+    uv = uv[(uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)]
+    share = [float(s.mask[uv[:, 1], uv[:, 0]].sum()) / len(p) if s.mask is not None else 0.0 for s in segs]
+    i = int(np.argmax(share))
+    return segs[i] if share[i] >= CLOSE_MATCH else None
 
 
 def _is_area(where: str) -> bool:

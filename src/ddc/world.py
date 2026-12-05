@@ -257,6 +257,17 @@ class WorldModel:
             self._emit("named", t, by=by, category=category, attributes=t.attributes, name_confidence=round(float(confidence), 2))
             return True
 
+    def refine(self, tid: str, located: Located, source: str) -> None:
+        """A close-up look measured ``tid`` again (抓前近景复检): position and size now come from there. Its mask
+        stays the global view's: the next global look compares masks pixel for pixel."""
+        with self._lock:
+            t = self.tracks.get(tid)
+            if t is None:
+                return
+            shift = float(np.linalg.norm(located.position[:2] - t.position[:2]))
+            t.located, t.source, t.last_seen = located, source, time.time()
+            self._emit("refined", t, source=source, shift_m=round(shift, 4))
+
     def hold(self, tid: str) -> None:
         with self._lock:
             t = self.tracks[tid]

@@ -70,6 +70,7 @@ class Skills:
         workspace: Workspace | None = None,
         wrist: Camera | None = None,
         poses: dict[str, np.ndarray] | None = None,
+        T_base_wrist: Callable[[], np.ndarray] | None = None,  # the wrist camera's extrinsics, per frame
     ):
         self.arm = arm
         self.overhead = overhead
@@ -77,6 +78,7 @@ class Skills:
         self.detector = detector
         self.ws = workspace or Workspace()
         self.wrist = wrist
+        self.T_base_wrist = T_base_wrist
         self.poses = poses or {"ready": robot.READY_JOINTS, "park": np.zeros(6)}
         self.holding = False
         self.feas = Feasibility(lambda q: arm.fk(q), self.ws)  # the planning layer checks with this same instance (read-only arms have no fk)
