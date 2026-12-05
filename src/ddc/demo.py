@@ -84,12 +84,12 @@ def main() -> None:
         label = f"{res.detection.label} ({p[0]:.3f}, {p[1]:.3f}, {p[2]:.3f})"
         cv2.imwrite(str(args.out / "overhead.png"), annotate(res.frame.rgb, res.detection.bbox, label))
         print(f"found {label}")
-        ok = skills.point_at(res.located)
-        print("pointed" if ok else "point_at refused/unreachable")
+        ok = skills.move_to(res.located.position + (0, 0, skills.ws.hover_clearance))
+        print("pointed" if ok else "move_to refused/unreachable")
         world.settle(0.5)
         wrist = world.cameras["wrist"].read()
         cv2.imwrite(str(args.out / "wrist.png"), cv2.cvtColor(wrist.rgb, cv2.COLOR_RGB2BGR))
-        skills.go_ready()
+        skills.move_to("ready")
         world.settle(0.3)
     finally:
         rec.close()

@@ -62,6 +62,7 @@ class Skills:
         self.wrist = wrist
         self.poses = poses or {"ready": robot.READY_JOINTS, "park": np.zeros(6)}
         self.holding = False
+        self.moving = False  # inside a grasp/release_at/move_to
         self.last_view: tuple[RGBDFrame, list[Detection]] | None = None  # last find/scan, for the console
 
     # -- perception ------------------------------------------------------------------------------
@@ -80,12 +81,13 @@ class Skills:
                 return FindResult(det, loc, frame)
         return None
 
-    def scan(self, park: bool = True) -> list[FindResult]:
-        """Every graspable-looking object in the overhead view, localised; detector order (best first)."""
+    def scan(self, park: bool = True, query: str = SCAN_QUERY) -> list[FindResult]:
+        """Every object matching ``query`` (default: anything graspable) in the overhead view,
+        localised; detector order (best first)."""
         frame = self._overhead_frame(park)
         T = self._T_overhead()
         out = []
-        for det in self.detector.detect(frame.rgb, SCAN_QUERY):
+        for det in self.detector.detect(frame.rgb, query):
             loc = locate(det, frame, T)
             if loc is not None:
                 out.append(FindResult(det, loc, frame))
@@ -115,9 +117,6 @@ class Skills:
         T_flange = make_transform(top_down_rotation(yaw), xyz) @ invert(robot.T_FLANGE_TCP)
         return self.arm.move_p(T_flange)
 
-    def go_ready(self) -> bool:
-        return self.go_pose("ready")
-
     def go_pose(self, name: str) -> bool:
         """Joint move to a taught pose, rising to transit height first so it never sweeps the table."""
         q = poses.require_handover(self.poses) if name == "hand_over" else self.poses.get(name)
@@ -144,36 +143,29 @@ class Skills:
         steps += [(xy[0], xy[1], transit_z), (xy[0], xy[1], z)]
         return all(self.move_tcp(s, yaw) for s in steps)
 
-    def point_at(self, target: Located, yaw: float = 0.0) -> bool:
-        """Hover the fingertips ``hover_clearance`` above the object's top face."""
-        if not self.ws.contains_xy(target.position):
+    def move_to(self, target) -> bool:
+        """L1 ``move_to``: a taught pose by name, or hover the fingertips at a base-frame point."""
+        if isinstance(target, str):
+            return self._moving(self.go_pose, target)
+        p = np.asarray(target, float)
+        if not self.ws.contains_xy(p):
             return False
-        hover_z = max(target.top_z + self.ws.hover_clearance + FINGERTIP_BELOW_TCP, self.ws.min_z)
-        return self._travel(target.position, hover_z, yaw)
+        return self._moving(self._travel, p[:2], max(p[2] + FINGERTIP_BELOW_TCP, self.ws.min_z), self._yaw())
 
-    def photo(self, target: Located, clearances=(0.12, 0.09, 0.06)) -> RGBDFrame | None:
-        """Wrist-camera close-up of the object: hover above it and grab a frame.
-
-        The wrist camera's axis crosses the tool axis ~12 cm past the fingertips, so that clearance
-        centres the object; lower ones are fallbacks when the top-down reach does not allow it.
-        """
-        if self.wrist is None or not self.ws.contains_xy(target.position):
-            return None
-        for c in clearances:
-            z = target.top_z + c + FINGERTIP_BELOW_TCP
-            if self._travel(target.position, z, 0.0):
-                return self.wrist.read()
-        return None
-
-    def pick(self, target: Located, max_width: float = 0.08) -> bool:
-        """Top-down grasp across the object's short side; True if something is held after lifting."""
-        if self.holding or not self.ws.contains_xy(target.position) or target.width > max_width:
+    def grasp(self, point, width: float, yaw: float = 0.0, max_width: float = 0.08) -> bool:
+        """Top-down grasp of the object whose top-centre is ``point``, fingers closing along ``yaw``
+        across ``width``; True if something is held after lifting."""
+        p = np.asarray(point, float)
+        if self.holding or not self.ws.contains_xy(p) or width > max_width:
             return False
-        p, yaw = target.position, target.grasp_yaw
-        open_w = min(target.width + 0.03, robot.GRIPPER_MAX_WIDTH)
+        return self._moving(self._grasp, p, width, yaw)
+
+    def _grasp(self, p, width, yaw) -> bool:
+        top_z = p[2]
+        open_w = min(width + 0.03, robot.GRIPPER_MAX_WIDTH)
         # Fingertips 1.5 cm below the top face (or half the height for flat things), never into the table.
-        tip_z = max(target.top_z - min(0.015, target.top_z / 2), 0.005)
-        pre_z = target.top_z + 0.03 + FINGERTIP_BELOW_TCP
+        tip_z = max(top_z - min(0.015, top_z / 2), 0.005)
+        pre_z = top_z + 0.03 + FINGERTIP_BELOW_TCP
         if not (self._travel(p, max(pre_z, self.ws.transit_z), yaw) and self.arm.set_gripper(open_w)):
             return False
         if not (self.move_tcp((p[0], p[1], pre_z), yaw) and self.move_tcp((p[0], p[1], tip_z + FINGERTIP_BELOW_TCP), yaw)):
@@ -183,25 +175,29 @@ class Skills:
         self.holding = self.arm.gripper_width() > 0.003  # fingers stopped on the object, not closed
         return self.holding
 
-    def place(self, xy, height: float = 0.0, release: bool = True) -> bool:
-        """Lower the held object onto the table at ``xy`` (its bottom at ``height``) and let go."""
-        if not self.holding or not self.ws.contains_xy(xy):
+    def release_at(self, target) -> bool:
+        """Put the held object down with its top-centre at base-frame ``target`` and let go; a taught
+        pose name (``slot_*``) releases at that pose and backs out upwards."""
+        if not self.holding:
             return False
-        yaw = self._yaw()
-        if not self._travel(xy, self.ws.transit_z, yaw):
-            return False
-        # Bottom of a grasped object sits ~1.5 cm below the fingertips at most; stop just above.
-        z = height + 0.02 + FINGERTIP_BELOW_TCP
-        ok = self.move_tcp((xy[0], xy[1], z), yaw)
-        if ok and release:
-            self.arm.set_gripper(robot.GRIPPER_MAX_WIDTH / 2)
-            self.holding = False
-            self.move_tcp((xy[0], xy[1], self.ws.transit_z), yaw)
-        return ok
+        if isinstance(target, str):
+            return self._moving(self._release_at_pose, target)
+        p = np.asarray(target, float)
+        return self.ws.contains_xy(p) and self._moving(self._release_at_point, p)
 
-    def put_in_slot(self, slot: str) -> bool:
-        """Release the held object at a taught tool-box slot pose (``slot_*``)."""
-        if not self.holding or not slot.startswith("slot") or not self.go_pose(slot):
+    def _release_at_point(self, p) -> bool:
+        yaw = self._yaw()
+        # Fingertips as deep below the top as when grasped (see _grasp), plus 5 mm so it drops, not pushes.
+        tip_z = max(p[2] - min(0.015, p[2] / 2), 0.005) + 0.005
+        if not (self._travel(p, self.ws.transit_z, yaw) and self.move_tcp((p[0], p[1], tip_z + FINGERTIP_BELOW_TCP), yaw)):
+            return False
+        self.arm.set_gripper(robot.GRIPPER_MAX_WIDTH / 2)
+        self.holding = False
+        self.move_tcp((p[0], p[1], self.ws.transit_z), yaw)
+        return True
+
+    def _release_at_pose(self, name: str) -> bool:
+        if not self.go_pose(name):
             return False
         self.arm.set_gripper(robot.GRIPPER_MAX_WIDTH / 2)
         self.holding = False
@@ -209,10 +205,16 @@ class Skills:
         self.move_tcp((here[0], here[1], self.ws.transit_z), self._yaw())  # back out of the box
         return True
 
-    def hand_over(self) -> bool:
-        """Bring the held object to the taught "hand_over" pose and open the gripper."""
-        if not self.go_pose("hand_over"):
-            return False
-        self.arm.set_gripper(robot.GRIPPER_MAX_WIDTH / 2)
-        self.holding = False
-        return True
+    def stop(self) -> None:
+        self.arm.stop()
+
+    def state(self) -> dict:
+        return {"moving": self.moving, "holding": self.holding, "error": "急停" if self.arm.halted else None,
+                "tcp_pose": self.tcp_pose().round(4).tolist()}
+
+    def _moving(self, fn, *args) -> bool:
+        self.moving = True
+        try:
+            return bool(fn(*args))
+        finally:
+            self.moving = False

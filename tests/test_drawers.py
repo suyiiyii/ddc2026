@@ -84,9 +84,9 @@ def test_open_pick_hand_over_close_in_sim(tmp_path):
             {"tool_calls": [{"id": "1", "type": "function", "function": {"name": "drawer_lookup", "arguments": json.dumps({"query": "红色方块"})}}]},
             {"tool_calls": [{"id": "2", "type": "function", "function": {"name": "open_drawer", "arguments": json.dumps({"drawer": DID})}}]},
             {"tool_calls": [{"id": "bad-close", "type": "function", "function": {"name": "close_drawer", "arguments": '{"drawer":"r1c2"}'}}]},
-            {"tool_calls": [{"id": "bad-pick", "type": "function", "function": {"name": "pick", "arguments": '{"query":"螺丝刀"}'}}]},
-            {"tool_calls": [{"id": "3", "type": "function", "function": {"name": "pick", "arguments": json.dumps({"query": "红色方块"})}}]},
-            {"tool_calls": [{"id": "4", "type": "function", "function": {"name": "hand_over", "arguments": "{}"}}]},
+            {"tool_calls": [{"id": "bad-pick", "type": "function", "function": {"name": "pick", "arguments": '{"target":"螺丝刀"}'}}]},
+            {"tool_calls": [{"id": "3", "type": "function", "function": {"name": "pick", "arguments": json.dumps({"target": "红色方块"})}}]},
+            {"tool_calls": [{"id": "4", "type": "function", "function": {"name": "place", "arguments": json.dumps({"where": "user"})}}]},
             {"tool_calls": [{"id": "5", "type": "function", "function": {"name": "close_drawer", "arguments": json.dumps({"drawer": DID})}}]},
             {"content": "给你。"},
         ]
@@ -96,7 +96,7 @@ def test_open_pick_hand_over_close_in_sim(tmp_path):
 
     def observe(name, args, result):
         entry = (name, result, float(world.data.qpos[jq]))
-        if (name, args) in (("close_drawer", {"drawer": "r1c2"}), ("pick", {"query": "螺丝刀"})):
+        if (name, args) in (("close_drawer", {"drawer": "r1c2"}), ("pick", {"target": "螺丝刀"})):
             wrong_drawer_results.append(entry)
         else:
             results.append(entry)
@@ -112,10 +112,10 @@ def test_open_pick_hand_over_close_in_sim(tmp_path):
     if 0 < by["open_drawer"][1] <= box.max_pull - 0.015:
         raise ShortBareHandleTravel(by["open_drawer"][1])
     assert all(travel > box.max_pull - 0.015 for _, _, travel in wrong_drawer_results)
-    assert not agent.run_tool("find", {"query": "红色方块"})["ok"]  # never parks through the drawer box
+    assert not agent.run_tool("look", {"query": "红色方块"})["ok"]  # never parks through the drawer box
     assert by["open_drawer"][0]["ok"] and by["open_drawer"][1] > box.max_pull - 0.015, results
     assert by["pick"][0]["ok"], results
-    assert by["hand_over"][0]["ok"]
+    assert by["place"][0]["ok"]
     assert by["close_drawer"][0]["ok"] and by["close_drawer"][1] <= 0.003, results
     assert np.max(np.abs(world.arm.joint_angles() - robot.READY_JOINTS)) <= drawers.READY_TOLERANCE
     assert not inv.where("红色")  # taken out of the inventory

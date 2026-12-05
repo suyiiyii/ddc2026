@@ -112,30 +112,28 @@ class HandoverArm:
         return True
 
 
-@pytest.mark.parametrize("drawer_mode", [False, True], ids=["tabletop", "drawers"])
 @pytest.mark.parametrize(
     ("backend", "taught"),
     [("real", False), ("real", True), ("sim", False)],
     ids=["real-missing", "real-taught", "sim-default"],
 )
-def test_assistant_handover(tmp_path, monkeypatch, backend, taught, drawer_mode):
+def test_drawer_handover(tmp_path, monkeypatch, backend, taught):
+    """Drawer mode's place(where="user") replays the taught hand_over pose (the tabletop one puts it on the table)."""
     monkeypatch.chdir(tmp_path)
     q = np.array([0.2, 0, 0, 0, 0, 0])
     if taught:
         poses.save("hand_over", q)
-    calls = [{"id": "1", "function": {"name": "hand_over", "arguments": "{}"}}]
+    calls = [{"id": "1", "function": {"name": "place", "arguments": '{"where": "user"}'}}]
     if backend == "real" and not taught:
         # A second tool in the same model response must not run after refusal.
-        after = "close_drawer" if drawer_mode else "go_home"
-        calls.append({"id": "2", "function": {"name": after, "arguments": "{}"}})
+        calls.append({"id": "2", "function": {"name": "close_drawer", "arguments": "{}"}})
     llm = Mock(chat=Mock(side_effect=[{"tool_calls": calls}, {"content": "递好了。"}]))
     monkeypatch.setattr(assistant.LLM, "from_env", lambda: llm)
     monkeypatch.delenv("ALLDAYREC_URL", raising=False)
     monkeypatch.delenv("LIVE_RECORD_URL", raising=False)
     arm = HandoverArm()
     rig = SimpleNamespace(backend=backend, arm=arm, cameras={"overhead": None}, T_base_overhead=lambda: np.eye(4))
-    routines = {"r1c1": {"open": None, "close": None}} if drawer_mode else None
-    agent = assistant.build_agent(rig, "color", drawer_routines=routines)
+    agent = assistant.build_agent(rig, "color", drawer_routines={"r1c1": {"open": None, "close": None}})
     agent.skills.holding = True
     tools = []
     agent.on_tool = lambda name, args, result: tools.append((name, result))
@@ -144,14 +142,14 @@ def test_assistant_handover(tmp_path, monkeypatch, backend, taught, drawer_mode)
 
     if backend == "real" and not taught:
         assert "calib/poses.json" in reply and "hand_over" in reply, reply
-        assert [name for name, _ in tools] == ["hand_over"]
+        assert [name for name, _ in tools] == ["place"]
         assert tools[0][1]["ok"] is False
         assert llm.chat.call_count == 1
         assert arm.commands == []
         assert agent.skills.holding
     else:
         assert tools[0][1]["ok"] is True
-        assert [name for name, _ in arm.commands] == ["move_j", "grip"] + (["move_j"] if drawer_mode else [])
+        assert [name for name, _ in arm.commands] == ["move_j", "grip", "move_j"]
         np.testing.assert_allclose(arm.commands[0][1], q if taught else poses.SIM_DEFAULTS["hand_over"])
         assert not agent.skills.holding
 

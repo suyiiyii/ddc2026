@@ -37,7 +37,7 @@ def test_find_unknown_returns_none(skills):
 def test_point_at_hovers_over_object(world, skills, name):
     T = world.object_pose(name)
     res = skills.find(QUERIES[name])
-    assert skills.point_at(res.located)
+    assert skills.move_to(res.located.position + (0, 0, skills.ws.hover_clearance))
     tip = world.arm.flange_pose() @ robot.T_FLANGE_TCP
     tip_xyz = tip[:3, 3] + tip[:3, 2] * (robot.FINGERTIP_Z - robot.T_FLANGE_TCP[2, 3])
     obj = next(o for o in world.cfg.objects if o.name == name)
@@ -49,10 +49,8 @@ def test_point_at_hovers_over_object(world, skills, name):
 
 
 def test_point_refuses_outside_workspace(skills):
-    from ddc.perception import Located
-
     before = skills.arm.joint_angles()
-    assert not skills.point_at(Located(position=np.array([0.9, 0.0, 0.02]), top_z=0.02, n_points=10))
+    assert not skills.move_to((0.9, 0.0, 0.07))
     np.testing.assert_allclose(skills.arm.joint_angles(), before)
 
 
@@ -74,7 +72,7 @@ def test_find_and_point_with_calibrated_extrinsics(world):
     T = world.object_pose("red_block")
     found = skills.find("red block")
     np.testing.assert_allclose(found.located.position[:2], T[:2, 3], atol=0.008)
-    assert skills.point_at(found.located)
+    assert skills.move_to(found.located.position + (0, 0, skills.ws.hover_clearance))
     tip = world.arm.flange_pose() @ robot.T_FLANGE_TCP
     tip_xyz = tip[:3, 3] + tip[:3, 2] * (robot.FINGERTIP_Z - robot.T_FLANGE_TCP[2, 3])
     assert np.linalg.norm(tip_xyz[:2] - T[:2, 3]) < 0.01

@@ -49,7 +49,7 @@ def check(obj) -> Result:
         )
         cam = world.cameras["overhead"]
         skills = Skills(world.arm, cam, cam.true_pose(), ColorDetector(), poses=poses.load(Path("/nonexistent")))
-        picked = skills.pick(target)
+        picked = skills.grasp(target.position, target.width, target.grasp_yaw)
         after = world.object_pose(obj.name)[:3, 3]
         width = world.arm.gripper_width()
         lift = float(after[2] - before[2])

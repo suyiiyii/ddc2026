@@ -75,7 +75,7 @@ class Session:
 
     def _acknowledge(self, name: str, args: dict) -> None:
         if self._ack is None:  # once per command, while the first tool runs
-            phrase = {"recall": "我想想。"}.get(name, "好，我看一下。" if name in ("find", "point", "photo", "pick") else "好的。")
+            phrase = {"recall": "我想想。"}.get(name, "好，我看一下。" if name in ("look", "point", "inspect", "pick") else "好的。")
             self._ack = threading.Thread(target=self._muted, args=(self.speak, phrase), daemon=True)
             self._ack.start()
 

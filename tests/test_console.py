@@ -24,7 +24,7 @@ class FakeArm:
 class FakeAgent:
     def __init__(self):
         self.skills = SimpleNamespace(arm=FakeArm(), overhead=None, wrist=None)
-        self.m = SimpleNamespace(holding=False)
+        self._held = None
         self._scene = {}
         self.on_tool = self.on_tool_start = self.on_think = None
 

@@ -9,26 +9,27 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
 
-import cv2
 import numpy as np
 
 from . import poses
 from .drawers import DrawerSkills
 from .manipulator import Manipulator
-from .perception import Located
-from .skills import Skills
+from .perception import SCAN_QUERY, Detection, Located
+from .skills import FindResult, Skills
 from .vlm import Transport, _http_post
 
 SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，队友用语音和你说话。
-你能用工具在桌面上找东西、用夹爪指给人看、用腕部相机拍特写、抓起来递给人、放回原处，还能查队友刚才的对话记录。
+你能用工具看桌面、用夹爪指给人看、用腕部相机凑近看清、抓起东西放到桌上任意位置，还能查队友刚才的对话记录。
 规则：
-- 涉及桌上物体时必须调用工具，不要凭空回答位置。工具参数里用简短的中文描述物体（颜色、形状、用途），例如"红色方块""螺丝刀"。
-- 不确定桌上有什么、或要从几样东西里挑时，先调用 look 看物品清单，再用清单里的编号（如 "A"）作为 query 调用 point / photo / pick。
+- 涉及桌上物体时必须调用工具，不要凭空回答位置。
+- 不确定桌上有什么、或要从几样东西里挑时，先调用 look，再用清单里的编号（如 "A"）作为 target 调用 pick / point / inspect。编号跨轮不变，同一个物体一直是同一个编号。
+- "递给我""拿过来"= pick 后 place(where="user")，放在桌上靠近用户的一侧，不是空中松手。"放到我的右上角"之类 = place(where="右上")，方位按俯拍画面。"它"指下面场景记忆里手里拿着或最近操作的那个物体。
+- pick 返回 need_confirm 时不要硬抓：先 inspect 这个编号；inspect 确认了再 pick；还不确定就问用户是不是它，用户确认后再带 confirmed=true 调 pick。
 - 一次只处理用户这句话要求的事；需要几步就依次调用几个工具。
 - 工具失败时如实告诉用户原因，不要编造成功。
 - 回复会被语音播报：一到两句中文，口语化，不要列表、不要 markdown、不要报坐标数字。"""
@@ -37,15 +38,17 @@ IGNORE = "<忽略>"
 OVERHEAR = f"""
 - 你在持续收音，会听到队友之间的闲聊，转写可能有错字。只有当这句话是对你说的（叫了"小臂"，或明显是要机械臂做事、在问你问题）才处理；否则不要调用工具，只回复 {IGNORE}"""
 
+TARGET = "look 清单里的编号（如 A），或物体描述"
 TOOLS = [
-    ("look", "看一眼整个工作台，列出能看到的所有物体（编号、名称、位置、大小、够不够得着）。只看不动。", {}),
-    ("find", "在工作台上找某个物体，返回是否找到、位置和大小。只看不动。", {"query": "物体描述"}),
-    ("point", "找到物体并把夹爪悬停在它正上方，指给用户看。", {"query": "物体描述，或 look 清单里的编号"}),
-    ("photo", "找到物体，用腕部相机近距离拍一张照片并保存。", {"query": "物体描述，或 look 清单里的编号"}),
-    ("pick", "找到物体并用夹爪抓起来（宽度 8 厘米以内）。", {"query": "物体描述，或 look 清单里的编号"}),
-    ("put_back", "把手里的物体放回它被抓起的位置。", {}),
-    ("hand_over", "把手里的物体递到交接位置并松开，让人接过去。", {}),
-    ("put_in_slot", "把手里的物体放进工具盒的某个示教格位（如 slot_1）。可用格位见 recall 返回的 slots。", {"slot": "格位名，如 slot_1"}),
+    ("look", "看一眼工作台，列出物体（编号、名称、score、位置、大小、够不够得着）。query 不填列出全部，填了只列匹配的。只看不动。",
+     {"query": {"type": "string", "description": "可选：物体描述，如 红色方块"}}),
+    ("pick", "抓起物体（宽度 8 厘米以内）。认得不确定时不动，返回 need_confirm。",
+     {"target": TARGET, "confirmed": {"type": "boolean", "description": "可选：用户已确认就是它时填 true"}}),
+    ("place", ("把手里的东西放到桌上并松开，会自动挪到够得着、离别的物体至少 6 厘米的空位。where 写法：user（桌上靠近用户的一侧，递给用户用它）；"
+     "左上/上/右上/左/中/右/左下/下/右下（按俯拍画面方向，\"我的右上角\"填 右上）；back（放回抓起的位置）；slot_N（工具盒格位，可用格位见 recall 的 slots）；"
+     "next_to:编号（放到某物体旁边）；x,y（基座坐标，米）。"), {"where": "放置位置，写法见说明"}),
+    ("point", "把夹爪悬停在物体正上方，指给用户看。", {"target": TARGET}),
+    ("inspect", "用腕部相机凑近看物体并再认一次，返回看到的名字和是否确认（confirmed）。会移动机械臂。", {"target": TARGET}),
     ("go_home", "机械臂回到待命姿态。", {}),
     ("recall", "查询记忆：机械臂自己的操作记录，以及队友最近的对话记录（alldayrec）。用于回答'刚才X放哪了''进度到哪了'这类问题。", {"question": "要回忆的问题"}),
 ]
@@ -55,13 +58,38 @@ DRAWER_TOOLS = [
     ("open_drawer", "重放某个抽屉的开合示教。只能开一个；只有 can_pick_from 里的抽屉可用 pick。完成轨迹不等于传感器确认位置。", {"drawer": "抽屉编号，如 r1c2"}),
     ("close_drawer", "重放当前抽屉的关合示教。手里拿着东西时先递出去。完成轨迹不等于传感器确认位置。", {"drawer": "当前抽屉编号，如 r1c2"}),
 ]
-DRAWER_TOOL_NAMES = frozenset({"pick", "hand_over", "recall"})
+DRAWER_TOOL_NAMES = frozenset({"pick", "place", "recall"})
 # Read-only backend (the teammate's stack drives the arm): look, never move.
-READONLY_TOOL_NAMES = frozenset({"look", "find", "recall"})
+READONLY_TOOL_NAMES = frozenset({"look", "recall"})
 READONLY = """
-- 现在机械臂只读，只能看不能动：只有 look、find、recall 可用。要求移动、指、拍特写、抓取时，直接说明现在是只读模式做不到。
+- 现在机械臂只读，只能看不能动：只有 look、recall 可用。要求移动、指、凑近看、抓取时，直接说明现在是只读模式做不到。
 - 画面来自机械臂腕部相机。这是网页文字控制台，不播报语音，这条覆盖上面"不要报坐标数字"：每个物体都照抄工具返回的 position_m，写成"基座坐标 (x, y, z) 米"，保留两位小数；不要自己换算成前后左右的方位词。
 - 物体名字由大模型从检测框里挑选，画面里没有要找的东西时也可能硬挑一个；score 是检测框的置信度（0-1）。score 低于 0.5 或名字和要找的东西对不上时，说"不太确定"。"""
+
+CONFIDENT = 0.5  # pick refuses a detection scored below this until inspect or the user confirms (ColorDetector scores are pixel areas, >1000 in sim)
+SAME_OBJECT_M = 0.03  # a new detection this close to a remembered object keeps its id
+CLEARANCE_M = 0.06  # place() keeps the object's centre this far from every other object's centre
+GRID_STEP_M = 0.10  # pitch of the 3x3 placing grid on the table
+GRID = {"左上": (-1, -1), "上": (0, -1), "右上": (1, -1), "左": (-1, 0), "中": (0, 0), "右": (1, 0), "左下": (-1, 1), "下": (0, 1), "右下": (1, 1)}
+# (column, row) in the overhead image. People sit at its bottom edge: the sim camera at x=0.55 looks
+# back at the arm, so image down = base +x (away from the arm) and image right = base +y.
+USER_CELL = GRID["下"]
+USER_WORDS = ("user", "me", "我", "我这里", "给我")
+
+
+def _letter(n: int) -> str:
+    return chr(ord("A") + n % 26) + (str(n // 26) if n >= 26 else "")
+
+
+@dataclass
+class Seen:
+    """One remembered object; its id stays the same across looks while it stays put (or we move it)."""
+
+    label: str
+    score: float
+    located: Located
+    detection: Detection | None = None  # for the console overlay
+    confirmed: bool = False  # inspect() saw it again close up
 
 
 def tool_schemas(tools=TOOLS) -> list[dict]:
@@ -71,7 +99,9 @@ def tool_schemas(tools=TOOLS) -> list[dict]:
             "function": {
                 "name": name,
                 "description": desc,
-                "parameters": {"type": "object", "properties": {k: {"type": "string", "description": v} for k, v in params.items()}, "required": list(params)},
+                # A str is a required string parameter; a dict is an optional parameter's schema.
+                "parameters": {"type": "object", "properties": {k: v if isinstance(v, dict) else {"type": "string", "description": v} for k, v in params.items()},
+                               "required": [k for k, v in params.items() if not isinstance(v, dict)]},
             },
         }
         for name, desc, params in tools
@@ -114,14 +144,13 @@ class Event:
 class Agent:
     skills: Skills
     llm: LLM
-    manip: Manipulator | None = None  # L1: grasp/place; None = the Skills motions (sim, option A)
+    manip: Manipulator | None = None  # L1 v2 (grasp/release_at/move_to/stop/state); None = Skills (sim, option A)
     memory: Callable[[str], str] | None = None  # team-conversation recall (alldayrec), optional
-    photo_dir: Path = Path("recordings/photos")
     max_steps: int = 6
     history_turns: int = 6
     log: list[Event] = field(default_factory=list)
     _history: list[dict] = field(default_factory=list)
-    _held: tuple[str, np.ndarray] | None = None  # (query, original position) of the held object
+    _held: tuple[str, np.ndarray] | None = None  # (scene id or query, original top-centre) of the held object
     on_tool: Callable[[str, dict, dict], None] | None = None  # UI hook: (name, args, result)
     on_tool_start: Callable[[str, dict], None] | None = None  # e.g. say "好，我找一下" while it runs
     on_think: Callable[[str], None] | None = None  # UI hook: the LLM's text alongside its tool calls
@@ -129,7 +158,9 @@ class Agent:
     timings: list[tuple[str, float]] = field(default_factory=list)  # last handle(): (step, seconds)
     drawers: DrawerSkills | None = None  # the drawer parts box, when it is on the bench
     readonly: bool = False  # arm is read-only: offer only READONLY_TOOL_NAMES
-    _scene: dict[str, Located] = field(default_factory=dict)  # last look(): id -> object
+    _scene: dict[str, Seen] = field(default_factory=dict)  # scene memory: stable id -> object
+    _ids_used: int = 0
+    _last: str | None = None  # id of the object most recently picked or placed ("它")
 
     @property
     def m(self) -> Manipulator:
@@ -141,10 +172,11 @@ class Agent:
         tools = TOOLS
         if self.drawers:
             tools = [tool for tool in TOOLS if tool[0] in DRAWER_TOOL_NAMES] + DRAWER_TOOLS
-            system += "\n- 当前是抽屉模式：先查清单，按请求开抽屉；取物时按开、取、递、关的顺序。不要把轨迹执行完说成实物已确认。"
+            system += "\n- 当前是抽屉模式：先查清单，按请求开抽屉；取物时按开、取、递（place where=user）、关的顺序。不要把轨迹执行完说成实物已确认。"
         if self.readonly:
             tools = [tool for tool in tools if tool[0] in READONLY_TOOL_NAMES]
             system += READONLY
+        system += self._memory_note()
         messages = [{"role": "system", "content": system}, *self._history, {"role": "user", "content": utterance}]
         reply = "抱歉，这件事我没能在限定步数内完成。"
         self.timings = []
@@ -186,6 +218,13 @@ class Agent:
         self._history = (self._history + [{"role": "user", "content": utterance}, {"role": "assistant", "content": reply}])[-2 * self.history_turns :]
         return reply
 
+    def _memory_note(self) -> str:
+        if not self._scene:
+            return ""
+        held = self._held[0] if self._held and self._held[0] in self._scene else "无"
+        seen = "，".join(f"{k}={v.label}" for k, v in self._scene.items())
+        return f"\n- 场景记忆（编号=名字，上次看到的）：{seen}。手里拿着：{held}。最近操作的物体：{self._last or '无'}。"
+
     # -- tools -----------------------------------------------------------------------------------
     def run_tool(self, name: str, args: dict) -> dict:
         if self.readonly and name not in READONLY_TOOL_NAMES:
@@ -207,20 +246,48 @@ class Agent:
         except Exception as e:  # noqa: BLE001 - a hardware/perception failure becomes a tool error the LLM can explain
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
-    def _record(self, action: str, query: str, ok: bool, loc: Located | None = None) -> None:
-        pos = None if loc is None else [round(float(v), 3) for v in loc.position]
+    def _record(self, action: str, query: str, ok: bool, position=None) -> None:
+        pos = None if position is None else [round(float(v), 3) for v in position]
         self.log.append(Event(time.time(), action, query, ok, pos))
 
-    def _find(self, query: str) -> Located | None:
-        if query.strip().upper() in self._scene:  # an id from the last look()
-            return self._scene[query.strip().upper()]
-        res = self.skills.find(query)
-        return None if res is None else res.located
+    def _remember(self, found: list[FindResult], replace: bool = False) -> list[str]:
+        """Give detections ids: one within SAME_OBJECT_M of a remembered object keeps that id, a new
+        one gets a letter never used before. ``replace`` (a full look) forgets what is gone, except
+        the object in the hand."""
+        held = self._held[0] if self._held else None
+        free = {k: v for k, v in self._scene.items() if k != held}
+        new: dict[str, Seen] = {}
+        for r in found:
+            xy = r.located.position[:2]
+            k = min(free, key=lambda k: np.linalg.norm(free[k].located.position[:2] - xy), default=None)
+            if k is None or np.linalg.norm(free[k].located.position[:2] - xy) > SAME_OBJECT_M:
+                k, confirmed = _letter(self._ids_used), False
+                self._ids_used += 1
+            else:
+                confirmed = free.pop(k).confirmed
+            new[k] = Seen(r.detection.label, float(r.detection.score), r.located, r.detection, confirmed)
+        if replace:
+            self._scene = {k: v for k, v in self._scene.items() if k == held}
+        self._scene.update(new)
+        return list(new)
 
-    def _t_look(self) -> dict:
-        found = self.skills.scan(park=not self.readonly)  # read-only: never try to move
-        self._scene = {chr(ord("A") + i): r.located for i, r in enumerate(found[:26])}
-        self._record("look", f"{len(self._scene)} 个物体", True)
+    def _find(self, target: str) -> tuple[str, Seen] | None:
+        k = target.strip().upper()
+        if k in self._scene:
+            return k, self._scene[k]
+        if not self._scene:  # first sight: remember everything, so place() knows what to keep clear of
+            self._remember(self.skills.scan(park=not self.readonly), replace=True)
+        res = self.skills.find(target, park=not self.readonly)
+        if res is None:
+            return None
+        (k,) = self._remember([res])
+        return k, self._scene[k]
+
+    def _t_look(self, query: str = "") -> dict:
+        query = query.strip()
+        found = self.skills.scan(park=not self.readonly, query=query or SCAN_QUERY)  # read-only: never try to move
+        ids = self._remember(found, replace=not query)
+        self._record("look", query or f"{len(ids)} 个物体", True)
         objects = [
             {
                 "id": k,
@@ -228,117 +295,166 @@ class Agent:
                 "score": round(float(r.detection.score), 2),
                 "position_m": [round(float(v), 3) for v in r.located.position],
                 "size_cm": [round(r.located.length * 100, 1), round(r.located.width * 100, 1)],
-                "reachable": bool(self.skills.ws.contains_xy(r.located.position)),
+                "reachable": bool(self.skills.ws.contains_xy(r.located.position)),  # numpy bool is not JSON
             }
-            for k, r in zip(self._scene, found)
+            for k, r in zip(ids, found)
         ]
-        return {"ok": True, "objects": objects} if objects else {"ok": False, "error": "桌面上没看到物体"}
+        if not objects:
+            return {"ok": False, "error": "没有找到" + (query or "物体")}
+        return {"ok": True, "objects": objects, **({"holding": self._held[0]} if self._held else {})}
 
-    def _t_find(self, query: str) -> dict:
-        loc = self._scene.get(query.strip().upper())  # an id from the last look()
-        res = None if loc else self.skills.find(query, park=not self.readonly)
-        loc = loc or (res and res.located)
-        self._record("find", query, loc is not None, loc)
-        if loc is None:
+    def _t_point(self, target: str) -> dict:
+        hit = self._find(target)
+        if hit is None:
+            self._record("point", target, False)
             return {"ok": False, "error": "没有在桌面上找到"}
-        reachable = bool(self.skills.ws.contains_xy(loc.position))  # numpy bool is not JSON
-        seen = {"name": res.detection.label, "score": round(float(res.detection.score), 2)} if res else {}
-        return {
-            "ok": True,
-            **seen,
-            "position_m": [round(float(v), 3) for v in loc.position],
-            "size_cm": [round(loc.length * 100, 1), round(loc.width * 100, 1)],
-            "reachable": reachable,
-        }
+        loc = hit[1].located
+        ok = self.m.move_to(np.array([*loc.position[:2], loc.top_z + self.skills.ws.hover_clearance]))
+        self._record("point", target, ok, loc.position)
+        return {"ok": True, "id": hit[0]} if ok else {"ok": False, "error": "找到了但够不到（超出机械臂工作范围）"}
 
-    def _t_point(self, query: str) -> dict:
-        loc = self._find(query)
-        ok = loc is not None and self.m.point_at(loc)
-        self._record("point", query, ok, loc)
-        if loc is None:
+    def _t_inspect(self, target: str) -> dict:
+        hit = self._find(target)
+        if hit is None:
+            self._record("inspect", target, False)
             return {"ok": False, "error": "没有在桌面上找到"}
-        return {"ok": ok} if ok else {"ok": False, "error": "找到了但够不到（超出机械臂工作范围）"}
+        k, seen = hit
+        if self.skills.wrist is None:
+            return {"ok": False, "error": "没有腕部相机"}
+        loc = seen.located
+        # The wrist camera's axis crosses the tool axis ~12 cm past the fingertips; lower is a fallback.
+        if not any(self.m.move_to(np.array([*loc.position[:2], loc.top_z + c])) for c in (0.12, 0.09, 0.06)):
+            self._record("inspect", target, False, loc.position)
+            return {"ok": False, "error": "够不到，没法凑近看"}
+        rgb = self.skills.wrist.read().rgb
+        h, w = rgb.shape[:2]
+        # Only a detection near the image centre is the object under the camera, not a neighbour.
+        dets = [d for d in self.skills.detector.detect(rgb, seen.label) if abs(d.center[0] - w / 2) < w / 4 and abs(d.center[1] - h / 2) < h / 4]
+        best = dets[0] if dets else None
+        seen.confirmed = best is not None and best.score >= CONFIDENT
+        self._record("inspect", target, seen.confirmed, loc.position)
+        return {"ok": True, "id": k, "name": best.label if best else None, "score": round(float(best.score), 2) if best else 0.0, "confirmed": seen.confirmed}
 
-    def _t_photo(self, query: str) -> dict:
-        loc = self._find(query)
-        if loc is None:
-            self._record("photo", query, False)
-            return {"ok": False, "error": "没有在桌面上找到"}
-        frame = self.skills.photo(loc)
-        self._record("photo", query, frame is not None, loc)
-        if frame is None:
-            return {"ok": False, "error": "拍照失败（没有腕部相机或够不到）"}
-        self.photo_dir.mkdir(parents=True, exist_ok=True)
-        path = self.photo_dir / f"{time.strftime('%Y%m%d-%H%M%S')}.jpg"
-        cv2.imwrite(str(path), cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2BGR))
-        return {"ok": True, "saved": str(path)}
-
-    def _t_pick(self, query: str) -> dict:
-        if self.m.holding:
-            return {"ok": False, "error": "手里已经拿着东西了，先放下或递出去"}
+    def _t_pick(self, target: str, confirmed=False) -> dict:
+        if self.m.state()["holding"]:
+            return {"ok": False, "error": "手里已经拿着东西了，先放下"}
         d = self.drawers
         if d:
             if d.open_id is None:
                 return {"ok": False, "error": "先查清单并打开对应抽屉"}
-            ok = d.pick(query)
-            self._record(f"pick:{d.open_id}", query, ok)
+            ok = d.pick(target)
+            self._record(f"pick:{d.open_id}", target, ok)
             if ok:
-                self._held = (query, d.box.inside_point(d.open_id, d.box.max_pull))
+                self._held = (target, d.box.inside_point(d.open_id, d.box.max_pull))
                 return {"ok": True}
             return {"ok": False, "error": "没能从抽屉里夹起来"}
-        loc = self._find(query)
-        if loc is None:
-            self._record("pick", query, False)
+        hit = self._find(target)
+        if hit is None:
+            self._record("pick", target, False)
             return {"ok": False, "error": "没有在桌面上找到"}
-        ok = self.m.pick(loc)
-        self._record("pick", query, ok, loc)
+        k, seen = hit
+        loc = seen.located
+        if seen.score < CONFIDENT and not seen.confirmed and str(confirmed).lower() != "true":
+            self._record("pick", target, False, loc.position)
+            return {"ok": False, "need_confirm": True, "id": k, "name": seen.label, "score": round(seen.score, 2),
+                    "reason": f"识别置信度 {seen.score:.2f} 低于 {CONFIDENT}：先 inspect 凑近确认，还不确定就问用户，用户确认后再带 confirmed=true 调 pick"}
+        ok = self.m.grasp(loc.position, loc.width, loc.grasp_yaw)
+        self._record("pick", target, ok, loc.position)
         if ok:
-            self._held = (query, loc.position.copy())
-            return {"ok": True}
+            self._held, self._last = (k, loc.position.copy()), k
+            return {"ok": True, "id": k}
         return {"ok": False, "error": "没抓住（可能太宽、够不到或滑落）"}
 
-    def _t_put_back(self) -> dict:
-        if not self.m.holding or self._held is None:
-            return {"ok": False, "error": "手里没有东西"}
-        query, pos = self._held
-        ok = self.m.place(pos[:2])
-        self._record("put_back", query, ok)
-        if ok:
-            self._held = None
-        return {"ok": ok}
+    def _t_place(self, where: str) -> dict:
+        where = where.strip()
+        if self.drawers:
+            if where.lower() not in USER_WORDS:
+                return {"ok": False, "error": "抽屉模式只能 place(where=\"user\") 把东西递出去"}
+            query = self._held[0] if self._held else "物体"
+            try:
+                if not self.m.state()["holding"]:
+                    poses.require_handover(self.skills.poses)
+                    return {"ok": False, "error": "手里没有东西"}
+                ok = self.drawers.hand_over()
+            except poses.MissingHandover as e:
+                self._record("place:user", query, False)
+                return {"ok": False, "error": str(e), "stop": True}
+            self._record("place:user", query, ok)
+            if ok:
+                self._held = None
+            return {"ok": ok}
+        if not self.m.state()["holding"] or self._held is None:
+            return {"ok": False, "error": "手里没有东西，先 pick"}
+        k, origin = self._held
+        target = self._where(where, k, origin)
+        if isinstance(target, dict):
+            return target
+        ok = self.m.release_at(target)
+        name = f"{k}（{self._scene[k].label}）" if k in self._scene else k
+        self._record(f"place:{where}", name, ok, None if isinstance(target, str) else target)
+        if not ok:
+            return {"ok": False, "error": "没放下（够不到或被急停）"}
+        self._held, self._last = None, k
+        if isinstance(target, str):  # into the tool box: no longer on the table
+            self._scene.pop(k, None)
+            return {"ok": True, "id": k}
+        if k in self._scene:
+            self._scene[k].located.position = target.copy()
+        return {"ok": True, "id": k, "position_m": [round(float(v), 3) for v in target]}
 
-    def _t_hand_over(self) -> dict:
-        query = self._held[0] if self._held else "物体"
-        try:
-            if not self.m.holding:
-                poses.require_handover(self.skills.poses)
-                return {"ok": False, "error": "手里没有东西"}
-            ok = self.drawers.hand_over() if self.drawers else self.m.hand_over()
-        except poses.MissingHandover as e:
-            self._record("hand_over", query, False)
-            return {"ok": False, "error": str(e), "stop": True}
-        self._record("hand_over", query, ok)
-        if ok:
-            self._held = None
-        return {"ok": ok}
+    def _where(self, where: str, held: str, origin: np.ndarray) -> np.ndarray | str | dict:
+        """``place`` target: a base-frame top-centre point on the table, a taught slot name, or an error."""
+        w = where.lower()
+        if w in USER_WORDS:
+            xy = self._grid(USER_CELL)
+        elif w == "back":
+            xy = origin[:2]
+        elif w.startswith("slot"):
+            return where if where in self.skills.poses else {"ok": False, "error": f"没有示教过 {where}", "slots": self._slots()}
+        elif w.startswith("next_to:"):
+            ref = self._scene.get(where.split(":", 1)[1].strip().upper())
+            if ref is None:
+                return {"ok": False, "error": f"不认识 {where}，先 look 拿编号"}
+            xy = ref.located.position[:2]
+        elif (m := re.fullmatch(r"(?:我的?)?([左右]?[上下]?|中)[角边方侧面间央]*", where)) and m.group(1):
+            xy = self._grid(GRID[m.group(1)])
+        else:
+            try:
+                xy = np.array([float(v) for v in re.split(r"[,，\s]+", where.strip("() "))])
+                assert xy.shape == (2,)
+            except (ValueError, AssertionError):
+                return {"ok": False, "error": f"看不懂位置 {where!r}：用 user、九宫格方位（如 右上）、back、slot_N、next_to:编号 或 x,y"}
+        spot = self._free_spot(np.asarray(xy, float), skip=held)
+        if spot is None:
+            return {"ok": False, "error": "桌上够得着的地方都没空位了"}
+        return np.array([spot[0], spot[1], origin[2]])  # the top stays as high above the table as when picked
 
-    def _t_put_in_slot(self, slot: str) -> dict:
-        if not self.m.holding:
-            return {"ok": False, "error": "手里没有东西"}
-        if slot not in self.skills.poses:
-            return {"ok": False, "error": f"没有示教过 {slot}", "slots": self._slots()}
-        query = self._held[0] if self._held else "物体"
-        ok = self.skills.put_in_slot(slot)
-        self._record(f"put_in_slot:{slot}", query, ok)
-        if ok:
-            self._held = None
-        return {"ok": ok}
+    def _grid(self, cell: tuple[int, int]) -> np.ndarray:
+        """Centre of a 3x3 grid cell, laid out along the overhead image's right/down directions."""
+        R = self.skills._T_overhead()[:3, :3]
+        right, down = (v[:2] / np.linalg.norm(v[:2]) for v in (R[:, 0], R[:, 1]))
+        ws = self.skills.ws
+        return np.array([(ws.r_min + ws.r_max) / 2, 0.0]) + GRID_STEP_M * (cell[0] * right + cell[1] * down)
+
+    def _free_spot(self, xy: np.ndarray, skip: str) -> np.ndarray | None:
+        """Nearest point to ``xy`` that is 1 cm inside the reach ring and CLEARANCE_M from every other object."""
+        ws, edge = self.skills.ws, 0.01
+        g = np.mgrid[0 : ws.r_max : 0.005, -ws.r_max : ws.r_max : 0.005].reshape(2, -1).T
+        r = np.hypot(g[:, 0], g[:, 1])
+        ok = (r >= ws.r_min + edge) & (r <= ws.r_max - edge) & (g[:, 0] >= ws.min_x + edge)
+        for k, v in self._scene.items():
+            if k != skip:
+                ok &= np.linalg.norm(g - v.located.position[:2], axis=1) >= CLEARANCE_M
+        if not ok.any():
+            return None
+        g = g[ok]
+        return g[np.argmin(np.linalg.norm(g - xy, axis=1))]
 
     def _slots(self) -> list[str]:
         return sorted(k for k in self.skills.poses if k.startswith("slot"))
 
     def _t_go_home(self) -> dict:
-        return {"ok": self.m.go_ready()}
+        return {"ok": self.m.move_to("ready")}
 
     def _t_drawer_lookup(self, query: str = "") -> dict:
         inv = self.drawers.inventory

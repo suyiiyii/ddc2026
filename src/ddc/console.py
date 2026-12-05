@@ -76,15 +76,16 @@ class Console:
             return
         self._annotated = view
         frame, dets = view
+        ids = {id(s.detection): k for k, s in self.agent._scene.items()}  # stable scene ids
         img = cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2BGR)
-        for i, d in enumerate(dets):
+        for d in dets:
             colour = (0, 220, 255)
             if d.mask is not None:
                 contours = cv2.findContours(d.mask.astype("uint8"), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
                 cv2.drawContours(img, contours, -1, colour, 2)
             x0, y0, x1, y1 = (int(c) for c in d.bbox)
             cv2.rectangle(img, (x0, y0), (x1 - 1, y1 - 1), colour, 1)
-            text = (f"{chr(ord('A') + i)} " if tool == "look" else "") + f"{d.score:.2f}"  # cv2 cannot draw CJK names
+            text = (f"{ids[id(d)]} " if id(d) in ids else "") + f"{d.score:.2f}"  # cv2 cannot draw CJK names
             cv2.putText(img, text, (x0 + 3, max(y0 - 6, 16)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, colour, 2)
         ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])
         if ok:
@@ -135,8 +136,9 @@ class Console:
         a = self.agent
         if a is None:
             return {"ready": False}
-        objects = [{"id": k, "position_m": [round(float(v), 3) for v in loc.position]} for k, loc in a._scene.items()]
-        return {"ready": True, "readonly": bool(getattr(a, "readonly", False)), "busy": self.busy, "halted": bool(a.skills.arm.halted), "holding": bool(a.m.holding), "objects": objects}
+        objects = [{"id": k, "position_m": [round(float(v), 3) for v in s.located.position]} for k, s in a._scene.items()]
+        # Not a.m.state(): its tcp_pose read can block on a ROS arm, and this runs on every poll.
+        return {"ready": True, "readonly": bool(getattr(a, "readonly", False)), "busy": self.busy, "halted": bool(a.skills.arm.halted), "holding": a._held is not None, "objects": objects}
 
     def events_after(self, after: int) -> list[dict]:
         with self._lock:

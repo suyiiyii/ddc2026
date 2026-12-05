@@ -112,12 +112,12 @@ def test_readonly_agent_offers_only_looking(rig):
     skills = Skills(rig.arm, rig.cameras["overhead"], rig.T_base_overhead(), OffCentreDetector())
     agent = Agent(skills, LLM("http://llm.invalid/v1", "k", "m", transport=transport), readonly=True)
     agent.handle("把剪刀递给我")
-    assert {t["function"]["name"] for t in sent[0]["tools"]} == {"look", "find", "recall"}
+    assert {t["function"]["name"] for t in sent[0]["tools"]} == {"look", "recall"}
     assert "只读" in sent[0]["messages"][0]["content"]
-    for name, args in [("pick", {"query": "剪刀"}), ("point", {"query": "剪刀"}), ("go_home", {})]:
+    for name, args in [("pick", {"target": "剪刀"}), ("point", {"target": "剪刀"}), ("inspect", {"target": "剪刀"}), ("place", {"where": "user"}), ("go_home", {})]:
         assert agent.run_tool(name, args) == {"ok": False, "error": "只读模式：机械臂不能动"}
-    res = agent.run_tool("find", {"query": "剪刀"})
-    assert res["ok"] and res["name"] == "剪刀" and res["score"] == 0.42
+    (res,) = agent.run_tool("look", {"query": "剪刀"})["objects"]
+    assert res["id"] == "A" and res["name"] == "剪刀" and res["score"] == 0.42
 
 
 def test_readonly_agent_never_tries_to_park(rig, monkeypatch):
@@ -126,7 +126,7 @@ def test_readonly_agent_never_tries_to_park(rig, monkeypatch):
     rig.state.q = np.full(6, 0.5)  # far from the park pose
     skills = Skills(rig.arm, rig.cameras["overhead"], rig.T_base_overhead(), OffCentreDetector())
     agent = Agent(skills, LLM("http://llm.invalid/v1", "k", "m"), readonly=True)
-    assert agent.run_tool("look", {})["ok"] and agent.run_tool("find", {"query": "剪刀"})["ok"]
+    assert agent.run_tool("look", {})["ok"] and agent.run_tool("look", {"query": "剪刀"})["ok"]
     assert rig.state.calls == []  # no motion, not even a joint read for the park check
 
 

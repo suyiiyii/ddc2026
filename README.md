@@ -16,4 +16,4 @@ python3 -m ddc.console --backend sim --detector vlm                    # 只本�
 DDC_CONSOLE_TOKEN=... python3 -m ddc.console --host 0.0.0.0           # 局域网：http://<板子IP>:8080/?token=...
 ```
 
-Agent 先用 `look` 列出物品清单（编号 A、B、C…），再按编号抓 / 指 / 递。抓、放这一层（L1）的接口见 `src/ddc/manipulator.py`；仿真里由 `Skills` 实现，真机（M2）改为调用队友的 ROS 2 技能。
+Agent 工具：`look`（编号 A、B、C… 跨轮不变）、`pick`（认不准先 `inspect` 或问人）、`place(where)`（`user` 放到桌上靠近人的一侧、九宫格方位按俯拍画面、`back`、`slot_N`、`next_to:编号`、`x,y`）、`point`、`inspect`、`go_home`、`recall`。L1 接口 v2（`grasp` / `release_at` / `move_to` / `stop` / `state`）见 `src/ddc/manipulator.py`；仿真里由 `Skills` 实现，真机（M2）改为调用队友的 ROS 2 技能。

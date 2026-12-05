@@ -1,6 +1,7 @@
 """Agent tool loop with a scripted LLM on the sim backend (deterministic; no network)."""
 
 import json
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -34,7 +35,7 @@ def make_agent(world, tmp_path):
     skills = Skills(world.arm, cam, cam.true_pose(), ColorDetector(), wrist=world.cameras["wrist"], poses=poses.load(tmp_path / "none.json"))
 
     def make(script, **kw):
-        return Agent(skills, LLM("http://llm.invalid/v1", "k", "m", transport=script), photo_dir=tmp_path / "photos", **kw)
+        return Agent(skills, LLM("http://llm.invalid/v1", "k", "m", transport=script), **kw)
 
     return make
 
@@ -44,38 +45,51 @@ def tool_results(script):
 
 
 def test_point_flow(world, make_agent):
-    s = Script({"tool_calls": [call("point", query="红色方块")]}, {"content": "在这儿，我正指着它。"})
+    s = Script({"tool_calls": [call("point", target="红色方块")]}, {"content": "在这儿，我正指着它。"})
     agent = make_agent(s)
     assert agent.handle("红色方块在哪？指给我看") == "在这儿，我正指着它。"
-    assert tool_results(s) == [{"ok": True}]
+    assert tool_results(s) == [{"ok": True, "id": "A"}]
     tip = world.arm.flange_pose() @ robot.T_FLANGE_TCP
     np.testing.assert_allclose(tip[:2, 3], world.object_pose("red_block")[:2, 3], atol=0.01)
     req = s.requests[0]
     assert req["messages"][0]["role"] == "system" and req["tools"] == tool_schemas()
 
 
-def test_pick_hand_over_then_recall(world, make_agent):
+def test_tool_set_and_optional_params():
+    by = {t["function"]["name"]: t["function"]["parameters"] for t in tool_schemas()}
+    assert list(by) == ["look", "pick", "place", "point", "inspect", "go_home", "recall"]
+    assert by["look"]["required"] == [] and by["pick"]["required"] == ["target"]
+    assert by["pick"]["properties"]["confirmed"]["type"] == "boolean"
+
+
+def test_hand_over_lands_on_the_table_near_the_user_then_recall(world, make_agent):
     s = Script(
-        {"tool_calls": [call("pick", query="黄色方块")]},
-        {"tool_calls": [call("hand_over", cid="c2")]},
-        {"content": "给你。"},
+        {"tool_calls": [call("pick", target="黄色方块")]},
+        {"tool_calls": [call("place", cid="c2", where="user")]},
+        {"content": "放你那边了。"},
         {"tool_calls": [call("recall", question="黄色方块去哪了")]},
-        {"content": "刚才递给你了。"},
+        {"content": "刚才放到你那边了。"},
     )
     agent = make_agent(s)
-    assert agent.handle("把黄色方块递给我") == "给你。"
-    assert [e.action for e in agent.log] == ["pick", "hand_over"] and all(e.ok for e in agent.log)
+    assert agent.handle("把黄色方块递给我") == "放你那边了。"
+    assert [e.action for e in agent.log] == ["pick", "place:user"] and all(e.ok for e in agent.log)
+    world.settle(0.5)
+    p = world.object_pose("yellow_block")[:3, 3]
+    assert p[0] > 0.33 and abs(p[2] - 0.025) < 3e-3  # on the table, on the user's side (image bottom = +x)
+    for other in ("red_block", "green_block", "blue_cylinder"):
+        assert np.linalg.norm(world.object_pose(other)[:2, 3] - p[:2]) > 0.055
     agent.handle("黄色方块去哪了？")
     mem = tool_results(s)[0]
-    assert any("hand_over 黄色方块 成功" in line for line in mem["robot_log"])
-    # The second turn carries the first turn's text, not its tool chatter.
+    assert any("place:user" in line and "yellow" in line and "成功" in line for line in mem["robot_log"])
+    # The second turn carries the first turn's text, not its tool chatter, plus the scene memory.
     roles = [m["role"] for m in s.requests[-2]["messages"]]
     assert roles[:4] == ["system", "user", "assistant", "user"]
+    assert "最近操作的物体：" + agent._last in s.requests[-2]["messages"][0]["content"]
 
 
-def test_pick_then_put_back(world, make_agent):
+def test_pick_then_place_back(world, make_agent):
     p0 = world.object_pose("green_block")[:3, 3].copy()
-    s = Script({"tool_calls": [call("pick", query="绿色"), call("put_back", cid="c2")]}, {"content": "放回去了。"})
+    s = Script({"tool_calls": [call("pick", target="绿色"), call("place", cid="c2", where="back")]}, {"content": "放回去了。"})
     make_agent(s).handle("拿起绿色的再放回去")
     assert [r["ok"] for r in tool_results(s)] == [True, True]
     world.settle(0.5)
@@ -84,20 +98,22 @@ def test_pick_then_put_back(world, make_agent):
 
 def test_failures_are_reported_not_raised(make_agent):
     s = Script(
-        {"tool_calls": [call("point", query="紫色茶壶"), call("hand_over", cid="c2"), call("fly", cid="c3"), call("pick", cid="c4", bogus="x")]},
+        {"tool_calls": [call("point", target="紫色茶壶"), call("place", cid="c2", where="user"), call("fly", cid="c3"), call("pick", cid="c4", bogus="x")]},
         {"content": "没找到紫色茶壶。"},
     )
     make_agent(s).handle("指一下紫色茶壶")
     results = tool_results(s)
     assert [r["ok"] for r in results] == [False] * 4
-    assert "没有" in results[0]["error"] and "unknown tool" in results[2]["error"] and "bad arguments" in results[3]["error"]
+    assert "没有" in results[0]["error"] and "手里没有" in results[1]["error"]
+    assert "unknown tool" in results[2]["error"] and "bad arguments" in results[3]["error"]
 
 
-def test_photo_saved(make_agent, tmp_path):
-    s = Script({"tool_calls": [call("photo", query="蓝色圆柱")]}, {"content": "拍好了。"})
-    make_agent(s).handle("给蓝色圆柱拍张照")
+def test_inspect_confirms_close_up(make_agent):
+    s = Script({"tool_calls": [call("inspect", target="蓝色圆柱")]}, {"content": "看清了。"})
+    agent = make_agent(s)
+    agent.handle("凑近看看蓝色圆柱")
     res = tool_results(s)[0]
-    assert res["ok"] and (tmp_path / "photos").exists() and res["saved"].endswith(".jpg")
+    assert res["ok"] and res["confirmed"] and res["name"] == "blue" and agent._scene[res["id"]].confirmed
 
 
 def test_step_limit(make_agent):
@@ -114,7 +130,7 @@ def test_memory_hook_errors_are_contained(make_agent):
     assert "alldayrec down" in tool_results(s)[0]["conversation_error"]
 
 
-def test_put_in_slot(world, make_agent):
+def test_place_in_slot(world, make_agent):
     from ddc import kinematics
 
     # Teach slot_1 as a pose 10 cm above the table at (0.20, -0.25).
@@ -123,7 +139,7 @@ def test_put_in_slot(world, make_agent):
     T = make_transform(top_down_rotation(0.0), (0.20, -0.25, 0.10)) @ invert(robot.T_FLANGE_TCP)
     q = kinematics.solve_ik(world.arm.fk, T, robot.READY_JOINTS)
     s = Script(
-        {"tool_calls": [call("pick", query="红色方块"), call("put_in_slot", cid="c2", slot="slot_9"), call("put_in_slot", cid="c3", slot="slot_1")]},
+        {"tool_calls": [call("pick", target="红色方块"), call("place", cid="c2", where="slot_9"), call("place", cid="c3", where="slot_1")]},
         {"content": "放好了。"},
     )
     agent = make_agent(s)
@@ -131,6 +147,7 @@ def test_put_in_slot(world, make_agent):
     agent.handle("把红色方块放进一号格")
     r = tool_results(s)
     assert r[0]["ok"] and not r[1]["ok"] and r[1]["slots"] == ["slot_1"] and r[2]["ok"]
+    assert r[0]["id"] not in agent._scene  # in the box, off the table
     world.settle(1.0)
     np.testing.assert_allclose(world.object_pose("red_block")[:2, 3], (0.20, -0.25), atol=0.02)
 
@@ -153,28 +170,102 @@ def test_estop_mid_pick_fails_the_tool_and_refuses_the_next(world, make_agent):
             world.arm.stop()
 
     world.add_step_hook(hook)
-    s = Script({"tool_calls": [call("pick", query="黄色方块"), call("hand_over", cid="c2")]}, {"content": "停下了。"})
+    s = Script({"tool_calls": [call("pick", target="黄色方块"), call("place", cid="c2", where="user")]}, {"content": "停下了。"})
     agent = make_agent(s)
     agent.handle("把黄色方块递给我")
     res = tool_results(s)
     assert res[0]["ok"] is False and res[1] == {"ok": False, "error": "机械臂已急停，需要先恢复"}
-    assert [k for k, _ in agent.timings] == ["llm", "pick", "hand_over", "llm"]
+    assert [k for k, _ in agent.timings] == ["llm", "pick", "place", "llm"]
 
 
-def test_find_result_is_json(make_agent):
-    s = Script({"tool_calls": [call("find", query="红色方块")]}, {"content": "在桌上。"})
+def test_look_query_filters_and_result_is_json(make_agent):
+    s = Script({"tool_calls": [call("look", query="红色方块")]}, {"content": "在桌上。"})
     make_agent(s).handle("红色方块在哪")
     (res,) = tool_results(s)  # the tool message was JSON-encoded, so numpy types did not leak
-    assert res["ok"] is True and res["reachable"] is True
+    assert res["ok"] and [o["name"] for o in res["objects"]] == ["red"] and res["objects"][0]["reachable"] is True
 
 
-def test_look_lists_objects_then_pick_by_id(world, make_agent):
-    s = Script({"tool_calls": [call("look")]}, {"tool_calls": [call("pick", cid="c2", query="B")]}, {"content": "拿起来了。"})
+def test_ids_stay_stable_across_looks_and_moves(world, make_agent):
+    s = Script(
+        {"tool_calls": [call("look")]},
+        {"tool_calls": [call("pick", cid="c2", target="B")]},
+        {"content": "拿起来了。"},
+        {"tool_calls": [call("place", cid="c3", where="我的右上角"), call("look", cid="c4")]},
+        {"content": "放好了。"},
+    )
     agent = make_agent(s)
     agent.handle("桌上有什么？把第二个拿起来")
     listed, picked = tool_results(s)
-    assert listed["ok"] and [o["id"] for o in listed["objects"]][:2] == ["A", "B"]
+    ids = {o["name"]: o["id"] for o in listed["objects"]}
+    assert sorted(ids.values()) == ["A", "B", "C", "D"]
     truth = {b: world.object_pose(b)[:2, 3] for b in ("red_block", "yellow_block", "green_block", "blue_cylinder")}
     for o in listed["objects"]:  # every listed object sits on a real block, within 1 cm
         assert min(np.linalg.norm(np.array(o["position_m"][:2]) - p) for p in truth.values()) < 0.01
-    assert picked == {"ok": True} and agent.skills.holding
+    assert picked == {"ok": True, "id": "B"} and agent.skills.holding
+    agent.handle("把它放到我的右上角")
+    assert "手里拿着：B" in s.requests[-2]["messages"][0]["content"]  # "它" resolves from the scene memory
+    placed, again = tool_results(s)
+    assert placed["ok"] and again["ok"]
+    assert {o["name"]: o["id"] for o in again["objects"]} == ids  # same ids, B at its new spot
+    b = next(o for o in again["objects"] if o["id"] == "B")
+    np.testing.assert_allclose(b["position_m"][:2], placed["position_m"][:2], atol=0.015)
+
+
+class Scored:
+    """ColorDetector with every score replaced: stands in for an unsure open-vocabulary detector."""
+
+    def __init__(self, score):
+        self.score = score
+
+    def detect(self, rgb, query):
+        return [replace(d, score=self.score) for d in ColorDetector().detect(rgb, query)]
+
+
+def test_confidence_gate(world, make_agent):
+    s = Script()
+    agent = make_agent(s)
+    agent.skills.detector = Scored(0.3)
+    a = agent.run_tool("look", {})["objects"][0]["id"]
+    q0 = world.arm.joint_angles().copy()
+    res = agent.run_tool("pick", {"target": a})
+    assert res["need_confirm"] and not res["ok"] and not agent.skills.holding
+    np.testing.assert_allclose(world.arm.joint_angles(), q0)  # did not move
+    assert agent.run_tool("inspect", {"target": a})["confirmed"] is False  # still unsure close up
+    assert agent.run_tool("pick", {"target": a})["need_confirm"]
+    agent.skills.detector.score = 0.9  # sharper close up
+    assert agent.run_tool("inspect", {"target": a})["confirmed"] is True
+    assert agent.run_tool("pick", {"target": a}) == {"ok": True, "id": a}
+    assert agent.run_tool("place", {"where": "back"})["ok"]
+    agent.skills.detector.score = 0.3
+    b = agent.run_tool("look", {})["objects"][1]["id"]
+    assert agent.run_tool("pick", {"target": b, "confirmed": True})["ok"]  # the user said it is that one
+
+
+def test_where_resolution(make_agent):
+    agent = make_agent(Script())
+    agent.run_tool("look", {})
+    scene = {k: v.located.position[:2].copy() for k, v in agent._scene.items()}
+    held, origin = "Z", np.array([0.3, 0.0, 0.04])
+
+    def where(w):
+        return agent._where(w, held, origin)
+
+    def clear(p):
+        return min(np.linalg.norm(p[:2] - q) for q in scene.values()) >= 0.06 - 1e-9
+
+    ws = agent.skills.ws
+    for w in ["user", "我这里", "右上", "我的右上角", "左下", "中间", "下", "0.3,0.0", "next_to:A", "back"]:
+        p = where(w)
+        r = np.hypot(p[0], p[1])
+        assert ws.r_min + 0.01 - 1e-9 <= r <= ws.r_max - 0.01 + 1e-9 and clear(p) and p[2] == 0.04, w
+    # Image right = base +y and image down = base +x (away from the arm, where people sit).
+    assert where("右上")[1] > 0.05 and where("右上")[0] < 0.25
+    assert where("左下")[1] < -0.05 and where("左下")[0] > 0.3
+    assert where("user")[0] > 0.33
+    np.testing.assert_allclose(where("右上")[:2], where("我的右上角")[:2])
+    assert 0.06 - 1e-9 <= np.linalg.norm(where("next_to:A")[:2] - scene["A"]) < 0.075
+    far = where("0.9, 0")  # out of reach: nearest reachable free point
+    assert np.hypot(far[0], far[1]) == pytest.approx(ws.r_max - 0.01, abs=0.006)
+    assert where("slot_9")["ok"] is False and where("天花板")["ok"] is False and where("next_to:Q")["ok"] is False
+    agent._scene.clear()
+    np.testing.assert_allclose(where("back")[:2], origin[:2], atol=0.003)
