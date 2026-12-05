@@ -29,7 +29,7 @@ SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，队友�
 - 涉及桌上物体时必须调用工具，不要凭空回答位置。
 - 不确定桌上有什么、或要从几样东西里挑时，先调用 look，再用清单里的编号（如 "A"）作为 target 调用 pick / point / inspect。编号跨轮不变，同一个物体一直是同一个编号。
 - "递给我""拿过来"= pick 后 place(where="user")，放在桌上靠近用户的一侧，不是空中松手。"放到我的右上角"之类 = place(where="我的右上")：带"我的/我这边/我面前"的是靠近用户那条区域里的方位；不带的（如"放到右上"）是整张桌面的方位。方位都按俯拍画面。"它"指下面场景记忆里手里拿着或最近操作的那个物体。
-- pick 返回 need_confirm 时不要硬抓：先 inspect 这个编号；inspect 确认了再 pick；还不确定就问用户是不是它，用户确认后再带 confirmed=true 调 pick。
+- pick 返回 need_confirm 时不要硬抓：先 inspect 这个编号；inspect 确认了再 pick；还不确定就问用户是不是它，等用户下一句确认后再带 confirmed=true 调 pick（同一轮里带了也无效）。
 - 一次只处理用户这句话要求的事；需要几步就依次调用几个工具。
 - 工具失败时如实告诉用户原因，不要编造成功。
 - 回复会被语音播报：一到两句中文，口语化，不要列表、不要 markdown、不要报坐标数字。"""
@@ -43,7 +43,7 @@ TOOLS = [
     ("look", "看一眼工作台，列出物体（编号、名称、score、位置、大小、够不够得着）。query 不填列出全部，填了只列匹配的。只看不动。",
      {"query": {"type": "string", "description": "可选：物体描述，如 红色方块"}}),
     ("pick", "抓起物体（宽度 8 厘米以内）。认得不确定时不动，返回 need_confirm。",
-     {"target": TARGET, "confirmed": {"type": "boolean", "description": "可选：用户已确认就是它时填 true"}}),
+     {"target": TARGET, "confirmed": {"type": "boolean", "description": "可选：上一轮问过用户、用户回答确认就是它时填 true"}}),
     ("place", ("把手里的东西放到桌上并松开，会自动挪到够得着、离别的物体至少 6 厘米的空位。where 写法：user（桌上靠近用户的一侧，递给用户用它）；"
      "我的右上/我的左下…（靠近用户那条区域里的九宫格方位，用户说\"我的…\"时原样带上\"我的\"）；左上/上/右上/左/中/右/左下/下/右下（整张桌面的九宫格方位）；方位都按俯拍画面；back（放回抓起的位置）；slot_N（工具盒格位，可用格位见 recall 的 slots）；"
      "next_to:编号（放到某物体旁边）；x,y（基座坐标，米）。"), {"where": "放置位置，写法见说明"}),
@@ -77,6 +77,7 @@ GRID = {"左上": (-1, -1), "上": (0, -1), "右上": (1, -1), "左": (-1, 0), "
 # user zone, a strip along the image bottom edge; plain X is X on the whole-table grid.
 USER_ZONE_M = 0.08  # user-zone centre: this far image-down of the table grid centre
 USER_ROW_M = 0.035  # row pitch inside the (shallow) user zone; columns keep GRID_STEP_M
+ID = re.compile(r"[A-Z]\d*")  # a scene id as look() hands them out (see _letter)
 USER_WORDS = ("user", "me", "我", "我的", "我这里", "我这边", "我面前", "给我")
 
 
@@ -93,6 +94,7 @@ class Seen:
     located: Located
     detection: Detection | None = None  # for the console overlay
     confirmed: bool = False  # inspect() saw it again close up
+    asked_turn: int | None = None  # handle() turn in which pick first answered need_confirm for it
 
 
 def tool_schemas(tools=TOOLS) -> list[dict]:
@@ -163,6 +165,7 @@ class Agent:
     readonly: bool = False  # arm is read-only: offer only READONLY_TOOL_NAMES
     _scene: dict[str, Seen] = field(default_factory=dict)  # scene memory: stable id -> object
     _ids_used: int = 0
+    _turn: int = 0  # handle() calls so far: confirmed=true counts only after the user has spoken again
     _full_look: bool = False  # the scene memory holds a look at everything, not only queried objects
     _last: str | None = None  # id of the object most recently picked or placed ("它")
 
@@ -172,6 +175,7 @@ class Agent:
 
     def handle(self, utterance: str) -> str:
         """Reply to speak; "" when overhearing and the utterance was not for us."""
+        self._turn += 1
         system = SYSTEM + (OVERHEAR if self.overhear else "")
         tools = TOOLS
         if self.drawers:
@@ -265,11 +269,12 @@ class Agent:
             xy = r.located.position[:2]
             k = min(free, key=lambda k: np.linalg.norm(free[k].located.position[:2] - xy), default=None)
             if k is None or np.linalg.norm(free[k].located.position[:2] - xy) > SAME_OBJECT_M:
-                k, confirmed = _letter(self._ids_used), False
+                k, confirmed, asked = _letter(self._ids_used), False, None
                 self._ids_used += 1
             else:
-                confirmed = free.pop(k).confirmed
-            new[k] = Seen(r.detection.label, float(r.detection.score), r.located, r.detection, confirmed)
+                old = free.pop(k)
+                confirmed, asked = old.confirmed, old.asked_turn
+            new[k] = Seen(r.detection.label, float(r.detection.score), r.located, r.detection, confirmed, asked)
         if replace:
             self._scene = {k: v for k, v in self._scene.items() if k == held}
             self._full_look = True
@@ -280,11 +285,17 @@ class Agent:
         k = target.strip().upper()
         if k in self._scene:
             return k, self._scene[k]
+        if ID.fullmatch(k):  # a stale id: searching the text "C" would grab whatever the detector likes
+            return None
         res = self.skills.find(target, park=not self.readonly)
         if res is None:
             return None
         (k,) = self._remember([res])
         return k, self._scene[k]
+
+    @staticmethod
+    def _missing(target: str) -> str:
+        return f"不认识编号 {target}，先 look" if ID.fullmatch(target.strip().upper()) else "没有在桌面上找到"
 
     def _t_look(self, query: str = "") -> dict:
         query = query.strip()
@@ -310,7 +321,7 @@ class Agent:
         hit = self._find(target)
         if hit is None:
             self._record("point", target, False)
-            return {"ok": False, "error": "没有在桌面上找到"}
+            return {"ok": False, "error": self._missing(target)}
         loc = hit[1].located
         ok = self.m.move_to(np.array([*loc.position[:2], loc.top_z + self.skills.ws.hover_clearance]))
         self._record("point", target, ok, loc.position)
@@ -320,7 +331,7 @@ class Agent:
         hit = self._find(target)
         if hit is None:
             self._record("inspect", target, False)
-            return {"ok": False, "error": "没有在桌面上找到"}
+            return {"ok": False, "error": self._missing(target)}
         k, seen = hit
         if self.skills.wrist is None:
             return {"ok": False, "error": "没有腕部相机"}
@@ -356,13 +367,18 @@ class Agent:
         hit = self._find(target)
         if hit is None:
             self._record("pick", target, False)
-            return {"ok": False, "error": "没有在桌面上找到"}
+            return {"ok": False, "error": self._missing(target)}
         k, seen = hit
         loc = seen.located
-        if seen.score < CONFIDENT and not seen.confirmed and str(confirmed).lower() != "true":
+        # The model fills confirmed=true itself: it counts only if we asked in an earlier turn, i.e. the user has answered.
+        user_said = str(confirmed).lower() == "true" and seen.asked_turn is not None and seen.asked_turn < self._turn
+        if seen.score < CONFIDENT and not seen.confirmed and not user_said:
             self._record("pick", target, False, loc.position)
+            if seen.asked_turn is None:
+                seen.asked_turn = self._turn
             return {"ok": False, "need_confirm": True, "id": k, "name": seen.label, "score": round(seen.score, 2),
-                    "reason": f"识别置信度 {seen.score:.2f} 低于 {CONFIDENT}：先 inspect 凑近确认，还不确定就问用户，用户确认后再带 confirmed=true 调 pick"}
+                    "reason": f"识别置信度 {seen.score:.2f} 低于 {CONFIDENT}：先 inspect 凑近确认；还不确定就问用户，"
+                              "等用户下一句确认后再带 confirmed=true 调 pick（同一轮里带 confirmed=true 无效）"}
         ok = self.m.grasp(loc.position, loc.width, loc.grasp_yaw)
         self._record("pick", target, ok, loc.position)
         if ok:
@@ -421,7 +437,7 @@ class Agent:
             if ref is None:
                 return {"ok": False, "error": f"不认识 {where}，先 look 拿编号"}
             xy = ref.located.position[:2]
-        elif (m := re.fullmatch(r"(我的|我这[边里]的?|我面前的?)?([左右]?[上下]?|中)[角边方侧面间央]*", where)) and m.group(2):
+        elif (m := re.fullmatch(r"(我(?:的|这[边里]的?|面前的?)?)?([左右]?[上下]?|中)[角边方侧面间央]*", where)) and m.group(2):
             xy = self._grid(GRID[m.group(2)], user=bool(m.group(1)))
         else:
             try:

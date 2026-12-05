@@ -246,9 +246,35 @@ def test_confidence_gate(world, make_agent):
     assert agent.run_tool("inspect", {"target": a})["confirmed"] is True
     assert agent.run_tool("pick", {"target": a}) == {"ok": True, "id": a}
     assert agent.run_tool("place", {"where": "back"})["ok"]
-    agent.skills.detector.score = 0.3
-    b = agent.run_tool("look", {})["objects"][1]["id"]
-    assert agent.run_tool("pick", {"target": b, "confirmed": True})["ok"]  # the user said it is that one
+
+
+def test_confirmed_true_counts_only_after_the_user_answered(world, make_agent):
+    s = Script()
+    agent = make_agent(s)
+    agent.skills.detector = Scored(0.3)
+    a = agent.run_tool("look", {})["objects"][0]["id"]
+    q0 = world.arm.joint_angles().copy()
+    s.queue += [
+        # The model tries to wave its own gate through in the same turn.
+        {"tool_calls": [call("pick", target=a), call("pick", cid="c2", target=a, confirmed=True)]},
+        {"content": f"是 {a} 这个吗？"},
+        {"tool_calls": [call("pick", cid="c3", target=a, confirmed=True)]},
+        {"content": "拿起来了。"},
+    ]
+    agent.handle(f"把 {a} 拿起来")
+    first, same_turn = tool_results(s)
+    assert first["need_confirm"] and same_turn["need_confirm"] and not same_turn["ok"]
+    np.testing.assert_allclose(world.arm.joint_angles(), q0)  # did not move
+    agent.handle("对，就是它")
+    assert tool_results(s) == [{"ok": True, "id": a}] and agent.skills.holding
+
+
+def test_stale_id_is_not_searched_as_text(make_agent):
+    agent = make_agent(Script())
+    agent.run_tool("look", {})
+    agent.skills.find = lambda *a, **kw: pytest.fail("searched the detector for an id")
+    for name in ("pick", "point", "inspect"):
+        assert agent.run_tool(name, {"target": "Q"}) == {"ok": False, "error": "不认识编号 Q，先 look"}
 
 
 def test_where_resolution(make_agent):
@@ -272,11 +298,13 @@ def test_where_resolution(make_agent):
     assert where("右上")[1] > 0.05 and where("右上")[0] < 0.25
     assert where("左下")[1] < -0.05 and where("左下")[0] > 0.3
     # "我的X" stays in the user zone (image bottom strip, x > 0.3); plain X spans the whole table.
-    for w in ["user", "我的", "我面前", "我的右上角", "我的右上", "我的左上", "我的左下", "我这边的右下"]:
+    for w in ["user", "我的", "我面前", "我的右上角", "我的右上", "我的左上", "我的左下", "我这边的右下", "我右下角", "我这边的右上", "我面前的左边"]:
         assert where(w)[0] > 0.3, w
     assert where("我的右上")[1] > where("我的左上")[1] + 0.1  # image-right of it
     assert where("我的右上")[0] < where("我的右下")[0]  # image-up of 我的右下, still in the zone
-    np.testing.assert_allclose(where("我的右上角")[:2], where("我的右上")[:2])
+    for same in ("我的右上角", "我右上角", "我这边的右上", "我面前的右上"):
+        np.testing.assert_allclose(where(same)[:2], where("我的右上")[:2])
+    np.testing.assert_allclose(where("我面前的左边")[:2], where("我的左")[:2])
     assert where("右上")[0] < 0.25  # the whole-table upper right, far from the user
     assert 0.06 - 1e-9 <= np.linalg.norm(where("next_to:A")[:2] - scene["A"]) < 0.075
     far = where("0.9, 0")  # out of reach: nearest reachable free point
