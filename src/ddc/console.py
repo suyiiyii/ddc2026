@@ -227,7 +227,7 @@ main{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:14px;pad
 form{display:flex;gap:8px;margin-top:10px}input{flex:1;font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);min-width:0}
 #send{background:var(--accent);color:#fff}#objs{font-size:13px;color:var(--mute);margin-top:8px}
 </style></head><body>
-<header><h1>有求臂应 · 控制台</h1><span id="status">连接中…</span><button id="resume">恢复</button><button id="estop">急停</button></header>
+<header><h1>有求臂应 · 控制台</h1><span id="status">连接中…</span><span id="ronote" class="bad" hidden>只读：本页不能停机械臂，真机急停请用硬件急停按钮或队友控制端</span><button id="resume">恢复</button><button id="estop">急停</button></header>
 <main>
 <section class="card"><div class="cams"><div><p id="overhead-label">俯拍</p><img id="overhead" alt="俯拍画面"></div><div><p>腕部</p><img id="wrist" alt="腕部画面"></div></div>
 <div class="det" hidden><p>最近一次识别（框上是 look 编号和置信度）</p><img id="detect" alt="识别结果"></div>
@@ -253,7 +253,8 @@ async function poll(){try{const ev=await (await fetch(q('/api/events?after='+aft
  if(Array.isArray(ev))for(const e of ev){show(e);after=e.seq}
  const s=await (await fetch(q('/api/state'),{headers:H})).json();
  document.getElementById('status').textContent=(s.readonly?'只读 · ':'')+(!s.ready?'启动中…':s.halted?'已急停':s.busy?'执行中…':'空闲'+(s.holding?' · 手里有东西':''));
- if(s.readonly)document.getElementById('overhead-label').textContent='腕部相机（实时，只读模式下当桌面相机用）';
+ if(s.readonly){document.getElementById('overhead-label').textContent='腕部相机（实时，只读模式下当桌面相机用）';
+  for(const id of ['estop','resume'])document.getElementById(id).hidden=true;document.getElementById('ronote').hidden=false}
  document.getElementById('objs').textContent=s.objects&&s.objects.length?'物品清单：'+s.objects.map(o=>o.id+' '+o.position_m.join(',')).join('　'):'';
  for(const n of ['overhead','wrist','detect'])document.getElementById(n).src=q('/api/frame/'+n+'.jpg?'+Date.now());
 }catch(e){document.getElementById('status').textContent='连接断开'}}

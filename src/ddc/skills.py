@@ -73,7 +73,6 @@ class Skills:
         """
         frame = self._overhead_frame(park)
         T = self._T_overhead()
-        self.last_view = (frame, [])
         for det in self.detector.detect(frame.rgb, query):
             loc = locate(det, frame, T)
             if loc is not None:

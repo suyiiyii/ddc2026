@@ -218,7 +218,7 @@ class Agent:
         return None if res is None else res.located
 
     def _t_look(self) -> dict:
-        found = self.skills.scan()
+        found = self.skills.scan(park=not self.readonly)  # read-only: never try to move
         self._scene = {chr(ord("A") + i): r.located for i, r in enumerate(found[:26])}
         self._record("look", f"{len(self._scene)} 个物体", True)
         objects = [
@@ -236,7 +236,7 @@ class Agent:
 
     def _t_find(self, query: str) -> dict:
         loc = self._scene.get(query.strip().upper())  # an id from the last look()
-        res = None if loc else self.skills.find(query)
+        res = None if loc else self.skills.find(query, park=not self.readonly)
         loc = loc or (res and res.located)
         self._record("find", query, loc is not None, loc)
         if loc is None:
