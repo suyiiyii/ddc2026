@@ -40,7 +40,7 @@ FREE_TOL_M = 0.004  # a finger landing spot is free if nothing there is above th
 MAX_TAPER = 1.0  # width change per metre sideways across the finger pad: more = the faces slope, it squirts out (a box corner)
 COVER_POINTS = 15  # this many 3 mm cells of another object above an object's top, within its outline (see covered_by)
 MAX_CHECKS = 12  # feasibility checks per plan (an infeasible one costs ~0.2 s)
-REGRASP_MARGIN = 0.02  # a placed object must stay re-graspable this far off its spot, radially
+REGRASP_MARGIN = 0.02  # a placed object must stay re-graspable this far off its spot, radially (by the arm's reach, not the ring)
 PLACE_CLEAR_M = 0.01  # a placed object (and the fingers around it) keeps this far from everything else
 
 REASONS = {
@@ -269,12 +269,12 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
     fingers = np.mgrid[-half_open : half_open + 1e-9 : 0.004, -FINGER_W / 2 : FINGER_W / 2 + 1e-9 : 0.004].reshape(2, -1).T  # (along, across) the closing direction
     spots = np.asarray(spots, float)
     r = np.hypot(spots[:, 0], spots[:, 1])
-    ok = (r >= ws.r_min + REGRASP_MARGIN) & (r <= ws.r_max - REGRASP_MARGIN) & (spots[:, 0] >= ws.min_x + REGRASP_MARGIN)
+    ok = (r >= ws.r_min) & (r <= ws.r_max) & (spots[:, 0] >= ws.min_x)
     if tree is not None:
         ok &= tree.query(spots)[0] >= PLACE_CLEAR_M  # the grip point itself sits on the object: nothing there
     if not ok.any():  # say why for the best spot (an exact x,y is the only one)
-        ring = len(spots) and ws.r_min + REGRASP_MARGIN <= r[0] <= ws.r_max - REGRASP_MARGIN and spots[0, 0] >= ws.min_x + REGRASP_MARGIN
-        return Failure("no_spot", {"why": "occupied"}) if ring or not len(spots) else Failure("out_of_reach", {"r_m": round(float(r[0]), 3)})
+        inside = not len(spots) or ws.contains_xy(spots[0])
+        return Failure("no_spot", {"why": "occupied"}) if inside else Failure("out_of_reach", {"r_m": round(float(r[0]), 3)})
     def clear(xy, t: float) -> bool:
         """At gripper yaw t the object is off everything else, and the fingers' sweep (letting go now,
         gripping it again later) off everything taller than the fingertips."""
@@ -301,7 +301,7 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
         if not clear(xy, ap.yaw):
             continue
         u = xy / np.hypot(*xy)
-        again = [feas.top_down(xy + s * REGRASP_MARGIN * u, grip_z, ap.yaw) for s in (0, -1, 1)]
+        again = [feas.top_down(xy + s * REGRASP_MARGIN * u, grip_z, ap.yaw, ring=s == 0) for s in (0, -1, 1)]
         if bad := next((x for x in again if isinstance(x, Infeasible)), None):
             last = bad
             continue

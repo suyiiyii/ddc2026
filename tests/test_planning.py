@@ -112,14 +112,14 @@ def test_crowded_fingers_have_nowhere_to_land(feas):
 
 
 def test_placed_object_can_be_picked_up_again(feas):
-    """The spots near the reach edge are skipped: the chosen one is re-graspable 2 cm either way."""
+    """A spot is taken only if the arm can grip there again 2 cm either way (perception error); the
+    arm's reach decides that, not the 0.42 m ring. Where the arm cannot reach down, the spot is refused."""
     shape = box(0, 0, 0.06, 0.03)[:, :2]
-    spots = np.array([[0.415, 0.0], [0.405, 0.0], [0.39, 0.0], [0.38, 0.0]])
-    xy, ap = plan_place(spots, 0.02, 0.0, shape, 0.0, 0.03, {}, feas)
-    r = np.hypot(*xy)
-    assert r <= feas.ws.r_max - REGRASP_MARGIN
+    xy, ap = plan_place(np.array([[0.415, 0.0]]), 0.02, 0.0, shape, 0.0, 0.03, {}, feas)
     for s in (-1, 0, 1):
-        assert isinstance(feas.top_down(xy + s * REGRASP_MARGIN * xy / r, grasp_heights(0.02)[0], ap.yaw), Approach)
+        assert isinstance(feas.top_down(xy + s * REGRASP_MARGIN * xy / np.hypot(*xy), grasp_heights(0.02)[0], ap.yaw, ring=s == 0), Approach)
+    tall = plan_place(np.array([[0.415, 0.0], [0.30, 0.0]]), 0.15, 0.0, shape, 0.0, 0.03, {}, feas)  # a 15 cm tall top at the edge
+    assert isinstance(tall, tuple) and np.allclose(tall[0], (0.30, 0.0))
 
 
 def test_place_keeps_the_footprint_and_fingers_off_others(feas):

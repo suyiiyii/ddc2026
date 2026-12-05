@@ -74,18 +74,19 @@ class Feasibility:
         a = np.arctan2(xy[1], xy[0])
         return sorted((wrap(yaw), wrap(yaw + np.pi)), key=lambda t: abs(wrap(a - t - np.pi / 2)))
 
-    def top_down(self, xy, z_low: float, yaw: float, z_high: float | None = None) -> Approach | Infeasible:
+    def top_down(self, xy, z_low: float, yaw: float, z_high: float | None = None, ring: bool = True) -> Approach | Infeasible:
         """Check the straight vertical TCP line over ``xy`` from ``z_high`` (default transit height)
-        down to ``z_low`` at yaw θ, then θ+π; the first that works, else why not."""
+        down to ``z_low`` at yaw θ, then θ+π; the first that works, else why not. ``ring=False``: the
+        arm alone decides, not the workspace ring (a margin check just past the ring's edge)."""
         z_high = max(self.ws.transit_z, z_low) if z_high is None else max(z_high, z_low)
-        key = (round(float(xy[0]), 4), round(float(xy[1]), 4), round(z_low, 4), round(z_high, 4), round(wrap(yaw) % np.pi, 3))
+        key = (round(float(xy[0]), 4), round(float(xy[1]), 4), round(z_low, 4), round(z_high, 4), round(wrap(yaw) % np.pi, 3), ring)
         if key not in self._cache:
-            self._cache[key] = self._top_down(np.asarray(xy[:2], float), z_low, z_high, yaw)
+            self._cache[key] = self._top_down(np.asarray(xy[:2], float), z_low, z_high, yaw, ring)
         return self._cache[key]
 
-    def _top_down(self, xy, z_low, z_high, yaw) -> Approach | Infeasible:
+    def _top_down(self, xy, z_low, z_high, yaw, ring) -> Approach | Infeasible:
         r = float(np.hypot(*xy))
-        if not self.ws.contains_xy(xy):
+        if ring and not self.ws.contains_xy(xy):
             return Infeasible("out_of_reach", r, z_low)
         if z_low < self.ws.min_z:
             return Infeasible("too_low", r, z_low)

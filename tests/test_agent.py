@@ -105,8 +105,7 @@ def test_pick_then_place_back(world, make_agent):
     make_agent(s).handle("拿起绿色的再放回去")
     assert [r["ok"] for r in tool_results(s)] == [True, True]
     world.settle(0.5)
-    # It came from r = 0.40: back is the nearest spot that stays re-graspable (2 cm inside the 0.42 m ring).
-    np.testing.assert_allclose(world.object_pose("green_block")[:2, 3], p0[:2], atol=0.02)
+    np.testing.assert_allclose(world.object_pose("green_block")[:2, 3], p0[:2], atol=0.01)
 
 
 def test_failures_are_reported_not_raised(make_agent):
@@ -301,7 +300,7 @@ def test_where_resolution(make_agent):
     for w in ["user", "我这里", "右上", "我的右上角", "我的左上", "我这边的左下", "左下", "中间", "下", "0.3,0.0", "next_to:A", "back"]:
         p = where(w)
         r = np.hypot(p[0], p[1])
-        assert ws.r_min + 0.02 - 1e-9 <= r <= ws.r_max - 0.02 + 1e-9 and p[2] == 0.04, w  # re-graspable margin
+        assert ws.r_min - 1e-9 <= r <= ws.r_max + 1e-9 and p[2] == 0.04, w
         assert np.linalg.norm(others - p[:2], axis=1).min() >= 0.01, w  # off every other object's outline
     # Image right = base +y and image down = base +x (away from the arm, where people sit).
     assert where("右上")[1] > 0.05 and where("右上")[0] < 0.25
