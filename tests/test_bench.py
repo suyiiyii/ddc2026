@@ -126,10 +126,11 @@ def test_matrix_retries_rate_limited_jobs(tmp_path, monkeypatch):
         calls.append(1)
         return 0
 
+    (tmp_path / "runs" / "a" / "s-0.429-0").mkdir(parents=True)  # left by an earlier matrix: pick the next suffix
     monkeypatch.setattr(m, "run_once", fake)
     monkeypatch.setattr(m.time, "sleep", lambda s: None)
     assert m.run(job, 1) == 0 and len(calls) == 2
-    assert (tmp_path / "runs" / "a" / "s-0.429-0" / "r0").exists() and not m.rate_limited(job["runs"])
+    assert (tmp_path / "runs" / "a" / "s-0.429-1" / "r0").exists() and not m.rate_limited(job["runs"])
     assert m.category("HTTPError: HTTP Error 429: Too Many Requests") == "限流"
 
 

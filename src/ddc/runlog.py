@@ -28,7 +28,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .vlm import Transport, _http_post
+from .vlm import Transport, _http_post_once, retrying
 
 RUNS_DIR = Path(os.environ.get("DDC_RUNS_DIR", "runs"))  # relative to where you start it, the repo root as in README
 MOTION_TOOLS = frozenset({"pick", "place", "point", "inspect", "go_home", "open_drawer", "close_drawer", "settle"})
@@ -112,13 +112,14 @@ class RunLog:
         return s
 
     # -- model calls -----------------------------------------------------------------------------
-    def transport(self, purpose: str, inner: Transport = _http_post) -> Transport:
-        """A transport for ``LLM`` / ``VLMDetector`` that logs every call to llm.jsonl."""
+    def transport(self, purpose: str, inner: Transport = _http_post_once) -> Transport:
+        """A transport for ``LLM`` / ``VLMDetector`` that logs every call to llm.jsonl, retrying 429 / 5xx
+        (``vlm.retrying``; each retry logged under ``retries``)."""
 
         def post(url: str, headers: dict, body: dict, timeout: float) -> dict:
-            uid, t0, resp, err = _utterance.get(), time.monotonic(), None, None
+            uid, t0, resp, err, retries = _utterance.get(), time.monotonic(), None, None, []
             try:
-                resp = inner(url, headers, body, timeout)
+                resp = retrying(inner, lambda code, wait: retries.append({"status": code, "wait_s": round(wait, 2)}))(url, headers, body, timeout)
                 return resp
             except Exception as e:
                 err = f"{type(e).__name__}: {e}"
@@ -136,7 +137,7 @@ class RunLog:
                     "ts": time.time(), "utterance_id": uid, "purpose": purpose, "model": body.get("model"),
                     "seconds": round(dt, 3), "request": self._strip(body.get("messages", []), purpose),
                     "tools": [t["function"]["name"] for t in body.get("tools", [])], "response": msg,
-                    "usage": (resp or {}).get("usage") if isinstance(resp, dict) else None, "error": err})
+                    "usage": (resp or {}).get("usage") if isinstance(resp, dict) else None, "error": err, "retries": retries})
 
         return post
 

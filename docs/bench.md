@@ -80,9 +80,22 @@ python scripts/bench_matrix.py bench/matrix/models.json --out bench/results/matr
 python scripts/bench_matrix.py --report bench/results/matrix-<时间>                  # 只重算排名（中途杀掉的也行）
 ```
 
-- 配置：`{"repeat": 2, "jobs": 8, "scenarios": [...]（缺省全部）, "env": {公共变量}, "schemes": {"名字": {"env": {...}, "needs": ["DDC_FAST"], "note": "..."}}}`。`needs` 里的变量 `src/ddc` 还没读的方案自动跳过——G1 / GN / R1 的开关先写在 `bench/matrix/schemes.json` 占位，合并后直接能跑（GN、R1 的变量名合并时按实际改）。
+- 配置：`{"repeat": 2, "jobs": 8, "scenarios": [...]（缺省全部）, "env": {公共变量}, "schemes": {"名字": {"env": {...}, "needs": ["DDC_FAST"], "note": "..."}}}`。`needs` 里的变量 `src/ddc` 还没读的方案自动跳过——`bench/matrix/schemes.json` 里有 G1 `DDC_FAST`、R1 `DDC_CLOSEUP` / `DDC_OVERVIEW`、GN `DDC_GRASP_NET`（占位，取值按 GN 合并时的实际改）；组合方案在一个 `env` 里写多个变量。
 - 排名：总成功率高的在前，同分比每句平均耗时。表里另有各标签成功率、平均对话轮数、模型调用（次数 / 千 token / 出错数，数自每个 run 的 `llm.jsonl`，含后台命名）和失败原因分布（没放到位 / 乱动 / 没说原因 / 手里有东西 / 没回 park / 异常 / 其他），下面再附「方案 × 场景」成功表。
+- 网关限流：一个任务的 `llm.jsonl` 里只要有 429（后台命名也算），结果作废、60 / 120 / 180 s 后重跑，最多 3 次；被限流的那次 run 目录改名 `<场景>-<次>.429-<n>` 留着（调用量照算）。实测三台机器合计 6 个并发就开始 429，并发总数别超过 5。
+- 乱桌布局：`ddc.bench` 一律用仓库里 `assets/sim/real/clutter/seed_<n>.json` 的摆放（缓存键是生成位姿的 repr，x86 上浮点尾数不同就对不上，会在本机重新落定——seed 7 有物体差 11 cm——还改写文件）。只影响评测，应用代码看不到。
 - 每个任务的线程数限到 `min(4, 核数 / 并行度)`（`OMP_NUM_THREADS`、`LP_NUM_THREADS` 等：llvmpipe 默认每核一个线程，并行十个仿真曾把 dev54 压到负载 270）；单个任务超过 40 分钟算失败。
+
+### 跑在哪
+
+| 机器 | 渲染 | 一帧（overhead 1280×720） | YOLOE | 并行 | 备注 |
+|---|---|---|---|---|---|
+| MBA（参照） | CGL | 145 ms | 90 ms | — | 已饱和，只做轻活 |
+| dev54（48 核，无 GPU） | EGL / llvmpipe | 217–281 ms | 520–560 ms | 2 | 每进程峰值约 3 GB（4 个渲染上下文各存一份网格 / 贴图），守 8 GB 只能 2 |
+| 7840h（Radeon 780M） | EGL 硬件 | 24 ms | 102 ms | 3–4 | 最快；装在 `~/code/ddc-bench/` |
+| sumini-m4（M4） | CGL（SSH 会话里直接能用） | 21 ms | 42 ms | 2 | 装在 `~/code/ddc-bench/` |
+
+单场景 `clutter-2`（3 句）在 dev54 单跑 183 s（含约 40 s 起场景和首轮命名；句子 40 / 26 / 59 s），MBA 基线（12-05，分割渲染快层）三句 81 / 46 / 40 s：dev54 不比 MBA 慢。
 
 ### 在 dev54 上跑
 

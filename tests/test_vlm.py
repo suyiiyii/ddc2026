@@ -114,3 +114,46 @@ def test_norm1000_boxes_map_to_image_pixels():
     det = VLMDetector("http://x.invalid/v1", "k", "m", coords="norm1000", transport=lambda *a: {"choices": [{"message": {"content": reply}}]})
     (d,) = det.detect(np.zeros((720, 1280, 3), np.uint8), "red")
     assert d.bbox == (640, 180, 768, 360)
+
+
+def test_transport_retries_rate_limits_and_logs_them(tmp_path):
+    import io
+    import json as _json
+    import urllib.error
+
+    from ddc import vlm
+    from ddc.runlog import RunLog
+
+    def err(code, retry_after=None):
+        hdrs = {"Retry-After": retry_after} if retry_after else {}
+        return urllib.error.HTTPError("http://x", code, "busy", hdrs, io.BytesIO(b""))
+
+    def scripted(*outcomes):
+        it = iter(outcomes)
+
+        def post(url, headers, body, timeout):
+            o = next(it)
+            if isinstance(o, Exception):
+                raise o
+            return o
+        return post
+
+    waits = []
+    ok = {"choices": [{"message": {"content": "好"}}]}
+    post = vlm.retrying(scripted(err(429), err(503, "2"), ok), sleep=waits.append)
+    assert post("u", {}, {}, 1) == ok
+    assert 0.25 <= waits[0] <= 0.75 and waits[1] == 2.0  # jittered backoff, then Retry-After honoured
+
+    with pytest.raises(urllib.error.HTTPError):  # a client error is not retried
+        vlm.retrying(scripted(err(400), ok), sleep=waits.append)("u", {}, {}, 1)
+    with pytest.raises(urllib.error.HTTPError):  # past the waiting budget the 429 goes up
+        vlm.retrying(scripted(err(429, "50"), err(429, "50"), ok), sleep=lambda s: None, budget_s=60)("u", {}, {}, 1)
+
+    rl = RunLog(tmp_path)
+    vlm_time_sleep, vlm.time.sleep = vlm.time.sleep, lambda s: None
+    try:
+        assert rl.transport("agent", scripted(err(429, "1"), ok))("u", {}, {"model": "m"}, 1) == ok
+    finally:
+        vlm.time.sleep = vlm_time_sleep
+    [e] = [_json.loads(line) for line in (tmp_path / "llm.jsonl").read_text().splitlines()]
+    assert e["retries"] == [{"status": 429, "wait_s": 1.0}] and e["error"] is None

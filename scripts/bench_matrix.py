@@ -32,7 +32,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from ddc import bench  # noqa: E402
 
 JOB_TIMEOUT_S = 40 * 60
-RATE_LIMIT_RETRIES = 3  # a run that hit the gateway's 429 anywhere (naming runs in the background too) says nothing about the scheme
+RATE_LIMIT_RETRIES = 3  # a run where a 429 got through the transport's own retries (naming too) says nothing about the scheme
 # failure text (bench.judge / score) -> category, first match wins
 CATEGORIES = [("没放到位", r"不在 |没放回|超过 |没排成|太挤|不到 .* m"), ("乱动", r"动了不该动"), ("没说原因", r"回复没说原因"),
               ("手里有东西", r"手里还拿着"), ("没回 park", r"没回 park"), ("限流", r"429|Too Many Requests"), ("异常", r"Error|Exception|Timeout|超时")]
@@ -77,7 +77,8 @@ def run(job: dict, threads: int) -> int:
         if rc != 0 or not rate_limited(job["runs"]) or attempt == RATE_LIMIT_RETRIES:
             return rc
         job["out"].unlink()
-        job["runs"].rename(job["runs"].with_name(f"{job['runs'].name}.429-{attempt}"))
+        n = next(i for i in range(1000) if not job["runs"].with_name(f"{job['runs'].name}.429-{i}").exists())
+        job["runs"].rename(job["runs"].with_name(f"{job['runs'].name}.429-{n}"))
         print(f"  {job['scheme']} / {job['scenario']}#{job['rep']}: 429，{60 * (attempt + 1)} s 后重跑", flush=True)
         time.sleep(60 * (attempt + 1))
     return rc

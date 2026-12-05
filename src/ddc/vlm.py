@@ -12,7 +12,10 @@ from __future__ import annotations
 import base64
 import json
 import os
+import random
 import re
+import time
+import urllib.error
 import urllib.request
 from collections.abc import Callable
 
@@ -47,10 +50,44 @@ Pick only objects that really are what the user asks for; if none is, output [].
 Transport = Callable[[str, dict, dict, float], dict]
 
 
-def _http_post(url: str, headers: dict, body: dict, timeout: float) -> dict:
+RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+RETRY_BUDGET_S = 60.0  # total waiting per call; then the gateway's error goes up as before
+
+
+def _http_post_once(url: str, headers: dict, body: dict, timeout: float) -> dict:
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.load(resp)
+
+
+def retrying(inner: Transport, on_retry: Callable[[int, float], None] | None = None, budget_s: float = RETRY_BUDGET_S,
+             sleep: Callable[[float], None] = time.sleep) -> Transport:
+    """``inner`` retried on 429 / 5xx (the shared gateway rate-limits): Retry-After when given, else exponential
+    backoff 0.5, 1, 2 ... 8 s with +-50 % jitter, until ``budget_s`` of waiting is spent."""
+
+    def post(url: str, headers: dict, body: dict, timeout: float) -> dict:
+        waited, attempt = 0.0, 0
+        while True:
+            try:
+                return inner(url, headers, body, timeout)
+            except urllib.error.HTTPError as e:
+                if e.code not in RETRY_STATUS:
+                    raise
+                try:
+                    wait = float(e.headers.get("Retry-After"))
+                except (AttributeError, TypeError, ValueError):
+                    wait = min(8.0, 0.5 * 2**attempt) * random.uniform(0.5, 1.5)
+                if waited + wait > budget_s:
+                    raise
+                if on_retry is not None:
+                    on_retry(e.code, wait)
+                sleep(wait)
+                waited, attempt = waited + wait, attempt + 1
+
+    return post
+
+
+_http_post = retrying(_http_post_once)
 
 
 class VLMError(RuntimeError):
