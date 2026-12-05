@@ -115,8 +115,8 @@ def score(scene, pose_name, layer, frame, T, clean, T_true, gt, old, segs, raw, 
     return row
 
 
-STABILITY_POSES = [READY_JOINTS, np.array([0.5, 1.2, -1.0, 0.0, 1.0, 0.0]), np.array([-0.5, 1.4, -0.9, 0.0, 1.0, 0.0]),
-                   np.array([0.0, 1.6, -0.8, 0.0, 0.9, 0.0])]  # over the bench, left, right, far
+# ready, then swung left and right at ready height (TCP 0.15 m up): over the bench without knocking the clutter piles
+STABILITY_POSES = [READY_JOINTS, np.r_[0.6, READY_JOINTS[1:]], np.r_[-0.6, READY_JOINTS[1:]]]
 
 
 def stability(scene: str, seed: int | None, det: YoloeDetector) -> list[dict]:
@@ -133,7 +133,10 @@ def stability(scene: str, seed: int | None, det: YoloeDetector) -> list[dict]:
         truth = {n: s.located.position for n, m in zip(names, gt_masks)
                  if m.sum() >= 50 and (s := segment_of(cam.read(), cam.true_pose(), m, with_crop=False)) is not None}
         fps = layers(rig, cam, T, det)
-        start = {k: fp.step() and set(fp.world.tracks) for k, fp in fps.items()}
+        start = {}
+        for k, fp in fps.items():
+            fp.step()
+            start[k] = set(fp.world.tracks)
         for q in STABILITY_POSES:
             rig.arm.move_j(q)
             for fp in fps.values():
@@ -141,7 +144,7 @@ def stability(scene: str, seed: int | None, det: YoloeDetector) -> list[dict]:
         rig.arm.move_j(np.zeros(6))
         still = {}
         for k, fp in fps.items():
-            for _ in range(3):  # let a geometry layer's pending misses settle
+            for _ in range(5):  # let a geometry layer's pending misses settle (MISS_LIMIT changed steps)
                 fp.step()
             times = []
             for _ in range(5):
@@ -159,7 +162,7 @@ def stability(scene: str, seed: int | None, det: YoloeDetector) -> list[dict]:
             at_start = found([fp.world.tracks[i] for i in start[k]])
             at_end = found(fp.world.objects())
             rows.append(dict(scene=f"{scene}{'' if seed is None else f' seed {seed}'}", layer=k, truth=len(truth), start=len(at_start),
-                             end=len(at_end), lost=sorted(at_start - at_end), gone=sum(not t.present for t in fp.world.tracks.values()),
+                             end=len(at_end), kept=len(start[k] & {t.id for t in fp.world.objects()}), n_start=len(start[k]), lost=sorted(at_start - at_end), absent=sorted(set(truth) - at_end), gone=sum(not t.present for t in fp.world.tracks.values()),
                              ms=1000 * float(np.mean(still[k])), read_ms=1000 * float(np.mean(reads))))
     finally:
         rig.close()
@@ -185,10 +188,10 @@ def main() -> None:
     if a.stability:
         st = [r for s in a.seed for r in stability(a.scene, s, det)]
         print()
-        print("| 场景 | 快层 | 视野内物体 | 开局在世界模型 | 动一圈回 park 后还在 | 丢了 | gone 记录 | 静止每步 ms（含读相机 ms） |")
-        print("|---|---|---|---|---|---|---|---|")
+        print("| 场景 | 快层 | 视野内物体 | 开局在世界模型 | 动一圈回 park 后还在 | 丢了 | 最后不在世界模型里 | 开局物体编号仍在 | gone 记录 | 静止每步 ms（含读相机 ms） |")
+        print("|---|---|---|---|---|---|---|---|---|---|")
         for r in st:
-            print(f"| {r['scene']} | {r['layer']} | {r['truth']} | {r['start']} | {r['end']} | {', '.join(r['lost']) or '-'} | {r['gone']} | {r['ms']:.1f}（{r['read_ms']:.1f}） |")
+            print(f"| {r['scene']} | {r['layer']} | {r['truth']} | {r['start']} | {r['end']} | {', '.join(r['lost']) or '-'} | {', '.join(r['absent']) or '-'} | {r['kept']}/{r['n_start']} | {r['gone']} | {r['ms']:.1f}（{r['read_ms']:.1f}） |")
 
 
 if __name__ == "__main__":
