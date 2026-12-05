@@ -637,7 +637,7 @@ class Agent:
         self._zone_note = None
         if _is_area(where) and not zone and spot is not None:
             cell = min(GRID, key=lambda c: np.linalg.norm(self._grid(GRID[c]) - spot))
-            self._zone_note = f"用户区已满，改放在桌面{'中间' if cell == '中' else cell}一带"
+            self._zone_note = f"用户区已满，改放在桌面{ {'中': '中间', '左': '左边', '右': '右边', '上': '上边', '下': '下边'}.get(cell, cell)}一带"
         if spot is None:
             return {"ok": False, "error": "桌上够得着的地方都没空位了"}
         return np.array([spot[0], spot[1], origin[2]])  # the top stays as high above the table as when picked
