@@ -67,3 +67,38 @@ def test_status_from_diagnostics():
     assert rb.status_from_diagnostics(diag(arm_status="2", motion_status="0"))["arm_status"] == "NO_SOLUTION"
     assert rb.status_from_diagnostics(diag(arm_status="99", motion_status="x")) == {"arm_status": "UNKNOWN", "motion_status": "UNKNOWN"}
     assert rb.status_from_diagnostics(NS(status=[])) == {"arm_status": "UNKNOWN", "motion_status": "UNKNOWN"}
+
+
+class FakeSubscriberNode:
+    """Stands in for _SubscriberNode: records live subscriptions instead of talking to DDS."""
+
+    def __init__(self, name):
+        self.live = []
+        self.node = NS(destroy_subscription=self.live.remove)
+
+    def subscribe(self, msg_type, topic, callback):
+        sub = NS(topic=topic, callback=callback)
+        self.live.append(sub)
+        return sub
+
+
+def test_camera_pause_drops_subscriptions_and_stale_frames(monkeypatch):
+    import sys
+    import types
+
+    msg = types.ModuleType("sensor_msgs.msg")
+    msg.Image, msg.CameraInfo = object, object
+    monkeypatch.setitem(sys.modules, "sensor_msgs", types.ModuleType("sensor_msgs"))
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", msg)
+    monkeypatch.setattr(rb, "_SubscriberNode", FakeSubscriberNode)
+    cam = rb.RosCamera("wrist", "/wrist")
+    topics = ["/wrist/color/image_raw", "/wrist/depth/image_raw", "/wrist/color/camera_info"]
+    assert [s.topic for s in cam._ros.live] == topics
+    cam._ros.live[0].callback("colour frame")
+    cam._ros.live[2].callback("info")
+    cam.pause()
+    assert cam._ros.live == [] and not cam._colour and cam._info == "info"  # camera_info survives the pause
+    cam.pause()  # idempotent
+    cam.resume()
+    cam.resume()
+    assert [s.topic for s in cam._ros.live] == topics

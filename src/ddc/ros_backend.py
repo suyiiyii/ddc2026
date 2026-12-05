@@ -156,10 +156,26 @@ class RosCamera:
         self._depth: deque = deque(maxlen=4)
         self._info = None
         self._last = -np.inf  # colour stamp of the last frame returned by read()
+        self._topics = ((Image, f"{prefix}/color/image_raw", self._push(self._colour)), (Image, f"{prefix}/depth/image_raw", self._push(self._depth)),
+                        (CameraInfo, f"{prefix}/color/camera_info", self._on_info))
+        self._subs: list = []
         self._ros = _SubscriberNode(f"ddc_{name}_camera_reader")
-        self._ros.subscribe(Image, f"{prefix}/color/image_raw", self._push(self._colour))
-        self._ros.subscribe(Image, f"{prefix}/depth/image_raw", self._push(self._depth))
-        self._ros.subscribe(CameraInfo, f"{prefix}/color/camera_info", self._on_info)
+        self.resume()
+
+    def pause(self) -> None:
+        """Drop the subscriptions: 30 fps colour + depth callbacks cost CPU even when nobody reads them.
+        read() then times out until resume(); the cached camera_info is kept."""
+        for sub in self._subs:
+            self._ros.node.destroy_subscription(sub)
+        self._subs = []
+        with self._lock:  # frames from before the pause are stale
+            self._colour.clear()
+            self._depth.clear()
+
+    def resume(self) -> None:
+        """(Re)subscribe; the first frame after this waits for DDS discovery (read()'s timeout covers it)."""
+        if not self._subs:
+            self._subs = [self._ros.subscribe(*t) for t in self._topics]
 
     def _push(self, buf: deque):
         def cb(msg):

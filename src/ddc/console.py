@@ -2,8 +2,12 @@
 
     python -m ddc.console --backend sim                           # http://127.0.0.1:8080/ (--perception world)
     python -m ddc.console --backend sim --perception vlm          # old: whole-frame VLM per question
-    DDC_CONSOLE_TOKEN=... python -m ddc.console --host 0.0.0.0    # LAN: open /?token=...
-    DDC_CONSOLE_TOKEN=... python -m ddc.console --backend ros-readonly --perception hybrid --host 0.0.0.0 --port 8090
+    DDC_CONSOLE_TOKEN_SIM=... python -m ddc.console --host 0.0.0.0    # LAN: open /?token=...
+    DDC_CONSOLE_TOKEN_REAL=... python -m ddc.console --backend ros-readonly --perception hybrid --host 0.0.0.0 --port 8090
+
+A banner (and the tab title) says which rig the page drives: sim blue, real arm red. ROS cameras are
+subscribed only while a page shows a video stream or an utterance runs, and dropped after
+DDC_CONSOLE_IDLE_S (10) idle seconds: the 30 fps colour + depth callbacks cost a core on the S100P.
 
 One worker thread owns the rig (MuJoCo's GL contexts are bound to the thread that made them) and
 runs one utterance at a time; HTTP threads only queue text, read cached JPEGs and events, and call
@@ -27,6 +31,8 @@ import cv2
 
 log = logging.getLogger(__name__)
 FRAME_PERIOD = 1 / float(os.environ.get("DDC_CONSOLE_FPS", "10"))  # preview refresh; set DDC_CONSOLE_FPS=0.3 on slow boards (a sim render costs ~1.1 s on the X5 CPU)
+IDLE_S = float(os.environ.get("DDC_CONSOLE_IDLE_S", "10"))  # unsubscribe pausable (ROS) cameras after this long with no viewer and no utterance
+BANNERS = {"sim": ("仿真 · MBA", "sim"), "ros-readonly": ("真机 · S100P · 只读", "real"), "real": ("真机 · S100P", "real live")}  # backend -> (text, css class)
 
 
 class Console:
@@ -44,6 +50,10 @@ class Console:
         self._preview: dict = {}
         self._anchor = None  # (wall, sim) time pair for _pace
         self._annotated = None  # world-model version already drawn into frames["detect"]
+        self.views: set[str] = set()  # camera views this rig has ("overhead", "wrist")
+        self.viewers = 0  # open /api/stream/ responses
+        self._active = 0.0  # monotonic time someone last watched or talked
+        self._paused = False  # pausable cameras unsubscribed
         self.ready = threading.Event()
 
     # -- worker thread -----------------------------------------------------------------------------
@@ -72,6 +82,24 @@ class Console:
             ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 70])
             if ok:
                 self.frames[name] = jpg.tobytes()
+
+    def _cameras_live(self) -> bool:
+        """Subscribe pausable cameras (RosCamera) while a stream is open or an utterance is queued or
+        running, drop them IDLE_S after the last of those; True when the views can be read."""
+        skills = self.agent.skills
+        cams = {id(c): c for c in (skills.overhead, skills.wrist) if hasattr(c, "pause")}.values()
+        if not cams:
+            return True
+        now = time.monotonic()
+        if self.viewers or self.busy or not self.inbox.empty():
+            self._active = now
+        live = now - self._active < IDLE_S
+        if live == self._paused:
+            for c in cams:
+                c.resume() if live else c.pause()
+            self._paused = not live
+            log.info("cameras %s", "subscribed" if live else f"unsubscribed after {IDLE_S:.0f} s idle")
+        return live
 
     def _pace(self) -> None:
         """Hold the sim to wall-clock speed. After an idle gap (LLM thinking) re-anchor instead of catching up."""
@@ -108,6 +136,7 @@ class Console:
 
     def run(self) -> None:
         self.agent = agent = self._build()
+        self.views = {n for n in ("overhead", "wrist") if getattr(agent.skills, n) is not None}
         agent.on_think = lambda text: self.emit("think", text=text)
         agent.on_tool_start = lambda name, args: self.emit("tool_start", name=name, args=args)
         agent.on_tool = lambda name, args, res: (self.emit("tool", name=name, args=args, result=res), self._annotate(), self._grab(force=True))
@@ -120,17 +149,20 @@ class Console:
             world.add_step_hook(self._grab)
         self._grab(force=True)
         self._annotate()
+        self._active = time.monotonic()
         self.ready.set()
         while True:
             try:
                 text = self.inbox.get(timeout=FRAME_PERIOD)
             except queue.Empty:
-                self._grab(force=True)  # idle: keep the views current (cheap at this rate)
-                if getattr(agent, "fast", None) is not None:
-                    agent.fast.maybe_step()  # 快层: someone may move things while nobody talks
+                if self._cameras_live():
+                    self._grab(force=True)  # idle: keep the views current (cheap at this rate)
+                    if getattr(agent, "fast", None) is not None:
+                        agent.fast.maybe_step()  # 快层: someone may move things while nobody talks
                 self._annotate()
                 continue
             self.busy = True
+            self._cameras_live()  # resubscribe before the agent looks
             self.emit("user", text=text)
             t0 = time.monotonic()
             try:
@@ -167,14 +199,33 @@ class Console:
         objects = [{"id": t.id, "name": t.name or "命名中", "position_m": [round(float(v), 3) for v in t.position]} for t in w.objects()]
         # Not a.m.state(): its tcp_pose read can block on a ROS arm, and this runs on every poll; status() never blocks.
         return {"ready": True, "readonly": bool(getattr(a, "readonly", False)), "busy": self.busy, "halted": bool(a.skills.arm.halted),
-                "arm_status": a.skills.arm.status()["arm_status"], "holding": w.held is not None, "objects": objects, "version": w.version}
+                "arm_status": a.skills.arm.status()["arm_status"], "holding": w.held is not None, "objects": objects, "version": w.version,
+                "cameras_paused": self._paused}
 
     def events_after(self, after: int) -> list[dict]:
         with self._lock:
             return self.events[after + 1 :]
 
 
-def make_handler(console: Console, token: str | None):
+def page(backend: str) -> str:
+    text, cls = BANNERS[backend]
+    return PAGE.replace("{{BANNER}}", text).replace("{{BANNER_CLASS}}", cls)
+
+
+def console_token(backend: str) -> str | None:
+    """Sim and real consoles have separate tokens, so a sim link never opens the real arm."""
+    key = "DDC_CONSOLE_TOKEN_SIM" if backend == "sim" else "DDC_CONSOLE_TOKEN_REAL"
+    if token := os.environ.get(key):
+        return token
+    # shortcut: migration fallback to the old shared token; delete once ddc-ops secrets.env has both new keys
+    if token := os.environ.get("DDC_CONSOLE_TOKEN"):
+        log.warning("%s not set: falling back to DDC_CONSOLE_TOKEN (shared by sim and real; this fallback will be removed)", key)
+    return token or None
+
+
+def make_handler(console: Console, token: str | None, backend: str = "sim"):
+    html = page(backend).encode()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):  # quiet
             pass
@@ -201,7 +252,7 @@ def make_handler(console: Console, token: str | None):
                 return self._json({"error": "token"}, 401)
             url = urlparse(self.path)
             if url.path == "/":
-                return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+                return self._send(200, html, "text/html; charset=utf-8")
             if url.path == "/api/state":
                 return self._json(console.state())
             if url.path == "/api/events":
@@ -215,11 +266,15 @@ def make_handler(console: Console, token: str | None):
             return self._json({"error": "not found"}, 404)
 
         def _stream(self, name: str) -> None:
+            if name not in console.views:  # a stream that never sends would never notice its tab closing, and keep the cameras subscribed
+                return self._json({"error": "no such view"}, 404)
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             last = None
+            with console._lock:
+                console.viewers += 1
             try:
                 while True:
                     jpg = console.frames.get(name)
@@ -230,6 +285,10 @@ def make_handler(console: Console, token: str | None):
                     time.sleep(min(FRAME_PERIOD, 0.5) / 2)
             except (BrokenPipeError, ConnectionResetError):  # viewer closed the tab
                 pass
+            finally:
+                # shortcut: a closed tab is only noticed on the next frame write; if the camera stops sending, a gone viewer still counts
+                with console._lock:
+                    console.viewers -= 1
 
         def do_POST(self):
             if not self._authorised():
@@ -256,7 +315,7 @@ def make_handler(console: Console, token: str | None):
 
 PAGE = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>有求臂应 控制台</title>
+<title>{{BANNER}} · 有求臂应 控制台</title>
 <style>
 :root{--bg:#f6f6f4;--card:#fff;--ink:#1d1d1f;--mute:#6b6b70;--line:#dcdce0;--accent:#3b6fd8;--ok:#2f9a57;--bad:#c0392b}
 @media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--bg:#121214;--card:#1c1c20;--ink:#ececf0;--mute:#9a9aa3;--line:#34343a;--accent:#6d95ea;--ok:#5cc283;--bad:#ff7a6b}}
@@ -275,7 +334,10 @@ main{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:14px;pad
 .user{font-weight:600}.reply{color:var(--accent)}.think{color:var(--mute);font-style:italic}.bad{color:var(--bad)}.okc{color:var(--ok)}
 form{display:flex;gap:8px;margin-top:10px}input{flex:1;font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);min-width:0}
 #send{background:var(--accent);color:#fff}#objs{font-size:13px;color:var(--mute);margin-top:8px}
+.banner{margin:0;padding:6px 16px;text-align:center;font-weight:700;letter-spacing:2px;color:#fff}.banner.sim{background:#2f6fd8}.banner.real{background:#c0392b}
+.banner.live{padding:12px 16px;font-size:22px;background:repeating-linear-gradient(135deg,#c0392b 0 24px,#a52a1f 24px 48px)}
 </style></head><body>
+<p class="banner {{BANNER_CLASS}}">{{BANNER}}</p>
 <header><h1>有求臂应 · 控制台</h1><span id="status">连接中…</span><span id="ronote" class="bad" hidden>只读：本页不能停机械臂，真机急停请用硬件急停按钮或队友控制端</span><button id="resume">恢复</button><button id="estop">急停</button></header>
 <main>
 <section class="card"><div class="cams"><div><p id="overhead-label">俯拍</p><img id="overhead" alt="俯拍画面"></div><div><p>腕部</p><img id="wrist" alt="腕部画面"></div></div>
@@ -332,9 +394,9 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     args.perception = args.perception or ("world" if args.backend == "sim" else "vlm")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(threadName)s %(name)s: %(message)s")
-    token = os.environ.get("DDC_CONSOLE_TOKEN") or None
+    token = console_token(args.backend)
     if args.host not in ("127.0.0.1", "localhost", "::1") and not token:
-        ap.error("listening beyond localhost moves a real arm: set DDC_CONSOLE_TOKEN first")
+        ap.error(f"listening beyond localhost moves a real arm: set DDC_CONSOLE_TOKEN_{'SIM' if args.backend == 'sim' else 'REAL'} first")
 
     def build():
         from .assistant import build_agent
@@ -345,8 +407,8 @@ def main(argv=None) -> int:
 
     console = Console(build)
     threading.Thread(target=console.run, name="rig", daemon=True).start()
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(console, token))
-    log.info("console: http://%s:%s/%s", args.host, args.port, "?token=<DDC_CONSOLE_TOKEN>" if token else "")
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(console, token, args.backend))
+    log.info("console: http://%s:%s/%s", args.host, args.port, "?token=<token>" if token else "")
     server.serve_forever()
     return 0
 

@@ -14,8 +14,12 @@ DDC 2026 地瓜机器人黑客松：工作台机械臂助手（PiPER-X + Gemini 
 # 板子上（X5 仿真）：先 set -a; . ~/ddc.env; set +a; source scripts/env.sh
 python3 -m ddc.console --backend sim                                  # 只本机：http://127.0.0.1:8080/（--perception world）
 python3 -m ddc.console --backend sim --perception vlm                 # 旧路径对照：每次 look 整图问视觉大模型
-DDC_CONSOLE_TOKEN=... python3 -m ddc.console --host 0.0.0.0           # 局域网：http://<板子IP>:8080/?token=...
+DDC_CONSOLE_TOKEN_SIM=... python3 -m ddc.console --host 0.0.0.0       # 局域网：http://<板子IP>:8080/?token=...
+# S100P 只读真机（腕部相机 + 机械臂状态，只订阅 ROS 话题、不发布）：
+DDC_CONSOLE_TOKEN_REAL=... python3 -m ddc.console --backend ros-readonly --perception hybrid --host 0.0.0.0 --port 8090
 ```
+
+页面顶部横幅和标签页标题按 `--backend` 标明在操作哪套：仿真「仿真 · MBA」（蓝）、只读真机「真机 · S100P · 只读」（红）、真机「真机 · S100P」（红色条纹，更醒目）。仿真和真机的 token 分开（`DDC_CONSOLE_TOKEN_SIM` / `DDC_CONSOLE_TOKEN_REAL`），仿真链接打不开真机；两个都没设时暂时回退旧的 `DDC_CONSOLE_TOKEN` 并打一行警告，ddc-ops 的 `secrets.env` 加上新 key 后删掉这个回退。真机 ROS 相机只在有网页开着视频流或正在处理一句话时订阅，空闲 `DDC_CONSOLE_IDLE_S`（默认 10）秒后退订省 CPU（`/api/state` 的 `cameras_paused` 可看）。
 
 Agent 工具：`look`（编号 A、B、C… 跨轮不变）、`pick`（认不准先 `inspect` 或问人）、`place(where)`（`user` 放到桌上靠近人的一侧、九宫格方位按俯拍画面、`back`、`slot_N`、`next_to:编号`、`x,y`）、`point`、`inspect`、`go_home`、`recall`。L1 接口 v2（`grasp` / `release_at` / `move_to` / `stop` / `state`）见 `src/ddc/manipulator.py`；仿真里由 `Skills` 实现，真机（M2）改为调用队友的 ROS 2 技能。
 
