@@ -81,11 +81,11 @@ def net_input(rgb, height, channels: int) -> np.ndarray:
 
 
 def decode(q, cos2, sin2, width):
-    """Raw heads -> quality, angle (rad, in (-pi/2, pi/2]), opening (px); Gaussian smoothing as in
-    GR-ConvNet's post_process_output (sigma 2, 2, 1)."""
-    ang = np.arctan2(sin2, cos2) / 2.0
+    """Raw heads -> quality, angle (rad, in (-pi/2, pi/2]), opening (px); Gaussian smoothing (sigma 2, 2, 1)
+    as in GR-ConvNet's post_process_output, except that cos 2a / sin 2a are smoothed, not the angle: it wraps
+    at +-90 degrees and averaging across the wrap gives ~0 (review 2026-12-06: a bar along y came out 65 deg off)."""
     blur = lambda a, s: cv2.GaussianBlur(np.asarray(a, np.float32), (0, 0), s)  # noqa: E731
-    return blur(q, 2.0), blur(ang, 2.0), blur(width * WIDTH_SCALE, 1.0)
+    return blur(q, 2.0), np.arctan2(blur(sin2, 2.0), blur(cos2, 2.0)) / 2.0, blur(width * WIDTH_SCALE, 1.0)
 
 
 # -- virtual top-down view ------------------------------------------------------------------------
@@ -181,6 +181,7 @@ class Hint:
     grid: bool
     view: View
     weight: float = NET_WEIGHT
+    near: float = NEAR_MIDDLE_M  # re-rank only grips this close to the middle (inf: all)
 
     def quality(self, xy, yaw: float) -> float:
         q, ang, _ = self.view.maps
@@ -190,7 +191,7 @@ class Hint:
     def score(self, xy, yaw: float, geometric: float) -> float:
         if not self.grid:
             return -self.quality(xy, yaw)
-        if np.linalg.norm(np.asarray(xy[:2]) - self.view.centre) > NEAR_MIDDLE_M:
+        if np.linalg.norm(np.asarray(xy[:2]) - self.view.centre) > self.near:
             return geometric  # far from the middle it swings when lifted and lands off (a tape held by its wall)
         return geometric - self.weight * self.quality(xy, yaw)
 
@@ -224,9 +225,11 @@ def model() -> GraspNet | None:
     if _net is None and not _failed:
         name = os.environ.get("DDC_GRASP_NET", "off")
         path = Path(name) if os.sep in name else MODELS / name
+        if name == "off":
+            _failed = True  # the normal case: nothing to say
+            log.debug("DDC_GRASP_NET unset / off: grip candidates from geometry only")
+            return None
         try:
-            if name == "off":
-                raise FileNotFoundError("DDC_GRASP_NET=off")
             _net = GraspNet(path)
             if _net.channels != 1:
                 raise ValueError(f"{path.name} wants RGB; planning's view is depth only")

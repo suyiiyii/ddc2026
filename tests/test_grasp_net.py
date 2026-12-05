@@ -31,6 +31,24 @@ def test_decode_angle_halves_and_width_in_pixels():
     assert np.allclose(ang2, a, atol=1e-5)  # a and a + pi: the same parallel grip
 
 
+def test_decode_smooths_across_the_90_degree_wrap():
+    """Angles alternating 89 / -89 degrees are one direction: the smoothed angle stays near +-90, not 0."""
+    a = np.where(np.indices((gn.N, gn.N)).sum(0) % 2 == 0, np.radians(89), np.radians(-89))
+    _, ang, _ = gn.decode(np.zeros((gn.N, gn.N)), np.cos(2 * a), np.sin(2 * a), np.zeros((gn.N, gn.N)))
+    assert np.all(np.abs(ang[10:-10, 10:-10]) > np.radians(85))
+
+
+@pytest.mark.skipif(not HAVE_MODEL, reason="models/ has no grasp net (scripts/fetch_grasp_net_onnx.sh)")
+def test_model_closes_across_a_bar_along_y():
+    """A 1.5 x 6 cm bar along base y is horizontal in the view: closing across it is image-vertical, +-90 deg."""
+    net = gn.GraspNet(gn.MODELS / gn.DEFAULT_MODEL)
+    pts = bar(0.30, 0.0, 0.015, 0.06)
+    v = gn.topdown(pts, None, (0.30, 0.0), gn.view_size(pts), obj_pts=pts)
+    v.maps = net(None, v.height)
+    u, w = np.round(v.to_px([0.30, 0.0])).astype(int)
+    assert abs(np.cos(v.maps[1][w, u])) < np.cos(np.radians(70)), np.degrees(v.maps[1][w, u])
+
+
 def test_view_pixels_and_angles_map_to_the_base_frame():
     v = gn.View(np.array([0.30, -0.05]), 0.224)  # 1 mm per pixel
     u, w = v.to_px([0.30, -0.05])

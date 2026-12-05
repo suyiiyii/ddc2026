@@ -9,7 +9,8 @@ Variants: "geom", or VIEW-MODEL-USE with
         crop  the overhead image cropped around the object (oblique, as it is)
         pts   top-down depth rendered from the object points planning gets (the production default)
   MODEL ga (Grasp-Anything, RGB) | jd (Jacquard, depth) | jrgbd (Jacquard, RGB-D)
-  USE   net | merge | rescore (see grasp_net.hint), optionally with a weight: rescore4
+  USE   net | merge | rescore (see grasp_net.hint), optionally with a weight (rescore4) and / or "all"
+        (rescoreall: re-rank every candidate, not only those near the middle)
 
     PYTHONPATH=src python scripts/grasp_net_eval.py --scene real --rot 0 --out results.jsonl [--variants ...]
     PYTHONPATH=src python scripts/grasp_net_eval.py --summary results*.jsonl
@@ -211,6 +212,8 @@ def main(argv=None):
                         src = False
                     else:
                         view_kind, mk, use = var.split("-")
+                        everywhere = use.endswith("all")  # "rescoreall": re-rank every candidate, not only near the middle
+                        use = use.removesuffix("all")
                         use, weight = use.rstrip("0123456789"), float(use.lstrip("netmrgsco") or gn.NET_WEIGHT)  # "rescore4": weight 4
                         net = nets[mk]
                         if view_kind == "top":
@@ -238,6 +241,8 @@ def main(argv=None):
                             h = crop_hint(net, v, use)
                         src = lambda *_: h  # noqa: E731
                         h.weight = weight
+                        if everywhere:
+                            h.near = np.inf
                     plan = plan_grasp(P, others, sk.feas, 1, source=src)
                 except Exception as e:  # a variant crashing is a result too
                     plan, err = Failure("no_grip"), repr(e)
