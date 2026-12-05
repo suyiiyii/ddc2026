@@ -7,6 +7,7 @@ back to ``DDC_VLM_*``); tests inject a scripted transport.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -24,7 +25,7 @@ from .perception import SCAN_QUERY, Detection
 from .runlog import MOTION_TOOLS, RunLog
 from .skills import FindResult, Skills
 from .vlm import Transport, _http_post
-from .world import FastPerception, Segment, Track, WorldModel, appearance, box_mask, metric_area
+from .world import FastPerception, Segment, Track, WorldModel, _alike, appearance, box_mask, metric_area
 
 log = logging.getLogger(__name__)
 
@@ -558,29 +559,34 @@ class Agent:
                 self._record("pick", target, False, loc.position)
                 return {**self._why(cand), **({"attempts": attempt - 1} if attempt > 1 else {})} if cand else {
                     "ok": False, "reason": "grasp_missed", "attempts": attempt - 1,
-                                                     "error": "换了几个抓取点都没抓住", "suggestion": "请用户看一下它是不是卡住了或形状特殊"}
+                    "error": f"试了 {attempt - 1} 个抓取点都没抓住", "suggestion": "请用户看一下它是不是卡住了或形状特殊"}
             tried.append(cand)
-            pts = self._points(seen)
+            pts, before = self._points(seen), copy.copy(seen)
             ok = self.m.grasp(cand.point, cand.width, cand.yaw)  # default force: the SDK's 1 N
-            if ok and not self._still_there(k):
-                self._record("pick", target, True, cand.point)
-                self.world.hold(k)
-                self._last = k
-                self._held_shape = (planning.held_shape(pts, cand.point), self.m.state()["tcp_pose"][5], cand.width)
-                return {"ok": True, "id": k, **({"attempts": attempt} if attempt > 1 else {})}
-            if ok:  # post-condition: it is still on the table, so the fingers took something else: put that back
+            if ok:
+                self.world.hold(k)  # before looking again: what now lies where it was must not take its id
+                if self._still_there(before) is None:
+                    self._record("pick", target, True, cand.point)
+                    self._last = k
+                    self._held_shape = (planning.held_shape(pts, cand.point), self.m.state()["tcp_pose"][5], cand.width)
+                    return {"ok": True, "id": k, **({"attempts": attempt} if attempt > 1 else {})}
+                # Post-condition failed: it is still on the table, so the fingers took something else: put that back.
+                self.world.release(k, before.position)
                 self.m.release_at(cand.point)
             elif self.m.state()["holding"]:  # closed on it but the lift failed: still in the hand, place() must work
                 self._record("pick", target, False, cand.point)
                 self.world.hold(k)
+                self._held_shape = None  # place() works its footprint out from the object
                 return self._failed("夹住了但没能抬起来")
             elif self.m.state()["arm_status"] not in ("NORMAL", "NO_SOLUTION"):
-                break  # e-stop, collision...: never try again on our own
+                self._record("pick", target, False, loc.position)
+                return self._failed("没抓住")  # e-stop, collision...: never try again on our own
             self._perceive("pick")
             if (seen := self.world.get(k)) is None:
                 break
         self._record("pick", target, False, loc.position)
-        return self._failed("没抓住")
+        return {"ok": False, "reason": "grasp_missed", "attempts": len(tried), "error": f"试了 {len(tried)} 个抓取点都没抓住",
+                "suggestion": "请用户看一下它是不是卡住了或形状特殊"}
 
     def _points(self, t: Track) -> np.ndarray:
         key = (t.id, self.world.frame_seq, t.frame_seq, tuple(np.round(t.position, 4)))
@@ -613,14 +619,20 @@ class Agent:
             f = planning.Failure(f.reason, {**f.detail, "by": f"{by.id}（{by.name}）"})
         return f.to_dict()
 
-    def _still_there(self, k: str) -> bool:
-        """Post-condition of a grasp (world mode): a fresh look still sees ``k`` on the table."""
-        t = self.world.get(k)
-        if self.fast is None or t is None:
-            return False
-        before = t.last_seen
+    def _still_there(self, before: Track) -> str | None:
+        """Post-condition of a grasp (world mode, the object already marked held): the id of an object a
+        fresh look sees where it lay, covering at least half its old mask, looking alike and as tall; None
+        if nothing like it is left. A box it lay on, now uncovered, does not count.
+        shortcut: masks compared pixel for pixel, i.e. a fixed overhead camera; warp them for one on the arm."""
+        if self.fast is None or before.mask is None:
+            return None
         self._perceive("pick")
-        return t.present and t.last_seen > before and t.missed == 0
+        for t in self.world.objects():
+            if (t.id != self.world.held and t.frame_seq == self.world.frame_seq and t.mask is not None and t.mask.shape == before.mask.shape
+                    and (t.mask & before.mask).sum() >= 0.5 * before.mask.sum() and _alike(before, t)
+                    and abs(t.located.top_z - before.located.top_z) < 0.01):
+                return t.id
+        return None
 
     def _t_place(self, where: str) -> dict:
         where = where.strip()
@@ -671,11 +683,11 @@ class Agent:
             self._failed_where.add(where)  # the leftover put-down will not try the same place again
             return self._failed("没放下")
         self._last = k
+        self._held_shape = None
         if isinstance(target, str):  # into the tool box: no longer on the table
             self.world.release(k, None)
             return {"ok": True, "id": k}
         self.world.release(k, target)
-        self._held_shape = None
         out = {"ok": True, "id": k, "position_m": [round(float(v), 3) for v in target]}
         if note:
             out["note"] = note
@@ -688,8 +700,9 @@ class Agent:
             pts = self._points(t) if t is not None else origin[None]
             self._held_shape = (planning.held_shape(pts, origin), self.m.state()["tcp_pose"][5], t.located.width if t else 0.05)
         shape, shape_yaw, width = self._held_shape
-        res = planning.plan_place(spots, float(origin[2]), self.m.state()["tcp_pose"][5], shape, shape_yaw, width,
-                                  self._others(held), self.skills.feas)
+        st = self.m.state()
+        res = planning.plan_place(spots, float(origin[2]), st["tcp_pose"][5], shape, shape_yaw, width,
+                                  self._others(held), self.skills.feas, j6=st["joints"][5])
         return self._why(res) if isinstance(res, planning.Failure) else np.array([res[0][0], res[0][1], origin[2]])
 
     def _where(self, where: str, held: str, origin: np.ndarray) -> tuple[np.ndarray, np.ndarray | None] | str | dict:

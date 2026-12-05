@@ -69,29 +69,31 @@ class Feasibility:
         T = make_transform(top_down_rotation(yaw), xyz) @ invert(robot.T_FLANGE_TCP)
         return kinematics.dls(self.fk, T, seed, self.limits)
 
-    def yaws(self, xy, yaw: float) -> list[float]:
-        """θ and θ+π, the one with more joint-6 room first."""
+    def yaws(self, xy, yaw: float, j6: float | None = None) -> list[float]:
+        """θ and θ+π: the one with more joint-6 room first, or with ``j6`` (joint 6 now, holding something)
+        the one that turns joint 6 least, so a held object is not spun round on the way."""
         a = np.arctan2(xy[1], xy[0])
-        return sorted((wrap(yaw), wrap(yaw + np.pi)), key=lambda t: abs(wrap(a - t - np.pi / 2)))
+        ref = 0.0 if j6 is None else j6
+        return sorted((wrap(yaw), wrap(yaw + np.pi)), key=lambda t: abs(wrap(a - t - np.pi / 2) - ref))
 
-    def top_down(self, xy, z_low: float, yaw: float, z_high: float | None = None, ring: bool = True) -> Approach | Infeasible:
+    def top_down(self, xy, z_low: float, yaw: float, z_high: float | None = None, j6: float | None = None) -> Approach | Infeasible:
         """Check the straight vertical TCP line over ``xy`` from ``z_high`` (default transit height)
-        down to ``z_low`` at yaw θ, then θ+π; the first that works, else why not. ``ring=False``: the
-        arm alone decides, not the workspace ring (a margin check just past the ring's edge)."""
+        down to ``z_low`` at yaw θ, then θ+π (order: see ``yaws``); the first that works, else why not."""
         z_high = max(self.ws.transit_z, z_low) if z_high is None else max(z_high, z_low)
-        key = (round(float(xy[0]), 4), round(float(xy[1]), 4), round(z_low, 4), round(z_high, 4), round(wrap(yaw) % np.pi, 3), ring)
+        first = self.yaws(xy, yaw, j6)[0]
+        key = (round(float(xy[0]), 4), round(float(xy[1]), 4), round(z_low, 4), round(z_high, 4), round(first, 3))
         if key not in self._cache:
-            self._cache[key] = self._top_down(np.asarray(xy[:2], float), z_low, z_high, yaw, ring)
+            self._cache[key] = self._top_down(np.asarray(xy[:2], float), z_low, z_high, yaw, j6)
         return self._cache[key]
 
-    def _top_down(self, xy, z_low, z_high, yaw, ring) -> Approach | Infeasible:
+    def _top_down(self, xy, z_low, z_high, yaw, j6) -> Approach | Infeasible:
         r = float(np.hypot(*xy))
-        if ring and not self.ws.contains_xy(xy):
+        if not self.ws.contains_xy(xy):
             return Infeasible("out_of_reach", r, z_low)
         if z_low < self.ws.min_z:
             return Infeasible("too_low", r, z_low)
         zs = np.append(np.arange(z_high, z_low, -LINE_STEP_M), z_low)
-        for t in self.yaws(xy, yaw):
+        for t in self.yaws(xy, yaw, j6):
             q = above = None
             for z in zs:
                 q = self.ik((xy[0], xy[1], z), t, q)

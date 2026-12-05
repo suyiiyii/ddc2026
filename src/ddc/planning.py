@@ -22,7 +22,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 
@@ -38,9 +37,8 @@ YAWS = np.arange(12) * np.pi / 12  # closing directions tried (yaw and yaw + pi 
 CENTRE_STEP_M = 0.01  # candidate grip points: a grid of this pitch over the object's top face
 FREE_TOL_M = 0.004  # a finger landing spot is free if nothing there is above the fingertips + this (depth noise)
 MAX_TAPER = 1.0  # width change per metre sideways across the finger pad: more = the faces slope, it squirts out (a box corner)
-COVER_POINTS = 15  # this many 3 mm cells of another object above an object's top, within its outline (see covered_by)
 MAX_CHECKS = 12  # feasibility checks per plan (an infeasible one costs ~0.2 s)
-REGRASP_MARGIN = 0.02  # a placed object must stay re-graspable this far off its spot, radially (by the arm's reach, not the ring)
+REGRASP_MARGIN = 0.01  # a placed object must stay re-graspable (inside the ring too) this far off its spot, radially
 PLACE_CLEAR_M = 0.01  # a placed object (and the fingers around it) keeps this far from everything else
 
 REASONS = {
@@ -100,7 +98,10 @@ def track_points(t: Track, frame, T_base_cam: np.ndarray, frame_seq: int) -> np.
     return np.column_stack([xy, np.full(len(xy), loc.top_z)])
 
 
-def thin(P: np.ndarray, cell: float = 0.003) -> np.ndarray:
+THIN_M = 0.003  # planning works on one point per 3 mm cell
+
+
+def thin(P: np.ndarray, cell: float = THIN_M) -> np.ndarray:
     """One point per ``cell`` square in xy, the highest: same outline and heights, a fraction of the points."""
     if len(P) == 0:
         return P
@@ -109,37 +110,33 @@ def thin(P: np.ndarray, cell: float = 0.003) -> np.ndarray:
     return P[first]
 
 
-def _outline(xy: np.ndarray, cell: float = 0.002):
-    """Convex outline of 2D points as a raster: (origin, cell, mask)."""
-    lo = xy.min(0) - 2 * cell
-    ij = np.round((xy - lo) / cell).astype(np.int32)
-    mask = np.zeros(ij.max(0)[::-1] + 3, np.uint8)
-    cv2.fillConvexPoly(mask, cv2.convexHull(ij), 1)
-    return lo, cell, mask
-
-
-def _inside(outline, xy: np.ndarray) -> np.ndarray:
-    lo, cell, mask = outline
-    ij = np.round((xy - lo) / cell).astype(int)
-    ok = (ij >= 0).all(1) & (ij[:, 0] < mask.shape[1]) & (ij[:, 1] < mask.shape[0])
-    out = np.zeros(len(xy), bool)
-    out[ok] = mask[ij[ok, 1], ij[ok, 0]] > 0
-    return out
-
-
-def covered_by(pts: np.ndarray, others: dict[str, np.ndarray]) -> str | None:
-    """Id of an object lying on this one: enough of its points inside this one's outline and above its top,
-    and the whole of it off the table (its lowest visible points above half this one's height). The
-    last part keeps a taller neighbour in the bend of a banana or between scissor blades (inside the
-    convex outline, standing on the table, sides seen down to it) from counting."""
-    pts = thin(pts)
-    top = np.percentile(pts[:, 2], 80)
-    outline = _outline(pts[:, :2])
+def covered_by(pts: np.ndarray, others: dict[str, np.ndarray], near: float = 0.01, share: float = 0.2) -> str | None:
+    """Id of an object lying on this one, judged on this one's own visible 3 mm cells grown by ``near``
+    (where it shows, plus the edge it disappears under): another object counts if its points above this
+    one's top land there and make up ``share`` of that object. Not the
+    convex outline: a can in the bend of a banana or a cup beside a tape would count."""
+    P = thin(pts)
+    top = np.percentile(P[:, 2], 80)
+    r = int(round(near / THIN_M))
+    ij = np.floor(P[:, :2] / THIN_M).astype(np.int64)
+    lo = ij.min(0) - r - 1
+    mask = np.zeros(tuple(ij.max(0) - lo + r + 2), bool)
+    mask[tuple((ij - lo).T)] = True
+    grown = np.zeros_like(mask)
+    for dx in range(-r, r + 1):  # disc dilation, cells
+        for dy in range(-r, r + 1):
+            if dx * dx + dy * dy <= r * r:
+                grown |= np.roll(np.roll(mask, dx, 0), dy, 1)
     best, n_best = None, 0
-    for k, P in others.items():
-        P = thin(P)
-        n = int((_inside(outline, P[:, :2]) & (P[:, 2] > top + 0.002)).sum())  # strictly above: not a piece of it beside it
-        if n >= COVER_POINTS and n > n_best and np.percentile(P[:, 2], 10) > max(top / 2, 0.004):
+    for k, Q in others.items():
+        Q = thin(Q)
+        q = np.floor(Q[:, :2] / THIN_M).astype(np.int64) - lo
+        ok = (q >= 0).all(1) & (q < mask.shape).all(1)
+        on = np.zeros(len(Q), bool)
+        on[ok] = grown[tuple(q[ok].T)]
+        on &= Q[:, 2] > top + 0.002
+        n = int(on.sum())
+        if n >= 5 and n >= share * len(Q) and n > n_best:
             best, n_best = k, n
     return best
 
@@ -158,6 +155,11 @@ def _segment(t: np.ndarray, tc: float) -> np.ndarray:
     return out
 
 
+def _count(d: dict, who) -> None:
+    for k in set(who):
+        d[k] = d.get(k, 0) + 1
+
+
 def same_grip(a: GraspCandidate, b: GraspCandidate) -> bool:
     """Within 1 cm and 30 degrees of each other: trying one after the other would miss the same way."""
     return np.linalg.norm(a.point[:2] - b.point[:2]) < 0.01 and abs(np.sin(a.yaw - b.yaw)) < 0.5
@@ -168,9 +170,6 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
     ``others``: id -> points of every other object (obstacles for the fingers, may lie on top)."""
     if (k := covered_by(pts, others)) is not None:
         return Failure("covered", {"by": k})
-    top = float(np.percentile(pts[:, 2], 80))
-    if grasp_heights(top)[0] - FINGERTIP_BELOW_TCP > top - 0.001:
-        return Failure("too_flat", {"height_mm": round(top * 1000, 1)})
     P = thin(pts)
     lo, hi = P[:, :2].min(0) - 0.07, P[:, :2].max(0) + 0.07  # farther than any finger can land
     obst = [(k, Q) for k, Q in ((k, thin(Q[((Q[:, :2] >= lo) & (Q[:, :2] <= hi)).all(1)])) for k, Q in others.items()) if len(Q)]
@@ -181,7 +180,8 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
     g = np.vstack([g, centroid])
     d = np.linalg.norm(g[:, None, :] - P[None, :, :2], axis=2)
     g = g[d.min(1) < 0.004]  # on the object, not in a gap of it
-    cands, min_width, blockers = [], np.inf, {}
+    cands, min_width = [], np.inf
+    died = {"covered": {}, "crowded": {}, "too_flat": {}}  # why grips that fit the fingers were dropped: reason -> {who: count}
     for yaw in YAWS:
         a, b = np.array([np.cos(yaw), np.sin(yaw)]), np.array([-np.sin(yaw), np.cos(yaw)])
         t, n_ = P[:, :2] @ a, P[:, :2] @ b
@@ -201,6 +201,13 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
             if abs(np.ptp(tb[side]) - np.ptp(tb[~side])) / (FINGER_W / 2) > MAX_TAPER:
                 continue  # sloping faces (a corner, the rim of a disc): it slips out
             t0, t1 = tb.min(), tb.max()
+            # Another object above the piece gripped, on it or abutting it where it disappears from view (lying
+            # on its hidden part): lifting would drag it. Not a taller neighbour a gap away: that one is in a
+            # finger's way (crowded, below).
+            over = (np.abs(no - nc) < FINGER_W / 2) & (to > t0 - 0.004) & (to < t1 + 0.004) & (owner != "") & (O[:, 2] > top + 0.002)
+            if over.sum() >= 3:
+                _count(died["covered"], owner[over])
+                continue
             width = t1 - t0
             min_width = min(min_width, width)
             if width > MAX_GRASP_WIDTH:
@@ -208,21 +215,27 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
             mid = (t0 + t1) / 2
             half_open = min(width + 0.03, robot.GRIPPER_MAX_WIDTH) / 2
             dt = np.abs(to - mid)
-            zone = (np.abs(no - nc) < FINGER_W / 2 + 0.003) & (dt > width / 2 + 0.003) & (dt < half_open + FINGER_T) & (O[:, 2] > tip + FREE_TOL_M)
+            hand = (np.abs(no - nc) < FINGER_W / 2 + 0.003) & (dt < half_open + FINGER_T)  # what the open gripper spans here
+            if tip > top - 0.001:
+                _count(died["too_flat"], [f"{top * 1000:.1f}"])
+                continue
+            zone = hand & (dt > width / 2 + 0.003) & (O[:, 2] > tip + FREE_TOL_M)  # finger landing spots
             if zone.sum() >= 3:
-                for k in set(owner[zone]) - {""}:
-                    blockers[k] = blockers.get(k, 0) + 1
+                _count(died["crowded"], owner[zone])
                 continue
             p = mid * a + nc * b
             score = np.linalg.norm(p - centroid) / 0.02 + width / MAX_GRASP_WIDTH - min(top, 0.03) / 0.03  # near the centroid, narrow, tall
             cands.append(GraspCandidate(np.array([p[0], p[1], top]), float(width), float(yaw), float(score)))
     if not cands:
-        if min_width == np.inf:
-            return Failure("no_grip")
-        if min_width > MAX_GRASP_WIDTH:
-            return Failure("too_wide", {"width_cm": round(min_width * 100, 1)})
-        by = max(blockers, key=blockers.get) if blockers else "旁边的东西"
-        return Failure("crowded", {"by": by})
+        n = {r: sum(d.values()) for r, d in died.items()}
+        if n["covered"] and not n["too_flat"] + n["crowded"]:  # every grip the fingers fit has something lying on it
+            return Failure("covered", {"by": max(died["covered"], key=died["covered"].get)})
+        if not sum(n.values()):
+            return Failure("no_grip") if min_width == np.inf else Failure("too_wide", {"width_cm": round(min_width * 100, 1)})
+        if n["too_flat"] >= n["crowded"]:
+            return Failure("too_flat", {"height_mm": max(died["too_flat"], key=float)})
+        who = {k: v for k, v in {**died["covered"], **died["crowded"]}.items() if k}
+        return Failure("crowded", {"by": max(who, key=who.get) if who else "旁边的东西"})
     cands.sort(key=lambda c: c.score)
     out, fails, checked = [], [], 0
     for c in cands:
@@ -254,11 +267,11 @@ def held_shape(pts: np.ndarray, grip: np.ndarray) -> np.ndarray:
 
 
 def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, shape_yaw: float, width: float,
-               others: dict[str, np.ndarray], feas: Feasibility, max_checks: int = 40) -> tuple[np.ndarray, Approach] | Failure:
+               others: dict[str, np.ndarray], feas: Feasibility, max_checks: int = 40, j6: float | None = None) -> tuple[np.ndarray, Approach] | Failure:
     """First of ``spots`` (N x 2, in order of preference) where the held object fits and can be picked up
     again. ``yaw``: the gripper's yaw now; ``shape``: the held object's outline relative to the grip point
     when the gripper's yaw was ``shape_yaw``; ``width``: its width between the fingers; ``others``: the
-    points of everything else on the table."""
+    points of everything else on the table; ``j6``: joint 6 now (L1 turns the wrist least, as checked here)."""
     ws = feas.ws
     O = np.concatenate(list(others.values())) if others else np.zeros((0, 3))
     tree = cKDTree(O[:, :2]) if len(O) else None
@@ -294,14 +307,14 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
         if not (clear(xy, yaw) or clear(xy, yaw + np.pi)):
             continue
         checked += 1
-        ap = feas.top_down(xy, release_z, yaw)
+        ap = feas.top_down(xy, release_z, yaw, j6=j6)
         if isinstance(ap, Infeasible):
             last = ap
             continue
         if not clear(xy, ap.yaw):
             continue
         u = xy / np.hypot(*xy)
-        again = [feas.top_down(xy + s * REGRASP_MARGIN * u, grip_z, ap.yaw, ring=s == 0) for s in (0, -1, 1)]
+        again = [feas.top_down(xy + s * REGRASP_MARGIN * u, grip_z, ap.yaw) for s in (0, -1, 1)]
         if bad := next((x for x in again if isinstance(x, Infeasible)), None):
             last = bad
             continue

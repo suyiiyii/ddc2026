@@ -475,3 +475,44 @@ def test_full_user_zone_says_where_it_went_instead(make_agent):
     agent.world.observe([board], "t", full=False)  # a board across the whole user zone
     res = agent.run_tool("place", {"where": "user"})
     assert res["ok"] and res["note"].startswith("用户区已满，改放在桌面")
+
+
+def test_grasp_post_condition_ignores_what_the_object_uncovered(make_agent):
+    """Review of 2026-12-05 (seed 7): a screwdriver lifted off the RDK box; on the next look the uncovered box
+    took the screwdriver's id by distance, so "still there", put back, reported a miss. Now the object is held
+    before the look, and only a look-alike as tall on most of its old mask counts as still there."""
+    import copy
+
+    from ddc.perception import Located
+    from ddc.world import Segment
+
+    agent = make_agent(Script())
+    w = agent.world
+    w.tracks.clear()
+
+    def seg(cols, colour, top, length):
+        m = np.zeros((40, 60), bool)
+        m[10:20, cols[0] : cols[1]] = True
+        app = np.zeros(14)
+        app[colour] = 1.0
+        return Segment(Located(np.array([0.30, 0.0, top]), top, 100, length, 0.02, 0.0), (cols[0], 10, cols[1], 20), m, app, area=1e-3)
+
+    class Fast:  # the fast layer, fed by hand
+        seconds = 0.0
+
+        def __init__(self):
+            self.next = []
+
+        def step(self):
+            return w.observe(self.next, "t", frame=object())
+
+    agent.fast = Fast()
+    box, screwdriver = seg((5, 55), 13, 0.05, 0.16), seg((15, 45), 0, 0.08, 0.15)
+    agent.fast.next = [box, screwdriver]
+    _, k = agent.fast.step()
+    before = copy.copy(w.get(k))
+    w.hold(k)
+    agent.fast.next = [seg((5, 55), 13, 0.05, 0.16)]  # lifted: only the box shows, also where the screwdriver lay
+    assert agent._still_there(before) is None and w.held == k
+    agent.fast.next = [box, seg((15, 45), 0, 0.08, 0.15)]  # the fingers took something else: it is still there
+    assert agent._still_there(before) is not None

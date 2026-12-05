@@ -77,16 +77,25 @@ def test_u_shape_is_gripped_on_one_arm_not_across_the_gap(feas):
 
 
 def test_covered_object_is_reported_with_who_covers_it(feas):
+    """Covered is per grip: B over the middle of A leaves no grip on A without B on or beside it."""
     a = box(0.30, 0.0, 0.06, 0.06, z=0.01)
-    b = box(0.30, 0.01, 0.03, 0.03, z=0.03)
-    a = a[np.linalg.norm(a[:, :2] - (0.30, 0.01), axis=1) > 0.02]  # B hides part of A from the camera
+    b = box(0.30, 0.0, 0.05, 0.05, z=0.03)
+    a = a[(np.abs(a[:, 0] - 0.30) > 0.025) | (np.abs(a[:, 1]) > 0.025)]  # B hides A's middle from the camera
     plan = plan_grasp(a, {"B": b}, feas)
-    assert isinstance(plan, Failure) and plan.reason == "covered" and plan.detail["by"] == "B"
+    # Grips across the visible rim have B on them (covered); along it, B is where a finger lands (crowded).
+    assert isinstance(plan, Failure) and plan.reason in ("covered", "crowded") and plan.detail["by"] == "B"
     d = plan.to_dict()
     assert d["ok"] is False and "B" in d["error"] and "B" in d["suggestion"]
     # The lower one lying in a U's gap does not cover the U.
     u = flat(lambda x, y: (((abs(y) >= 0.03) & (abs(y) <= 0.045)) & (abs(x - 0.30) <= 0.05)) | ((x >= 0.34) & (x <= 0.35) & (abs(y) <= 0.045)), z=0.02)
     assert isinstance(plan_grasp(u, {"S": box(0.30, 0.0, 0.02, 0.02, z=0.005)}, feas), list)
+    # B on one end of a bar: a third of B sits within 1 cm of where the bar shows -> on it, whole bar covered.
+    bar = box(0.30, 0.0, 0.02, 0.12, z=0.01)
+    on_end = box(0.30, 0.04, 0.03, 0.03, z=0.03)
+    plan = plan_grasp(bar[bar[:, 1] < 0.025], {"B": on_end}, feas)
+    assert isinstance(plan, Failure) and plan.reason == "covered" and plan.detail["by"] == "B"
+    # A taller box 2 cm beside the bar is not on it.
+    assert isinstance(plan_grasp(bar, {"C": box(0.34, 0.0, 0.03, 0.03, z=0.05)}, feas), list)
 
 
 def test_too_wide_and_out_of_reach_failures(feas):
@@ -112,12 +121,13 @@ def test_crowded_fingers_have_nowhere_to_land(feas):
 
 
 def test_placed_object_can_be_picked_up_again(feas):
-    """A spot is taken only if the arm can grip there again 2 cm either way (perception error); the
-    arm's reach decides that, not the 0.42 m ring. Where the arm cannot reach down, the spot is refused."""
+    """A spot is taken only if it can be gripped again 1 cm either way (perception error), inside the
+    0.42 m ring that pick also keeps to. Where the arm cannot reach down, the spot is refused."""
     shape = box(0, 0, 0.06, 0.03)[:, :2]
-    xy, ap = plan_place(np.array([[0.415, 0.0]]), 0.02, 0.0, shape, 0.0, 0.03, {}, feas)
+    xy, ap = plan_place(np.array([[0.415, 0.0], [0.405, 0.0]]), 0.02, 0.0, shape, 0.0, 0.03, {}, feas)
+    np.testing.assert_allclose(xy, (0.405, 0.0))  # 0.415 + 1 cm is out of the ring: a later pick would refuse it
     for s in (-1, 0, 1):
-        assert isinstance(feas.top_down(xy + s * REGRASP_MARGIN * xy / np.hypot(*xy), grasp_heights(0.02)[0], ap.yaw, ring=s == 0), Approach)
+        assert isinstance(feas.top_down(xy + s * REGRASP_MARGIN * xy / np.hypot(*xy), grasp_heights(0.02)[0], ap.yaw), Approach)
     tall = plan_place(np.array([[0.415, 0.0], [0.30, 0.0]]), 0.15, 0.0, shape, 0.0, 0.03, {}, feas)  # a 15 cm tall top at the edge
     assert isinstance(tall, tuple) and np.allclose(tall[0], (0.30, 0.0))
 
@@ -138,3 +148,46 @@ def test_candidates_are_ranked_and_feasible(feas):
     assert [c.score for c in plan] == sorted(c.score for c in plan)
     assert abs(np.cos(plan[0].yaw)) < 0.3  # closes across the 2 cm side (along x... the bar's short axis is x)
     assert not isinstance(feas.top_down((0.30, 0.05), 0.03, 0.0), Infeasible)
+
+
+def _clutter(seed):
+    """Clutter scene, parked arm, ground-truth segmentation; points per object name (tests only)."""
+    from ddc.backend import open_rig
+    from ddc.planning import track_points
+    from ddc.world import Segment, WorldModel, appearance, segment_of
+
+    rig = open_rig("sim", scene="clutter", seed=seed)
+    rig.world.settle(0.3)
+    sk = Skills(rig.arm, rig.cameras["overhead"], rig.T_base_overhead(), None, poses=poses.load(include_sim_handover=True))
+    sk.go_pose("park")
+    frame, masks, names = rig.cameras["overhead"].read_segmented(names=True)
+    T = rig.cameras["overhead"].true_pose()
+    wm = WorldModel()
+    segs, kept = [], []
+    for m, n in zip(masks, names):
+        s = segment_of(frame, T, m, name=n, with_crop=False)
+        if s is not None:
+            segs.append(s)
+            kept.append(n)
+    ids = wm.observe(segs, "gt", frame=frame)
+    pts = {n: track_points(wm.get(k), frame, T, wm.frame_seq) for n, k in zip(kept, ids)}
+    return rig, sk, pts
+
+
+def test_clutter_seed2_covered_only_what_lies_under_something():
+    """Review of 2026-12-05: the banana was "under the can" (172 can points in its convex outline, none on the
+    banana) and the red tape "under the cup" with no contact. Judged on the object's own cells now."""
+    rig, sk, pts = _clutter(2)
+    try:
+        def verdict(name):
+            return plan_grasp(pts[name], {k: v for k, v in pts.items() if k != name}, sk.feas, 1)
+
+        for name in ("banana", "red_tape"):
+            v = verdict(name)
+            assert not (isinstance(v, Failure) and v.reason == "covered"), (name, v)
+        assert isinstance(verdict("tweezers"), Failure)  # under the cable and the red tape (and 3 mm thin anyway)
+        v = verdict("rdk_x5_box")  # the notebook lies on it: no grip, and it is named
+        assert isinstance(v, Failure) and v.reason in ("covered", "crowded") and v.detail["by"] == "notebook"
+    finally:
+        rig.close()
+

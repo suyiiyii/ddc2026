@@ -153,11 +153,13 @@ class Skills:
         x = self.tcp_pose()[:3, 0]
         return float(np.arctan2(x[1], x[0]))
 
-    def _over(self, xy, z_low: float, yaw: float, z_high: float | None = None) -> Approach | None:
+    def _over(self, xy, z_low: float, yaw: float, z_high: float | None = None, j6: float | None = None) -> Approach | None:
         """Check the vertical line over ``xy`` down to ``z_low`` (``Feasibility.top_down``: yaw or yaw + pi),
         then rise in place and cross to its top on exactly the checked joints. None (nothing moved) if
-        the line is infeasible; ``self.infeasible`` says why."""
-        ap = self.feas.top_down(xy, z_low, yaw, z_high)
+        the line is infeasible; ``self.infeasible`` says why. Callers go down and back up with ``move_j``
+        to ``ap.low`` / ``ap.above``: the checked solution, never a fresh IK that could pick another branch
+        near the table (the real ``move_l`` is joint-interpolated anyway)."""
+        ap = self.feas.top_down(xy, z_low, yaw, z_high, j6)
         if isinstance(ap, Infeasible):
             self.infeasible = ap
             self._refuse()
@@ -170,7 +172,7 @@ class Skills:
     def _travel(self, xy, z: float, yaw: float) -> bool:
         """Rise in place, cross at transit height, descend to ``z``: never sweep low over the table."""
         ap = self._over(xy, z, yaw)
-        return ap is not None and self.move_tcp((xy[0], xy[1], z), ap.yaw, line=True)
+        return ap is not None and self.arm.move_j(ap.low)
 
     def move_to(self, target) -> bool:
         """L1 ``move_to``: a taught pose by name, or hover the fingertips at a base-frame point."""
@@ -201,11 +203,10 @@ class Skills:
         ap = self._over(p, grip_z, yaw, max(pre_z, self.ws.transit_z))  # the whole down-and-up line, checked first
         if ap is None or not self.arm.set_gripper(open_w):
             return False
-        yaw = ap.yaw
-        if not (self.move_tcp((p[0], p[1], pre_z), yaw, line=True) and self.move_tcp((p[0], p[1], grip_z), yaw, line=True)):
+        if not self.arm.move_j(ap.low):
             return False
         self.arm.set_gripper(0.0, force)
-        lifted = self.move_tcp((p[0], p[1], max(pre_z, self.ws.transit_z)), yaw, line=True)
+        lifted = self.arm.move_j(ap.above)
         self._held_w = self.arm.gripper_width()  # fingers stopped on the object: its width between them
         self.holding = self._held_w > 0.003
         return lifted and self.holding
@@ -225,11 +226,11 @@ class Skills:
 
     def _release_at_point(self, p) -> bool:
         down = release_height(p[2])
-        ap = self._over(p, down, self._yaw())
+        ap = self._over(p, down, self._yaw(), j6=self.arm.joint_angles()[5])  # least wrist turn: the object keeps its heading
         if ap is None:
             return False
         yaw = ap.yaw
-        if not self.move_tcp((p[0], p[1], down), yaw, line=True):
+        if not self.arm.move_j(ap.low):
             # The held object touched down early (it slid in the fingers while carried): that is "placed".
             # Anything else (no IK, e-stop, still far above) is a real failure.
             if self.arm.status()["arm_status"] != "NORMAL" or self.tcp_pose()[2, 3] - down > 0.03:
@@ -238,7 +239,7 @@ class Skills:
         if not released:  # fingers pinned by the object pressed on the table (sim: pliers): ease up 1 cm, open again
             here = self.tcp_pose()[:3, 3]
             released = self.move_tcp((p[0], p[1], here[2] + 0.01), yaw, line=True) and self._open()
-        self.move_tcp((p[0], p[1], self.ws.transit_z), yaw, line=True)
+        self.arm.move_j(ap.above)
         return released
 
     def _release_at_pose(self, name: str) -> bool:

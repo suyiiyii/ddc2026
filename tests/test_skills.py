@@ -120,10 +120,11 @@ def test_resume_failure_returns_false(world, skills, monkeypatch):
 
 
 def test_failed_lift_fails_the_grasp(world, skills, monkeypatch):
+    loc = skills.find("red").located
     calls = []
-    move_l = world.arm.move_l
-    monkeypatch.setattr(world.arm, "move_l", lambda T, **kw: (calls.append(T), len(calls) < 3 and move_l(T, **kw))[1])  # 3rd = lift
-    assert not grasp(skills, skills.find("red").located)
+    move_j = world.arm.move_j
+    monkeypatch.setattr(world.arm, "move_j", lambda q, **kw: (calls.append(q), len(calls) < 3 and move_j(q, **kw))[1])  # over, down, 3rd = lift
+    assert not grasp(skills, loc)
     assert len(calls) == 3 and skills.holding  # closed on it but not lifted: still in the fingers
 
 
