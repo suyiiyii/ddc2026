@@ -59,7 +59,8 @@ def jobs(cfg: dict, schemes: list[str], only: list[str], repeat: int, out: Path)
         env = {**cfg.get("env", {}), **sch.get("env", {})}
         todo += [{"scheme": sn, "scenario": n, "rep": r, "env": env, "out": out / sn / f"{n}-{r}.json",
                   "runs": out / "runs" / sn / f"{n}-{r}"} for r in range(repeat) for n in names]
-    todo.sort(key=lambda j: j["rep"])  # every scheme's first repeat before any second one: a cut-short matrix still compares
+    # first repeat of everything before any second one, scenario by scenario across schemes: a cut-short matrix still compares
+    todo.sort(key=lambda j: (j["rep"], names.index(j["scenario"])))
     return todo, skipped
 
 
