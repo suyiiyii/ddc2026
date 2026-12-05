@@ -11,7 +11,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-sim = ["mujoco>=3.3"]
+sim = [
+    "mujoco>=3.3",
+    "onnxruntime>=1.20",
+]
 # Only to rebuild assets/sim/real from the downloaded originals (assets/sim/real/build.py).
 assets = ["trimesh>=4", "fast-simplification>=0.1", "coacd>=1.0", "pillow>=10"]
 # Hardware backend (RDK S100P or X5 / any Linux with can0 + Orbbec cameras). Offline aarch64 wheels: vendor/.

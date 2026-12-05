@@ -17,7 +17,7 @@ import mujoco
 import numpy as np
 
 from .perception import ColorDetector
-from .sim.world import SimWorld
+from .sim.world import SimWorld, calibrated_overhead
 from .skills import Skills
 
 
@@ -75,7 +75,7 @@ def main() -> None:
             detector = VLMDetector.from_env()
         else:
             detector = ColorDetector()
-        skills = Skills(world.arm, cam, cam.true_pose(), detector)
+        skills = Skills(world.arm, cam, calibrated_overhead(world.cfg), detector)
         res = skills.find(args.query)
         if res is None:
             print(f"not found: {args.query!r}")

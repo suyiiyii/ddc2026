@@ -63,12 +63,26 @@ class CameraMount:
     fovy_deg: float  # vertical field of view of the depth-aligned colour stream
     min_depth: float  # metres; closer readings are reported as 0 like the real sensor
     max_depth: float
+    # Depth imperfections of the real sensor (on site 2026-12-05: 86 % valid on the overhead 335, ~91 % on
+    # the wrist 305; holes at edges and on thin or shiny things). shortcut: tuned on the valid share only,
+    # no material model (shiny metal reads fine here); measure the error spread on site if grasps miss.
+    depth_sigma: float = 0.004  # Gaussian noise sigma = depth_sigma * z**2 (m), ~1 mm at 0.5 m
+    edge_holes: float = 0.6  # chance a pixel beside a > 1 cm depth jump reads 0
+    blob_holes: float = 0.0  # share of 16 x 16 px blocks that read 0
 
 
 # Datasheet values (Orbbec Gemini 330 series V1.6, Gemini 305 V1.1) at the colour modes we will use.
 # Full resolution matters: hand-eye calibration at 640x360 was ~10x less accurate (sim-measured).
-GEMINI_335 = CameraMount("overhead", 1280, 720, fovy_deg=55.0, min_depth=0.10, max_depth=3.0)
-GEMINI_305 = CameraMount("wrist", 1280, 800, fovy_deg=68.0, min_depth=0.04, max_depth=0.6)
+GEMINI_335 = CameraMount("overhead", 1280, 720, fovy_deg=55.0, min_depth=0.10, max_depth=3.0, blob_holes=0.01)
+GEMINI_305 = CameraMount("wrist", 1280, 800, fovy_deg=68.0, min_depth=0.04, max_depth=0.6, blob_holes=0.09)
+
+
+def venue_overhead(x: float = 0.59, height: float = 0.339, tilt_deg: float = 47.1):
+    """(pos, target) of the overhead 335 as mounted at the venue (ddc-ops records/2026-12-05-2000: 33.9 cm
+    above the desk, optical axis 47.1 deg off vertical, on the people's side looking back at the arm).
+    ``x`` (camera in front of the base) is an estimate: the base sits at about v = 200 of 720 in the
+    on-site photo, 60 deg off vertical, i.e. 0.339 * tan(60 deg) = 0.59 m. Not measured."""
+    return (x, 0.0, height), (x - height * math.tan(math.radians(tilt_deg)), 0.0, 0.0)
 
 
 def default_objects() -> list[SimObject]:
@@ -432,9 +446,11 @@ def _settle(objs: list[SimObject], seed: int) -> dict[str, list[float]]:
 @dataclass
 class SceneConfig:
     objects: list[SimObject] = field(default_factory=default_objects)
-    # Overhead camera: above and slightly in front of the workspace, looking down at the target.
-    overhead_pos: tuple[float, float, float] = (0.55, 0.0, 0.75)
-    overhead_target: tuple[float, float, float] = (0.30, 0.0, 0.0)
+    # Overhead camera: the venue mount by default (``venue_overhead``; DDC_SIM_OVERHEAD="x,height,tilt" in open_rig).
+    # Until 2026-12-06 it hung at (0.55, 0, 0.75) looking down at (0.30, 0, 0).
+    overhead_pos: tuple[float, float, float] = venue_overhead()[0]
+    overhead_target: tuple[float, float, float] = venue_overhead()[1]
+    depth_noise: bool = True  # cameras add the real sensors' noise and holes (CameraMount); False = perfect depth
     # Wrist camera on the gripper housing, offset along flange +y (perpendicular to finger travel)
     # and tilted so its optical axis crosses the tool axis this far beyond the fingertips.
     wrist_offset: tuple[float, float, float] = (0.0, 0.06, 0.07)

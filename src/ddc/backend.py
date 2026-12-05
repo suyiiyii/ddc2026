@@ -33,16 +33,23 @@ class Rig:
     world: object | None = None  # SimWorld for the sim backend (ground truth, stepping)
     _closers: list[Callable[[], None]] = field(default_factory=list)
     live_extrinsics: Callable[[], np.ndarray] | None = None  # "overhead" camera rides on the arm
+    _sim_T: np.ndarray | None = None  # sim: overhead extrinsics from the sim calibration run
 
-    def T_base_overhead(self, path: Path = calib.DEFAULT_PATH) -> np.ndarray | Callable[[], np.ndarray]:
-        """Calibrated overhead extrinsics; the sim falls back to ground truth when uncalibrated.
-        A camera on the arm gets a callable instead, evaluated per frame by ``Skills``."""
+    def T_base_overhead(self, path: Path | None = None) -> np.ndarray | Callable[[], np.ndarray]:
+        """Calibrated overhead extrinsics from ``path`` (default: calib/handeye.json on hardware). The sim,
+        without a path, calibrates like the real rig (board in the gripper, once per rig), never reading the
+        camera's true pose. A camera on the arm gets a callable instead, evaluated per frame by ``Skills``."""
         if self.live_extrinsics is not None:
             return self.live_extrinsics
+        if path is None and self.world is not None:
+            if self._sim_T is None:
+                from .sim.world import calibrated_overhead
+
+                self._sim_T = calibrated_overhead(self.world.cfg)
+            return self._sim_T
+        path = calib.DEFAULT_PATH if path is None else path
         if Path(path).exists() and "T_base_overhead" in (c := calib.load(path)):
             return c["T_base_overhead"]
-        if self.world is not None:
-            return self.cameras["overhead"].true_pose()
         raise FileNotFoundError(f"{path}: run `python -m ddc.calibrate overhead --backend real` first")
 
     def close(self) -> None:
@@ -106,10 +113,12 @@ def open_rig(backend: str, board: str | None = None, drawers: bool = False, scen
     if scene != "default" and (backend != "sim" or board is not None or drawers):
         raise ValueError("the detailed tools scene is available only in plain sim tabletop mode")
     if backend == "sim":
-        from .sim.scene import CLUTTER_SEED, TABLE_COLOURS, SceneConfig, clutter_objects, real_objects, tool_objects
+        from .sim.scene import CLUTTER_SEED, TABLE_COLOURS, SceneConfig, clutter_objects, real_objects, tool_objects, venue_overhead
         from .sim.world import SimWorld
 
         rgba = {"table_rgba": TABLE_COLOURS[table or ("black" if scene == "clutter" else "wood")]}
+        if mount := os.environ.get("DDC_SIM_OVERHEAD"):  # "x,height,tilt_deg" of the overhead camera (venue_overhead)
+            rgba["overhead_pos"], rgba["overhead_target"] = venue_overhead(*map(float, mount.split(",")))
 
         if drawers:
             from .drawers import DrawerBox, Inventory
@@ -120,6 +129,7 @@ def open_rig(backend: str, board: str | None = None, drawers: bool = False, scen
                     objects=_drawer_sim_objects(box, Inventory()),
                     drawer_box=box,
                     wrist_camera_geom=True,
+                    **{k: v for k, v in rgba.items() if k != "table_rgba"},
                 )
             )
         elif scene == "tools":

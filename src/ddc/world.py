@@ -3,9 +3,9 @@ perception, the Agent, the console and the run log. It only describes the presen
 
 - ``WorldModel``: thread-safe set of 物体 (``Track``: stable letter id, geometry, name), what the
   gripper holds, and a 版本 (``version``) that goes up by one on every change.
-- 快层 ``FastPerception``: segmentation + tracking, geometry only. A segmenter hands over instance
-  masks without names (sim: MuJoCo segmentation rendering, ``SimCamera.read_segmented``; real, later:
-  YOLOE on the S100P BPU behind the same ``read`` callable); masks + depth + extrinsics give each
+- 快层 ``YoloeFastPerception``: segmentation + tracking, geometry only. YOLOE hands over instance masks
+  (its names are not used): on the S100P BPU, in the sim the same model as ONNX on the rendered frame
+  (仿真只模拟硬件; MuJoCo segmentation rendering is ground truth for tests only); masks + depth + extrinsics give each
   object's position and size, and ``WorldModel.observe`` associates them with known objects by 3D
   position (plus appearance for objects that moved far). New or moved objects become 待命名.
 - 慢层 ``Namer``: a background thread that names every pending object with one vision-LLM call per
@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
+from . import robot
 from .interfaces import RGBDFrame
 from .perception import Detection, Located, locate
 
@@ -37,6 +38,7 @@ APPEARANCE_SAME = 0.6  # histogram intersection: a far-moved or returning object
 OCCLUDED = 0.5  # a mask below this share of the object's last full area is partly hidden: keep the old geometry
 MISS_LIMIT = 3  # full observations without an object before it is gone
 HELD_Z = 0.10  # a top surface this high is in the gripper, not on the table
+FAST_SCORE = 0.25  # YOLOE score threshold of the fast layer (scripts/eval_perception.py --score to compare)
 
 
 def letter(n: int) -> str:
@@ -361,8 +363,9 @@ def _hidden(t: Track, frame: RGBDFrame, T_base_cam: np.ndarray) -> bool:
 class FastPerception:
     """快层: one call to ``step()`` reads a frame with unnamed instance masks and updates the world model.
 
-    ``read()`` -> (RGBDFrame, list of (H, W) bool masks); masks carry no names on purpose, so the sim
-    (MuJoCo segmentation) and the real segmenter (YOLOE: masks good, names unreliable) look alike.
+    ``read()`` -> (RGBDFrame, list of (H, W) bool masks); masks carry no names on purpose: YOLOE's names
+    are unreliable, the slow layer names. The app uses ``YoloeFastPerception``; a ``read`` from MuJoCo
+    segmentation rendering (``SimCamera.read_segmented``) is ground truth for tests and evaluation only.
     The sim steps it on the thread that owns the rig (MuJoCo's GL contexts are bound to it):
     ``Agent`` calls it before each utterance and after each arm motion, the console when idle.
     shortcut: no background thread yet; the real backend gets one with the YOLOE segmenter.
@@ -375,17 +378,25 @@ class FastPerception:
         self._last = -math.inf
         self.seconds = 0.0  # duration of the last step
 
-    def step(self) -> list[str]:
-        t0 = time.monotonic()
-        frame, masks = self.read()
-        T = self.T() if callable(self.T) else self.T
+    def segments(self, frame: RGBDFrame, masks: list[np.ndarray], T: np.ndarray) -> list[Segment]:
+        """The located segments of one frame that go into the world model."""
         segs = []
         for m in masks:
             if m.sum() < self.min_area:
                 continue
             s = segment_of(frame, T, m)
-            if s is not None and s.located.top_z < HELD_Z:  # higher up it is in the gripper
+            if s is not None and self.keep(s):
                 segs.append(s)
+        return segs
+
+    def keep(self, s: Segment) -> bool:
+        return s.located.top_z < HELD_Z  # higher up it is in the gripper
+
+    def step(self) -> list[str]:
+        t0 = time.monotonic()
+        frame, masks = self.read()
+        T = self.T() if callable(self.T) else self.T
+        segs = self.segments(frame, masks, T)
         ids = self.world.observe(segs, source=f"{self.name}@{frame.timestamp:.2f}", frame=frame, hidden=lambda t: _hidden(t, frame, T))
         self._last = time.monotonic()
         self.seconds = self._last - t0
@@ -396,6 +407,67 @@ class FastPerception:
         if time.monotonic() - self._last >= self.period:
             return self.step()
         return None
+
+
+class YoloeFastPerception(FastPerception):
+    """快层 on YOLOE, the same on the board (BPU) and in the sim (ONNX): the overhead frame through the
+    prompt-free detector, masks only, minus what cannot be an object on the bench: background (a mask over
+    ``MAX_SHARE`` of the frame: table, floor), a duplicate (mostly inside a better-scoring mask), anything
+    outside the table area around the reach ring, and the arm itself from its reported pose (its base, a
+    high segment along the arm, a gripper down at the table). Unlike the old layer, a high segment away from
+    the arm stays: the top of a pile is not in the gripper. Only what the real rig gives: camera frames, arm state, calibrated extrinsics."""
+
+    MAX_SHARE = 0.25  # a 30 x 20 cm notebook at 0.45 m covers ~15 % of the 1280 x 720 frame
+    DUP = 0.6  # share of a mask inside a better one that makes it a duplicate (a part, a second name)
+    BASE_M = 0.10  # within this radius of the base origin it is the arm (the reach ring starts at 0.15 m)
+    ARM_M = 0.05  # xy half-width of the arm (and of a gripper down at the table)
+    REACH_MARGIN_M = 0.2  # objects this far beyond the reach ring still count (to say "too far")
+
+    def __init__(self, world: WorldModel, camera, detector, T_base_cam, arm, workspace, **kw):
+        self.camera, self.detector, self.arm, self.ws = camera, detector, arm, workspace
+        super().__init__(world, self._read, T_base_cam, name="yoloe", **kw)
+
+    def _read(self) -> tuple[RGBDFrame, list[np.ndarray]]:
+        frame = self.camera.read()
+        return frame, self.masks(frame.rgb)
+
+    def masks(self, rgb: np.ndarray) -> list[np.ndarray]:
+        out: list[np.ndarray] = []
+        taken = np.zeros(rgb.shape[:2], bool)
+        for d in self.detector.infer(rgb):  # best first
+            m = d.mask
+            if m is None or not m.any() or m.mean() > self.MAX_SHARE:
+                continue
+            if (m & taken).sum() > self.DUP * m.sum():
+                continue
+            out.append(m & ~taken)  # pixels go to the better mask: overlapping masks would double-count depth
+            taken |= m
+        return out
+
+    def keep(self, s: Segment) -> bool:
+        p = s.located.position
+        r = float(np.hypot(p[0], p[1]))
+        if p[2] < -0.01 or p[0] < self.ws.min_x - 0.1 or r > self.ws.r_max + self.REACH_MARGIN_M:
+            return False  # floor, behind the arm, off the bench
+        if r < self.BASE_M:
+            return False  # the arm's base (and the arm folded over it in the park pose)
+        flange = self.arm.flange_pose()
+        tcp = (flange @ robot.T_FLANGE_TCP)[:3, 3]
+        if s.located.top_z >= HELD_Z:
+            # High up: the arm itself or what it holds if it lies along the arm (all links are in the vertical
+            # plane of joint 1, so in xy the arm is a line through the base), else the top of a pile.
+            d = flange[:2, 3] if np.linalg.norm(flange[:2, 3]) > 0.02 else tcp[:2]
+            d = d / max(float(np.linalg.norm(d)), 1e-9)
+            reach = max(float(np.linalg.norm(tcp[:2])), float(np.linalg.norm(flange[:2, 3]))) + self.ARM_M
+            return _dist_to_segment(p[:2], -0.2 * d, reach * d) > self.ARM_M + 0.03
+        # Low: only a gripper down at the table can look like an object.
+        return not (tcp[2] < HELD_Z + 0.05 and np.linalg.norm(p[:2] - tcp[:2]) < self.ARM_M)
+
+
+def _dist_to_segment(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    ab = b - a
+    t = float(np.clip(np.dot(p - a, ab) / max(float(np.dot(ab, ab)), 1e-12), 0.0, 1.0))
+    return float(np.linalg.norm(p - (a + t * ab)))
 
 
 NAME_PROMPT = """You are the eyes of a robot arm on a workbench. The image is a grid of {n} tiles numbered 1 to {n}.

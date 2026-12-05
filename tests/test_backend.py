@@ -4,14 +4,19 @@ import pytest
 from ddc import calib
 from ddc.backend import _mode, open_rig
 from ddc.drawers import DrawerBox, Inventory
+from ddc.geometry import rotation_error
 
 
-def test_sim_rig_and_overhead_fallback(tmp_path):
+def test_sim_rig_calibrates_overhead_instead_of_reading_truth(tmp_path):
     rig = open_rig("sim")
     try:
         assert set(rig.cameras) == {"overhead", "wrist"}
-        missing = tmp_path / "none.json"
-        np.testing.assert_allclose(rig.T_base_overhead(missing), rig.cameras["overhead"].true_pose())
+        T, truth = rig.T_base_overhead(), rig.cameras["overhead"].true_pose()
+        assert not np.array_equal(T, truth)  # from the board-in-gripper calibration, not the true pose
+        assert np.linalg.norm(T[:3, 3] - truth[:3, 3]) < 0.003 and rotation_error(T[:3, :3], truth[:3, :3]) < np.radians(0.5)
+        assert rig.T_base_overhead() is T  # once per rig
+        with pytest.raises(FileNotFoundError):
+            rig.T_base_overhead(tmp_path / "none.json")
         p = tmp_path / "h.json"
         calib.save(p, T_base_overhead=np.eye(4))
         np.testing.assert_array_equal(rig.T_base_overhead(p), np.eye(4))
@@ -71,3 +76,26 @@ def test_mode_parsing_and_bad_backend():
     assert _mode("1280x800@30") == (1280, 800, 30)
     with pytest.raises(ValueError):
         open_rig("gazebo")
+
+
+def test_sim_overhead_is_the_venue_mount_and_configurable(monkeypatch):
+    from ddc.geometry import invert, transform_points
+
+    rig = open_rig("sim")
+    try:
+        T = rig.cameras["overhead"].true_pose()
+        assert abs(T[2, 3] - 0.339) < 1e-6  # 33.9 cm above the desk
+        axis = T[:3, 2]  # OpenCV +z = optical axis
+        assert abs(np.degrees(np.arccos(-axis[2])) - 47.1) < 0.01 and axis[0] < 0  # tilted back toward the arm
+        u, v = rig.cameras["overhead"].intrinsics().project(transform_points(invert(T), np.zeros(3)))[0]
+        assert abs(u - 639.5) < 1 and v < 360  # arm base at the top centre, people at the bottom edge
+        # place(我的…) grids along image right / down (Agent._grid): still base +y / +x, as with the old mount
+        assert np.allclose(T[:3, 0], (0, 1, 0), atol=1e-6) and T[0, 1] > 0.5 and abs(T[1, 1]) < 1e-6
+    finally:
+        rig.close()
+    monkeypatch.setenv("DDC_SIM_OVERHEAD", "0.6,0.4,40")
+    rig = open_rig("sim")
+    try:
+        assert np.allclose(rig.cameras["overhead"].true_pose()[:3, 3], (0.6, 0.0, 0.4))
+    finally:
+        rig.close()

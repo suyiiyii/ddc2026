@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 
+import cv2
 import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -30,9 +31,10 @@ class SimWorld:
         self.data = mujoco.MjData(self.model)
         self._step_hooks: list[Callable[[], None]] = []
         self.arm = SimArm(self)
+        noise = self.cfg.depth_noise
         self.cameras = {
-            GEMINI_335.name: SimCamera(self, GEMINI_335),
-            GEMINI_305.name: SimCamera(self, GEMINI_305),
+            GEMINI_335.name: SimCamera(self, GEMINI_335, noise),
+            GEMINI_305.name: SimCamera(self, GEMINI_305, noise),
         }
         self.arm.reset(robot.READY_JOINTS, gripper_width)
 
@@ -64,6 +66,23 @@ class SimWorld:
     def close(self) -> None:
         for cam in self.cameras.values():
             cam.close()
+
+
+def calibrated_overhead(cfg: SceneConfig, n: int = 20) -> np.ndarray:
+    """``T_base_overhead`` found the way the real one is: hand-eye calibration with the ChArUco board in the
+    gripper (``ddc.calibrate``), in a separate world with the same overhead mount. Never the true pose.
+    Sim residual is ~0.3 mm / 0.05 deg (no image noise); on site expect ~2 mm / 0.5 deg."""
+    from .. import calib
+    from ..calibrate import SIM_OVERHEAD_NOMINAL
+
+    w = SimWorld(SceneConfig(board="gripper", objects=[], overhead_pos=cfg.overhead_pos, overhead_target=cfg.overhead_target))
+    try:
+        samples = calib.collect(w.arm, w.cameras["overhead"], SIM_OVERHEAD_NOMINAL, n=n)
+        if len(samples) < 12:  # same acceptance as python -m ddc.calibrate
+            raise RuntimeError(f"sim overhead calibration saw the board in only {len(samples)}/{n} poses; move SIM_OVERHEAD_NOMINAL")
+        return calib.solve(samples, eye_in_hand=False).T
+    finally:
+        w.close()
 
 
 class SimArm:
@@ -241,10 +260,12 @@ class SimArm:
 class SimCamera:
     """Renders depth-aligned RGB-D like an Orbbec camera with D2C alignment enabled."""
 
-    def __init__(self, world: SimWorld, mount: CameraMount):
+    def __init__(self, world: SimWorld, mount: CameraMount, noise: bool = True):
         self.world = world
         self.name = mount.name
         self.mount = mount
+        self.noise = noise
+        self._rng = np.random.default_rng(0)  # same frames for the same run
         m = world.model
         self._cam_id = m.camera(mount.name).id
         # Keep both renderers alive for the camera's lifetime: dropping a mujoco.Renderer while
@@ -276,12 +297,31 @@ class SimCamera:
         rgb = self._rgb.render().copy()
         self._depth.update_scene(d, camera=self._cam_id)
         depth = self._depth.render().astype(np.float32)
+        if self.noise:
+            depth = self._degrade(depth)
         depth[(depth < self.mount.min_depth) | (depth > self.mount.max_depth)] = 0.0
         return RGBDFrame(rgb=rgb, depth_m=depth, intrinsics=self._intr, timestamp=self.world.time)
 
-    def read_segmented(self) -> tuple[RGBDFrame, list[np.ndarray]]:
-        """A frame plus one boolean mask per visible loose object (MuJoCo segmentation rendering),
-        in no meaningful order and without names: the fast layer must not learn what the objects are."""
+    def _degrade(self, depth: np.ndarray) -> np.ndarray:
+        """Real-sensor depth: distance-dependent noise, holes beside depth jumps (edges, thin things) and
+        random hole blobs, with the parameters of ``self.mount``."""
+        m, rng = self.mount, self._rng
+        valid = depth > 0
+        out = depth + (rng.standard_normal(depth.shape, np.float32) * (m.depth_sigma * depth * depth)).astype(np.float32)
+        k = np.ones((3, 3), np.uint8)
+        jump = (cv2.dilate(depth, k) - cv2.erode(depth, k)) > 0.01
+        holes = jump & (rng.random(depth.shape) < m.edge_holes)
+        if m.blob_holes:
+            H, W = depth.shape
+            blocks = rng.random((-(-H // 16), -(-W // 16))) < m.blob_holes
+            holes |= np.kron(blocks, np.ones((16, 16), bool))[:H, :W]
+        out[holes | ~valid] = 0.0
+        return out
+
+    def read_segmented(self, names: bool = False):
+        """A frame plus one boolean mask per visible loose object (MuJoCo segmentation rendering), without
+        names unless ``names`` (then a third item: the body names). Ground truth for tests and evaluation only
+        (仿真只模拟硬件); the app's fast layer runs YOLOE on ``read()``."""
         frame = self.read()
         if self._seg is None:
             self._seg = mujoco.Renderer(self.world.model, self.mount.height, self.mount.width)
@@ -292,7 +332,9 @@ class SimCamera:
         geom = np.where(ids[..., 1] == mujoco.mjtObj.mjOBJ_GEOM, ids[..., 0], -1)
         body = np.where(geom >= 0, m.body_rootid[m.geom_bodyid[np.clip(geom, 0, None)]], -1)  # parts of one object share the root
         loose = np.where((body >= 0) & self._loose[np.clip(body, 0, None)], body, -1)
-        return frame, [loose == b for b in np.unique(loose) if b >= 0]
+        bodies = [b for b in np.unique(loose) if b >= 0]
+        masks = [loose == b for b in bodies]
+        return (frame, masks, [m.body(b).name for b in bodies]) if names else (frame, masks)
 
     def true_pose(self) -> np.ndarray:
         """Ground-truth ``T_base_cam`` in the OpenCV camera convention (sim only)."""

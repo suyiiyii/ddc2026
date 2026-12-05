@@ -159,8 +159,6 @@ class FallbackDetector:
 def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, runlog: RunLog | None = None) -> Agent:
     """``perception``: one of PERCEPTIONS. Model calls go through ``runlog`` (llm.jsonl), tagged by purpose."""
     rl = runlog or RunLog()
-    if perception == "world" and rig.world is None:
-        raise SystemExit("--perception world needs the sim for now (the YOLOE fast layer is not wired yet); use hybrid on the board")
     if perception in ("world", "vlm", "hybrid"):
         from .vlm import VLMDetector
 
@@ -194,9 +192,11 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
     agent = Agent(skills, LLM.from_env(transport=rl.transport("agent")), memory=memory, readonly=rig.backend == "ros-readonly", runlog=rl)
     agent.world.listeners.append(rl.world)
     if perception == "world":
-        from .world import FastPerception, Namer
+        from .world import Namer, YoloeFastPerception
+        from .yoloe import YoloeDetector
 
-        agent.fast = FastPerception(agent.world, rig.cameras["overhead"].read_segmented, skills.T_base_overhead)
+        # 快层: YOLOE on the board's BPU, the same model as ONNX in the sim (仿真只模拟硬件: no segmentation rendering)
+        agent.fast = YoloeFastPerception(agent.world, rig.cameras["overhead"], YoloeDetector(), skills.T_base_overhead, rig.arm, skills.ws)
         agent.resolver = vlm("resolve")
         namer = vlm("namer")
         namer.model = os.environ.get("DDC_NAMER_MODEL", "qwen4-max")

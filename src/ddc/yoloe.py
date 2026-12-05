@@ -10,13 +10,21 @@ Pre/post-processing follows D-Robotics' sample (Apache-2.0)
 ``/app/pydev_demo/05_open_instance_seg_sample/01_yoloe11_seg/yoloe11_seg.py`` and
 ``/app/pydev_demo/utils/``, rewritten to dequantize only the anchors that pass the score threshold
 and to return full-frame masks. ``hbm_runtime`` exists only on the board and is imported lazily.
+
+Off the board (the MuJoCo sim on a laptop) the same network runs as ONNX on onnxruntime
+(``OnnxRuntime``): exported from the same Ultralytics ``yoloe-11s-seg-pf.pt`` with the board's output
+layout and NV12 input, so everything after ``run()`` is shared. Get it with ``scripts/fetch_yoloe_onnx.sh``.
+Weights: Ultralytics YOLOE, AGPL-3.0.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import json
+import os
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -25,6 +33,7 @@ from .perception import SCAN_QUERY, Detection
 
 MODEL_PATH = "/opt/hobot/model/s100/basic/yoloe_11s_seg_pf_nashe_640x640_nv12.hbm"
 LABELS_PATH = "/app/res/labels/coco_extended.names"
+ONNX_PATH = Path(os.environ.get("DDC_YOLOE_ONNX", Path(__file__).resolve().parents[2] / "models" / "yoloe-11s-seg-pf.onnx"))
 _STRIDES = (8, 16, 32)
 _REG = 16  # DFL bins per box side
 _MASK_THRESH = 0.5  # on the raw prototype combination, as in the D-Robotics sample
@@ -63,13 +72,58 @@ def match(dets: list[Detection], query: str) -> list[Detection]:
     return [d for d in dets if words & set(d.label.lower().split())]
 
 
+class OnnxRuntime:
+    """The board's ``hbm_runtime.HB_HBMRuntime`` interface over onnxruntime: NV12 in, the .hbm's raw
+    head outputs out (per stride: class logits, DFL box bins, mask coefficients, NHWC; then prototypes),
+    float32 so no dequantisation. ``labels`` come from the ONNX metadata (the model's own vocabulary)."""
+
+    _NAME = "yoloe"
+
+    def __init__(self, path: Path = ONNX_PATH, coreml: bool = os.environ.get("DDC_YOLOE_COREML", "1") != "0"):
+        import onnxruntime as ort  # sim extra only
+
+        if not Path(path).exists():
+            raise FileNotFoundError(f"{path}: run scripts/fetch_yoloe_onnx.sh (or set DDC_YOLOE_ONNX)")
+        # Apple GPU / Neural Engine via CoreML: ~40 ms a frame on an M-series MBA against ~600 ms on its CPU
+        # (2026-12-06, loaded machine); ~5 s to compile at start. DDC_YOLOE_COREML=0: CPU only.
+        providers = ["CPUExecutionProvider"]
+        if coreml and "CoreMLExecutionProvider" in ort.get_available_providers():
+            providers.insert(0, ("CoreMLExecutionProvider", {"MLComputeUnits": "ALL", "ModelFormat": "MLProgram"}))
+        self.sess = ort.InferenceSession(str(path), providers=providers)
+        n = self._NAME
+        outs = [o.name for o in self.sess.get_outputs()]
+        self.model_names = [n]
+        self.input_names = {n: ["y", "uv"]}
+        _, _, h, w = self.sess.get_inputs()[0].shape
+        self.input_shapes = {n: {"y": [1, h, w, 1], "uv": [1, h // 2, w // 2, 2]}}
+        self.output_names = {n: outs}
+        self.output_quants = {n: {o: SimpleNamespace(scale=np.zeros(0), zero_point=np.zeros(0)) for o in outs}}
+        self.labels = json.loads(self.sess.get_modelmeta().custom_metadata_map["labels"])
+
+    def run(self, inputs: dict) -> dict:
+        x = inputs[self._NAME]
+        y, uv = x["y"][0, :, :, 0], x["uv"][0]
+        nv12 = np.concatenate([y, uv.reshape(uv.shape[0], -1)])  # the colour conversion the BPU does in hardware
+        rgb = cv2.cvtColor(nv12, cv2.COLOR_YUV2RGB_NV12)
+        blob = np.ascontiguousarray(rgb.transpose(2, 0, 1)[None], np.float32) / 255.0
+        return {self._NAME: dict(zip(self.output_names[self._NAME], self.sess.run(None, {self.sess.get_inputs()[0].name: blob})))}
+
+
+def default_runtime(model_path: str = MODEL_PATH):
+    """The board's BPU when ``hbm_runtime`` is there, else the same model as ONNX on onnxruntime."""
+    try:
+        import hbm_runtime  # only on the RDK board
+    except ImportError:
+        return OnnxRuntime()
+    return hbm_runtime.HB_HBMRuntime(model_path)
+
+
 class YoloeDetector:
     def __init__(self, model_path: str = MODEL_PATH, labels_path: str = LABELS_PATH, score_thres: float = 0.25,
                  iou_thres: float = 0.6, runtime=None, labels: list[str] | None = None):
         if runtime is None:
-            import hbm_runtime  # only on the RDK board
-
-            runtime = hbm_runtime.HB_HBMRuntime(model_path)
+            runtime = default_runtime(model_path)
+        labels = labels if labels is not None else getattr(runtime, "labels", None)
         self.rt = runtime
         self.name = runtime.model_names[0]
         self.inputs = runtime.input_names[self.name]

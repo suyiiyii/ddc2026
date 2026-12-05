@@ -28,9 +28,13 @@ Agent 工具：`look`（编号 A、B、C… 跨轮不变）、`pick`（认不准
 世界模型是机器人对当前工作台的共享状态：有哪些物体、各在哪、多大、叫什么、手里拿着什么。它由感知持续更新，是识别、Agent、控制台、日志共用的唯一真源，**只描述现在，不做预测**（状态估计意义上的世界模型，不是 Cosmos 那种预测型）。代码：`src/ddc/world.py` 的 `WorldModel`。
 
 - **物体**：一条带稳定编号（A、B…）的记录（`Track`）：位置、尺寸、名字、类别、属性、名字置信度、最后看到的时间和来源帧。
-- **快层**（`FastPerception`）：分割 + 跟踪，只出几何。仿真用 MuJoCo 分割渲染（`SimCamera.read_segmented`，只给掩码、不给名字）；真机之后换 S100P BPU 上的 YOLOE。按 3D 位置（远距离移动再看外观）关联已有物体；新出现、被别人挪远的物体标为待命名；被机械臂挡住的不算消失。
+- **快层**（`YoloeFastPerception`）：分割 + 跟踪，只出几何。真机和仿真是同一个类、同一个模型：YOLOE-11s-seg-pf（无提示词版），板子上跑 S100P BPU 的 `.hbm`，仿真在笔记本上跑导出的 ONNX（onnxruntime，Mac 上走 CoreML，一帧约 50 ms），只用掩码、不用它的名字；去掉背景、重复掩码、桌面范围外的和机械臂自身（按机械臂报告的位姿）。按 3D 位置（远距离移动再看外观）关联已有物体；新出现、被别人挪远的物体标为待命名；被机械臂挡住的不算消失。
 - **慢层**（`Namer`）：后台把待命名物体的特写拼成一张带编号的图，调一次 qwen4-max（`DDC_NAMER_MODEL` 可换），写回名字。
 - **版本**：世界模型每变一次加 1。
+
+**仿真只模拟硬件**：应用代码只拿真机也给得出的东西——相机帧（彩色 + 对齐深度 + 内参）、机械臂状态、夹爪反馈。仿真相机按现场全览 335 的机位放（离桌 33.9 cm、光轴偏竖直 47.1°，从人这一侧斜看机械臂；`DDC_SIM_OVERHEAD="x,高度,倾角"` 可调，x=0.59 m 是按照片估的），深度加了真机那样的噪声和空洞（有效率约 86% / 腕部 91%）；俯拍外参在仿真里也走和真机一样的手眼标定（夹爪拿标定板，`sim.world.calibrated_overhead`）。MuJoCo 分割渲染、物体真实位姿、相机真值位姿只给测试和评测（`scripts/eval_perception.py`），`tests/test_sim_boundary.py` 守住这条线。
+
+YOLOE 的 ONNX 不进 git：`scripts/fetch_yoloe_onnx.sh` 从构建机取（带 sha256 校验），`--export` 打印在 Linux 上重新导出的步骤（`scripts/export_yoloe_onnx.py`，输出布局和板子 `.hbm` 一致）。YOLOE 权重来自 Ultralytics，许可证 AGPL-3.0。
 
 Agent 每轮把世界模型清单放进系统提示，`look` 直接读它，不再每次问视觉大模型；描述对不上名字时 `resolve` 让视觉大模型在当前编号图上挑一次。`--perception` 选项：`world`（仿真默认）、`color`、`vlm`（按需整图识别，留作对照）、`yoloe`、`hybrid`（板子）。
 
