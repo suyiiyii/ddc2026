@@ -124,8 +124,8 @@ def test_placed_object_can_be_picked_up_again(feas):
     """A spot is taken only if it can be gripped again 1 cm either way (perception error), inside the
     0.42 m ring that pick also keeps to. Where the arm cannot reach down, the spot is refused."""
     shape = box(0, 0, 0.06, 0.03)[:, :2]
-    xy, ap = plan_place(np.array([[0.415, 0.0], [0.405, 0.0]]), 0.02, 0.0, shape, 0.0, 0.03, {}, feas)
-    np.testing.assert_allclose(xy, (0.405, 0.0))  # 0.415 + 1 cm is out of the ring: a later pick would refuse it
+    xy, ap, _ = plan_place(np.array([[0.415, 0.0], [0.405, 0.0]]), 0.02, 0.0, shape, 0.0, 0.03, {}, feas)
+    np.testing.assert_allclose(xy, (0.405, 0.0), atol=1e-9)  # 0.415 + 1 cm is out of the ring: a later pick would refuse it
     for s in (-1, 0, 1):
         assert isinstance(feas.top_down(xy + s * REGRASP_MARGIN * xy / np.hypot(*xy), grasp_heights(0.02)[0], ap.yaw), Approach)
     tall = plan_place(np.array([[0.415, 0.0], [0.30, 0.0]]), 0.15, 0.0, shape, 0.0, 0.03, {}, feas)  # a 15 cm tall top at the edge
@@ -135,7 +135,7 @@ def test_placed_object_can_be_picked_up_again(feas):
 def test_place_keeps_the_footprint_and_fingers_off_others(feas):
     other = {"B": box(0.30, 0.0, 0.04, 0.04)}
     shape = box(0, 0, 0.03, 0.06)[:, :2]  # 6 cm along y, gripped across its 3 cm (yaw 0: fingers along x)
-    xy, _ = plan_place(np.array([[0.30, 0.0], [0.30, 0.05], [0.30, 0.10]]), 0.02, 0.0, shape, 0.0, 0.03, other, feas)
+    xy, _, _ = plan_place(np.array([[0.30, 0.0], [0.30, 0.05], [0.30, 0.10]]), 0.02, 0.0, shape, 0.0, 0.03, other, feas)
     np.testing.assert_allclose(xy, (0.30, 0.10))  # 5 cm off: its 3 cm half-length would reach 1 cm of B
     res = plan_place(np.array([[0.30, 0.0]]), 0.02, 0.0, shape, 0.0, 0.03, other, feas)
     assert isinstance(res, Failure) and res.reason == "no_spot"

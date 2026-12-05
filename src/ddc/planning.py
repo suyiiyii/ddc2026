@@ -26,7 +26,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from . import robot
-from .feasibility import Approach, Feasibility, Infeasible
+from .feasibility import Approach, Feasibility, Infeasible, wrap
 from .geometry import transform_points
 from .skills import FINGERTIP_BELOW_TCP, MAX_GRASP_WIDTH, grasp_heights, release_height
 from .world import Track
@@ -86,11 +86,14 @@ class GraspCandidate:
 # -- points of objects ------------------------------------------------------------------------
 def track_points(t: Track, frame, T_base_cam: np.ndarray, frame_seq: int) -> np.ndarray:
     """Base-frame 3D points of an object: its mask over the depth frame when the mask is from that
-    frame, else a 5 mm grid over its footprint rectangle at its top height."""
+    frame, else a 5 mm grid over its footprint rectangle at its top height. Table points a mask spills onto
+    (YOLOE masks run a few pixels past the edge; sim 2026-12-06: a 6.5 cm tape came out 10 cm long) are dropped."""
     if t.mask is not None and frame is not None and t.frame_seq == frame_seq and t.mask.shape == frame.depth_m.shape:
         vs, us = np.nonzero(t.mask & (frame.depth_m > 0))
         if len(us) >= 5:
-            return transform_points(T_base_cam, frame.intrinsics.deproject(us, vs, frame.depth_m[vs, us]))
+            P = transform_points(T_base_cam, frame.intrinsics.deproject(us, vs, frame.depth_m[vs, us]))
+            up = P[:, 2] > min(0.003, np.percentile(P[:, 2], 80) / 2)
+            return P[up] if up.sum() >= 5 else P
     loc = t.located
     a = np.array([np.cos(loc.grasp_yaw), np.sin(loc.grasp_yaw)])  # short axis
     s, l = np.meshgrid(np.arange(-loc.width / 2, loc.width / 2 + 1e-9, 0.005), np.arange(-loc.length / 2, loc.length / 2 + 1e-9, 0.005))
@@ -267,11 +270,13 @@ def held_shape(pts: np.ndarray, grip: np.ndarray) -> np.ndarray:
 
 
 def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, shape_yaw: float, width: float,
-               others: dict[str, np.ndarray], feas: Feasibility, max_checks: int = 40, j6: float | None = None) -> tuple[np.ndarray, Approach] | Failure:
-    """First of ``spots`` (N x 2, in order of preference) where the held object fits and can be picked up
-    again. ``yaw``: the gripper's yaw now; ``shape``: the held object's outline relative to the grip point
-    when the gripper's yaw was ``shape_yaw``; ``width``: its width between the fingers; ``others``: the
-    points of everything else on the table; ``j6``: joint 6 now (L1 turns the wrist least, as checked here)."""
+               others: dict[str, np.ndarray], feas: Feasibility, max_checks: int = 40,
+               j6: float | None = None) -> tuple[np.ndarray, Approach, np.ndarray] | Failure:
+    """(grip point where L1 lets go, its checked approach, the spot) for the first of ``spots`` (N x 2, in
+    order of preference) that the held object's middle can go to, fitting and re-graspable. ``yaw``: the
+    gripper's yaw now; ``shape``: the held object's outline relative to the grip point when the gripper's
+    yaw was ``shape_yaw``; ``width``: its width between the fingers; ``others``: the points of everything
+    else on the table; ``j6``: joint 6 now (L1 turns the wrist least, as checked here)."""
     ws = feas.ws
     O = np.concatenate(list(others.values())) if others else np.zeros((0, 3))
     tree = cKDTree(O[:, :2]) if len(O) else None
@@ -300,23 +305,27 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
             return False
         return tall_tree is None or tall_tree.query(fingers[:, :1] * a + fingers[:, 1:] * b + xy)[0].min() >= PLACE_CLEAR_M
 
+    c = shape.mean(0) if len(shape) else np.zeros(2)  # the object's middle, from the grip point, at shape_yaw
     checked, last = 0, None
-    for xy in spots[ok]:
-        if checked >= max_checks:
-            break
-        if not (clear(xy, yaw) or clear(xy, yaw + np.pi)):
-            continue
-        checked += 1
-        ap = feas.top_down(xy, release_z, yaw, j6=j6)
-        if isinstance(ap, Infeasible):
-            last = ap
-            continue
-        if not clear(xy, ap.yaw):
-            continue
-        u = xy / np.hypot(*xy)
-        again = [feas.top_down(xy + s * REGRASP_MARGIN * u, grip_z, ap.yaw) for s in (0, -1, 1)]
-        if bad := next((x for x in again if isinstance(x, Infeasible)), None):
-            last = bad
-            continue
-        return xy, ap
+    for spot in spots[ok]:
+        for t in feas.yaws(spot, yaw, j6):  # the object turns with the gripper: its middle on the spot either way
+            if checked >= max_checks:
+                break
+            turn = t - shape_yaw
+            xy = spot - np.array([[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]]) @ c  # where the grip goes
+            if not ws.contains_xy(xy) or not clear(xy, t):
+                continue
+            checked += 1
+            ap = feas.top_down(xy, release_z, yaw, j6=j6)
+            if isinstance(ap, Infeasible):
+                last = ap
+                continue
+            if abs(wrap(ap.yaw - t)) > 1e-6:
+                continue  # L1 would turn it the other way round here
+            u = xy / np.hypot(*xy)
+            again = [feas.top_down(xy + s * REGRASP_MARGIN * u, grip_z, ap.yaw) for s in (0, -1, 1)]
+            if bad := next((x for x in again if isinstance(x, Infeasible)), None):
+                last = bad
+                continue
+            return xy, ap, spot
     return Failure("no_spot", {"why": last.reason} if last else {})

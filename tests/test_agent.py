@@ -293,8 +293,8 @@ def test_where_resolution(make_agent):
         target = agent._where(w, held, origin)
         if isinstance(target, (str, dict)):
             return target
-        spot = agent._spot(target[0], held, origin)
-        return spot if isinstance(spot, dict) else spot
+        res = agent._spot(target[0], held, origin)
+        return res if isinstance(res, dict) else res[0]  # the grip point L1 lets go at
 
     ws = agent.skills.ws
     for w in ["user", "我这里", "右上", "我的右上角", "我的左上", "我这边的左下", "左下", "中间", "下", "0.3,0.0", "next_to:A", "back"]:
@@ -346,7 +346,7 @@ def test_leftover_goes_user_then_back_and_the_arm_parks(world, make_agent):
 
     def release_at(target):  # the asked spot and the whole user zone fail, the pick-up spot works
         tries.append(np.asarray(target)[:2].copy())
-        if np.linalg.norm(tries[-1] - p0) > 0.02:
+        if np.linalg.norm(tries[-1] - p0) > 0.008:  # the zone's near edge is 1.6 cm from it
             agent.skills._refused = "NO_SOLUTION"
             return False
         return real(target)
@@ -404,7 +404,7 @@ def test_place_keeps_off_long_objects(make_agent):
     scissors = Segment(Located(np.array([0.37, 0.0, 0.015]), 0.015, 100, 0.19, 0.06, 0.0), (0, 0, 1, 1), None, np.zeros(14), area=1e-3)
     agent.world.observe([scissors], "t", full=False)  # short axis along x: x 0.34-0.40, y -0.095-0.095
     target = agent._where("next_to:A", "Z", np.array([0.36, -0.06, 0.02]))
-    spot = agent._spot(target[0], "Z", np.array([0.36, -0.06, 0.02]))
+    spot = agent._spot(target[0], "Z", np.array([0.36, -0.06, 0.02]))[0]
     assert spot[0] <= 0.33 or abs(spot[1]) >= 0.105, spot
 
 

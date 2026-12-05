@@ -665,16 +665,17 @@ class Agent:
         else:
             spots, zone = target
             for _ in range(4):  # the planner's spot; one L1 still refuses (it is not ours) drops out, next one
-                target = self._spot(spots, k, origin)
-                if isinstance(target, dict):
+                res = self._spot(spots, k, origin)
+                if isinstance(res, dict):
                     self._failed_where.add(where)
                     self._record(f"place:{where}", k, False)
-                    return target
+                    return res
+                target, spot = res
                 if (ok := self.m.release_at(target)) or self.m.state()["arm_status"] != "NO_SOLUTION":
                     break
-                spots = spots[np.linalg.norm(spots - target[:2], axis=1) >= 0.025]
-            if zone is not None and not any(np.allclose(target[:2], q) for q in zone):  # say so: it is not where the user asked
-                cell = min(GRID, key=lambda c: np.linalg.norm(self._grid(GRID[c]) - target[:2]))
+                spots = spots[np.linalg.norm(spots - spot, axis=1) >= 0.025]
+            if zone is not None and not any(np.allclose(spot, q) for q in zone):  # say so: it is not where the user asked
+                cell = min(GRID, key=lambda c: np.linalg.norm(self._grid(GRID[c]) - spot))
                 note = f"用户区已满，改放在桌面{ {'中': '中间', '左': '左边', '右': '右边', '上': '上边', '下': '下边'}.get(cell, cell)}一带"
         t = self.world.get(k)
         name = f"{k}（{t.name}）" if t is not None and t.name else k
@@ -693,8 +694,9 @@ class Agent:
             out["note"] = note
         return out
 
-    def _spot(self, spots: np.ndarray, held: str, origin: np.ndarray) -> np.ndarray | dict:
-        """The planner's first spot of ``spots`` where the held object fits and can be picked up again."""
+    def _spot(self, spots: np.ndarray, held: str, origin: np.ndarray) -> tuple[np.ndarray, np.ndarray] | dict:
+        """(where L1 lets go, the spot of ``spots`` the object's middle lands on): the planner's first spot
+        where the held object fits and can be picked up again."""
         t = self.world.get(held)
         if self._held_shape is None:  # not picked by pick() (e.g. a lift that failed): its footprint at the grip
             pts = self._points(t) if t is not None else origin[None]
@@ -703,7 +705,7 @@ class Agent:
         st = self.m.state()
         res = planning.plan_place(spots, float(origin[2]), st["tcp_pose"][5], shape, shape_yaw, width,
                                   self._others(held), self.skills.feas, j6=st["joints"][5])
-        return self._why(res) if isinstance(res, planning.Failure) else np.array([res[0][0], res[0][1], origin[2]])
+        return self._why(res) if isinstance(res, planning.Failure) else (np.array([res[0][0], res[0][1], origin[2]]), res[2])
 
     def _where(self, where: str, held: str, origin: np.ndarray) -> tuple[np.ndarray, np.ndarray | None] | str | dict:
         """``place`` target: candidate spots for the planner (N x 2, preferred first, plus the user-zone part
