@@ -249,7 +249,7 @@ def real_objects() -> list[SimObject]:
 TABLE_COLOURS = {"wood": (0.72, 0.62, 0.50, 1.0), "black": (0.06, 0.06, 0.065, 1.0)}  # black: venue desk
 CLUTTER_SEED = 7
 CLUTTER_CACHE = REAL_ASSETS / "clutter"  # settled layouts, one JSON per seed
-_CLUTTER_REGION = ((0.13, 0.56), (-0.38, 0.38))  # x, y; inside the overhead view, corners past ~0.55 m out of reach
+_CLUTTER_REGION = ((0.13, 0.56), (-0.38, 0.38))  # x, y inside the overhead view; also >= 0.2 m from the base (park pose)
 _GRIPPER_ZONE = ((0.16, 0.34), (-0.07, 0.07))  # under the ready-pose gripper: nothing spawns here
 # name -> (mass kg, can lie on its side, "base" others get piled on, long thing that may lean)
 _CLUTTER = {
@@ -331,11 +331,18 @@ def _spawn(objs: list[SimObject], seed: int) -> list[SimObject]:
 
 
 def _free_xy(rng) -> np.ndarray:
+    """70 % inside the arm's top-down reach ring (``Skills.Workspace``: 0.15-0.42 m), the rest anywhere
+    on the visible desk, so most of the mess is pickable and some of it is out of reach."""
     (x0, x1), (y0, y1) = _CLUTTER_REGION
     (gx0, gx1), (gy0, gy1) = _GRIPPER_ZONE
+    reach = rng.random() < 0.7
     while True:
-        x, y = rng.uniform(x0, x1), rng.uniform(y0, y1)
-        if not (gx0 < x < gx1 and gy0 < y < gy1):
+        if reach:
+            r, a = rng.uniform(0.20, 0.40), rng.uniform(-1.2, 1.2)
+            x, y = r * math.cos(a), r * math.sin(a)
+        else:
+            x, y = rng.uniform(x0, x1), rng.uniform(y0, y1)
+        if x0 <= x <= x1 and y0 <= y <= y1 and math.hypot(x, y) >= 0.2 and not (gx0 < x < gx1 and gy0 < y < gy1):
             return np.array([x, y])
 
 
@@ -368,7 +375,7 @@ def clutter_objects(seed: int = CLUTTER_SEED, cache: bool = True) -> list[SimObj
 
 def _settle(objs: list[SimObject], seed: int) -> dict[str, list[float]]:
     """Run physics with the arm holding its ready pose until everything is still; anything that fell
-    off the table is put back flat on a free spot (at most 3 rounds). The fall runs through heavy
+    off the table or came to rest on the arm is put back flat on a free spot (at most 5 times). The fall runs through heavy
     damping so thin parts land slowly instead of punching into each other (an impact at free-fall
     speed left a pliers handle wedged 7 mm inside a tape roll); a last undamped second lets the pile
     find its real equilibrium."""
@@ -390,19 +397,30 @@ def _settle(objs: list[SimObject], seed: int) -> dict[str, list[float]]:
     for o in objs:
         b = m.body(o.name)
         m.dof_damping[dofs[o.name]:dofs[o.name] + 6] = 30 * np.r_[[b.mass[0]] * 3, b.inertia]  # ~0.3 m/s terminal speed
-    for _ in range(3):
+    for k in range(6):
         still(2.0, 10.0)
-        fallen = [o for o in objs if d.body(o.name).xpos[2] < 0]
+        names = {o.name for o in objs}
+        on_arm = set()  # resting on the arm (dropped onto the ready-pose gripper): the next arm move would throw it
+        for c in d.contact[: d.ncon]:
+            a, b = (m.body(m.geom_bodyid[g]).name for g in (c.geom1, c.geom2))
+            if 0 not in (m.geom_bodyid[c.geom1], m.geom_bodyid[c.geom2]) and (a in names) != (b in names):
+                on_arm |= {a, b} & names
+        fallen = [o for o in objs if d.body(o.name).xpos[2] < 0 or o.name in on_arm]
+        if not fallen or k == 5:
+            break
         for o in fallen:
             adr = m.joint(f"{o.name}_free").qposadr[0]
             d.qpos[adr:adr + 7] = [*_free_xy(rng), 0.25, 1, 0, 0, 0]
             d.qvel[dofs[o.name]:dofs[o.name] + 6] = 0
-        if not fallen:
-            break
     for a in dofs.values():
         m.dof_damping[a:a + 6] = 0
-    for _ in range(10):  # undamped until a whole second moves nothing by more than 1 mm / 1 degree
+    # Undamped until a whole second moves nothing by more than 1 mm / 1 degree, each second started
+    # cold (zero velocity, no solver warm start) exactly as a world loaded from the cache starts: a pile
+    # held by warm-started friction can otherwise slump on reload (seed 1 did, 13 cm/s).
+    for _ in range(15):
         before = {o.name: (d.body(o.name).xpos.copy(), d.body(o.name).xquat.copy()) for o in objs}
+        d.qvel[:] = 0
+        d.qacc_warmstart[:] = 0
         w.settle(1.0)
         if all(np.linalg.norm(d.body(n).xpos - p) < 0.001 and abs(np.dot(d.body(n).xquat, q)) > math.cos(math.radians(0.5))
                for n, (p, q) in before.items()):

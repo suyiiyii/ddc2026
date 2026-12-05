@@ -27,7 +27,7 @@ def test_real_scene_loads_and_objects_rest_on_the_table():
 
 def test_real_assets_stay_small():
     total = sum(f.stat().st_size for f in REAL_ASSETS.rglob("*") if f.is_file())
-    assert total <= 10 * 1024 * 1024
+    assert total <= 30 * 1024 * 1024  # real + clutter objects (task H budget)
 
 
 def test_real_scene_rejects_incompatible_modes():
