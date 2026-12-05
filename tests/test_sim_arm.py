@@ -74,3 +74,15 @@ def test_stop_mid_move_halts_in_place(world):
     np.testing.assert_allclose(arm.joint_angles(), here, atol=0.02)  # held, not drifting on
     arm.resume()
     assert arm.move_j(start)
+
+
+@pytest.mark.parametrize("move", ["move_l", "move_p"])
+def test_move_l_commands_a_straight_line(world, move):
+    arm = world.arm
+    assert arm.move_p(tcp_target((0.33, -0.22, 0.14), 0.3))
+    cmd = []  # where the commanded joints put the TCP (the sim's servo lag adds ~2 mm either way)
+    world.add_step_hook(lambda: cmd.append((arm.fk(world.data.ctrl[arm._act]) @ robot.T_FLANGE_TCP)[:3, 3]))
+    assert getattr(arm, move)(tcp_target((0.33, -0.22, 0.045), 0.3))
+    assert arm.status()["motion_status"] == "REACH_TARGET_POS_SUCCESSFULLY"
+    off = max(np.hypot(p[0] - 0.33, p[1] + 0.22) for p in cmd)
+    assert off < 5e-4 if move == "move_l" else off > 2e-3  # joint interpolation bows out: why grasps use move_l

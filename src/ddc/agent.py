@@ -46,7 +46,7 @@ TOOLS = [
      {"target": TARGET, "confirmed": {"type": "boolean", "description": "可选：上一轮问过用户、用户回答确认就是它时填 true"}}),
     ("place", ("把手里的东西放到桌上并松开，会自动挪到够得着、离别的物体至少 6 厘米的空位。where 写法：user（桌上靠近用户的一侧，递给用户用它）；"
      "我的右上/我的左下…（靠近用户那条区域里的九宫格方位，用户说\"我的…\"时原样带上\"我的\"）；左上/上/右上/左/中/右/左下/下/右下（整张桌面的九宫格方位）；方位都按俯拍画面；back（放回抓起的位置）；slot_N（工具盒格位，可用格位见 recall 的 slots）；"
-     "next_to:编号（放到某物体旁边）；x,y（基座坐标，米）。"), {"where": "放置位置，写法见说明"}),
+     "next_to:编号（放到某物体旁边）；x,y（基座坐标，米；精确点位，够不着就失败、不自动挪）。"), {"where": "放置位置，写法见说明"}),
     ("point", "把夹爪悬停在物体正上方，指给用户看。", {"target": TARGET}),
     ("inspect", "用腕部相机凑近看物体并再认一次，返回看到的名字和是否确认（confirmed）。会移动机械臂。", {"target": TARGET}),
     ("go_home", "机械臂回到待命姿态。", {}),
@@ -79,6 +79,17 @@ USER_ZONE_M = 0.08  # user-zone centre: this far image-down of the table grid ce
 USER_ROW_M = 0.035  # row pitch inside the (shallow) user zone; columns keep GRID_STEP_M
 ID = re.compile(r"[A-Z]\d*")  # a scene id as look() hands them out (see _letter)
 USER_WORDS = ("user", "me", "我", "我的", "我这里", "我这边", "我面前", "给我")
+# Why an L1 action failed: state()["arm_status"] (pyAgxArm names) in words the model can pass on.
+ARM_STATUS_ZH = {
+    "EMERGENCY_STOP": "急停中",
+    "NO_SOLUTION": "够不着或这个朝向做不到",
+    "SINGULARITY_POINT": "姿态接近奇异点，做不到",
+    "TARGET_POS_EXCEEDS_LIMIT": "超出关节限位",
+    "JOINT_COMMUNICATION_ERR": "关节通信异常",
+    "JOINT_BRAKE_NOT_RELEASED": "关节抱闸没松开",
+    "COLLISION_OCCURRED": "碰撞防护触发",
+    "JOINT_STATUS_ERR": "关节状态异常",
+}
 
 
 def _letter(n: int) -> str:
@@ -325,7 +336,7 @@ class Agent:
         loc = hit[1].located
         ok = self.m.move_to(np.array([*loc.position[:2], loc.top_z + self.skills.ws.hover_clearance]))
         self._record("point", target, ok, loc.position)
-        return {"ok": True, "id": hit[0]} if ok else {"ok": False, "error": "找到了但够不到（超出机械臂工作范围）"}
+        return {"ok": True, "id": hit[0]} if ok else self._failed("找到了但没能移过去")
 
     def _t_inspect(self, target: str) -> dict:
         hit = self._find(target)
@@ -339,7 +350,7 @@ class Agent:
         # The wrist camera's axis crosses the tool axis ~12 cm past the fingertips; lower is a fallback.
         if not any(self.m.move_to(np.array([*loc.position[:2], loc.top_z + c])) for c in (0.12, 0.09, 0.06)):
             self._record("inspect", target, False, loc.position)
-            return {"ok": False, "error": "够不到，没法凑近看"}
+            return self._failed("没法凑近看")
         rgb = self.skills.wrist.read().rgb
         h, w = rgb.shape[:2]
         # Only a detection near the image centre is the object under the camera, not a neighbour.
@@ -379,12 +390,12 @@ class Agent:
             return {"ok": False, "need_confirm": True, "id": k, "name": seen.label, "score": round(seen.score, 2),
                     "reason": f"识别置信度 {seen.score:.2f} 低于 {CONFIDENT}：先 inspect 凑近确认；还不确定就问用户，"
                               "等用户下一句确认后再带 confirmed=true 调 pick（同一轮里带 confirmed=true 无效）"}
-        ok = self.m.grasp(loc.position, loc.width, loc.grasp_yaw)
+        ok = self.m.grasp(loc.position, loc.width, loc.grasp_yaw)  # default force: the SDK's 1 N
         self._record("pick", target, ok, loc.position)
         if ok:
             self._held, self._last = (k, loc.position.copy()), k
             return {"ok": True, "id": k}
-        return {"ok": False, "error": "没抓住（可能太宽、够不到或滑落）"}
+        return self._failed("没抓住（可能太宽或滑落）")
 
     def _t_place(self, where: str) -> dict:
         where = where.strip()
@@ -414,7 +425,7 @@ class Agent:
         name = f"{k}（{self._scene[k].label}）" if k in self._scene else k
         self._record(f"place:{where}", name, ok, None if isinstance(target, str) else target)
         if not ok:
-            return {"ok": False, "error": "没放下（够不到或被急停）"}
+            return self._failed("没放下")
         self._held, self._last = None, k
         if isinstance(target, str):  # into the tool box: no longer on the table
             self._scene.pop(k, None)
@@ -445,6 +456,8 @@ class Agent:
                 assert xy.shape == (2,)
             except (ValueError, AssertionError):
                 return {"ok": False, "error": f"看不懂位置 {where!r}：用 user、我的右上 这类靠近用户的方位、九宫格方位（如 右上）、back、slot_N、next_to:编号 或 x,y"}
+            if not self.skills.ws.contains_xy(xy):  # an exact spot out of reach: L1 refuses it and says why
+                return np.array([xy[0], xy[1], origin[2]])
         spot = self._free_spot(np.asarray(xy, float), skip=held)
         if spot is None:
             return {"ok": False, "error": "桌上够得着的地方都没空位了"}
@@ -477,7 +490,12 @@ class Agent:
         return sorted(k for k in self.skills.poses if k.startswith("slot"))
 
     def _t_go_home(self) -> dict:
-        return {"ok": self.m.move_to("ready")}
+        return {"ok": True} if self.m.move_to("ready") else self._failed("没回到待命姿态")
+
+    def _failed(self, fallback: str) -> dict:
+        """Tool error for a failed L1 action: the reason from arm_status, else ``fallback``."""
+        status = self.m.state()["arm_status"]
+        return {"ok": False, "error": fallback if status == "NORMAL" else ARM_STATUS_ZH.get(status, f"机械臂报 {status}"), "arm_status": status}
 
     def _t_drawer_lookup(self, query: str = "") -> dict:
         inv = self.drawers.inventory

@@ -80,11 +80,22 @@ class Arm(Protocol):
         """
         ...
 
-    def set_gripper(self, width_m: float, timeout: float = 3.0) -> bool:
-        """Command total finger opening in metres (0 = closed)."""
+    def move_l(self, T_base_flange: np.ndarray, timeout: float = 10.0) -> bool:
+        """Like ``move_p`` but the flange travels a straight line (pyAgxArm ``move_l``)."""
+        ...
+
+    def set_gripper(self, width_m: float, force: float = 1.0, timeout: float = 3.0) -> bool:
+        """Command total finger opening in metres (0 = closed) with gripping force ``force`` N
+        (pyAgxArm ``move_gripper_m(value, force)``)."""
         ...
 
     def gripper_width(self) -> float: ...
+
+    def status(self) -> dict:
+        """Latest driver feedback, never blocks: ``arm_status`` / ``motion_status`` (``robot.ARM_STATUS``
+        / ``MOTION_STATUS`` names, as pyAgxArm ``get_arm_status``), ``gripper_width`` m and
+        ``gripper_force`` N (``get_gripper_status``; None without gripper feedback)."""
+        ...
 
     halted: bool  # True after stop() until resume()
 

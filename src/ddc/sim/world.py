@@ -12,6 +12,7 @@ from collections.abc import Callable
 
 import mujoco
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from .. import kinematics, robot
 from ..geometry import T_MJCAM_CVCAM, make_transform
@@ -87,6 +88,9 @@ class SimArm:
         # Scratch data for IK so planning never disturbs the running simulation.
         self._ik_data = mujoco.MjData(m)
         self.halted = False  # set by stop() (any thread); motion is refused until resume()
+        # Firmware-style feedback (pyAgxArm get_arm_status names): a refused target sets the code, it
+        # is cleared by the next accepted command.
+        self.arm_status, self.motion_status = "NORMAL", robot.ARRIVED
 
     # -- state -----------------------------------------------------------------------------------
     def reset(self, joints, gripper_width: float = robot.GRIPPER_MAX_WIDTH) -> None:
@@ -112,16 +116,30 @@ class SimArm:
     def gripper_width(self) -> float:
         return float(2 * self.world.data.qpos[self._finger_q])
 
+    def status(self) -> dict:
+        # The finger actuator's force stands in for the gripper's measured force.
+        force = abs(float(self.world.data.actuator_force[self._grip_act]))
+        return {"arm_status": self.arm_status, "motion_status": self.motion_status,
+                "gripper_width": round(self.gripper_width(), 4), "gripper_force": round(force, 3)}
+
     # -- motion ----------------------------------------------------------------------------------
     def move_j(self, joints, timeout: float = 10.0) -> bool:
         target = np.asarray(joints, float)
-        if target.shape != (6,) or np.any(target < self._limits[:, 0] - 1e-6) or np.any(target > self._limits[:, 1] + 1e-6):
-            return False
         if self.halted:
             return False
+        if target.shape != (6,) or np.any(target < self._limits[:, 0] - 1e-6) or np.any(target > self._limits[:, 1] + 1e-6):
+            self.arm_status = "TARGET_POS_EXCEEDS_LIMIT"
+            return False
+        return self._follow([self.world.data.ctrl[self._act].copy(), target], timeout)
+
+    def _follow(self, path: list[np.ndarray], timeout: float) -> bool:
+        """Drive the joint targets along ``path`` (piecewise linear, one quintic time profile), then
+        wait until the arm settles on the last point (motion_status ARRIVED)."""
+        self.arm_status, self.motion_status = "NORMAL", robot.NOT_ARRIVED
         d = self.world.data
-        start = d.ctrl[self._act].copy()
-        duration = max(0.3, float(np.max(np.abs(target - start))) / self.max_joint_speed)
+        seg = np.array([np.max(np.abs(b - a)) for a, b in zip(path, path[1:])])
+        cum = np.concatenate([[0.0], np.cumsum(seg)])
+        duration = max(0.3, float(cum[-1]) / self.max_joint_speed)
         dt = self.world.model.opt.timestep
         t0 = self.world.time
         n = max(1, math.ceil(duration / dt))
@@ -130,27 +148,54 @@ class SimArm:
                 d.ctrl[self._act] = self.joint_angles()
                 self.world.settle(0.1)
                 return False
-            s = _quintic(i / n)
-            d.ctrl[self._act] = start + s * (target - start)
+            dist = _quintic(i / n) * cum[-1]
+            k = min(int(np.searchsorted(cum, dist, side="right")) - 1, len(seg) - 1)
+            f = (dist - cum[k]) / seg[k] if seg[k] > 0 else 0.0
+            d.ctrl[self._act] = path[k] + f * (path[k + 1] - path[k])
             self.world.step()
             if self.world.time - t0 > timeout:
                 return False
+        target = path[-1]
         while self.world.time - t0 < timeout:
             err = np.max(np.abs(self.joint_angles() - target))
             vel = np.max(np.abs(d.qvel[self._dadr]))
             if err < self.joint_tolerance and vel < 0.01:
+                self.motion_status = robot.ARRIVED
                 return True
             self.world.step()
         return False
 
     def move_p(self, T_base_flange: np.ndarray, timeout: float = 10.0) -> bool:
+        if self.halted:
+            return False
         q = self.solve_ik(T_base_flange)
         if q is None:
+            self.arm_status = "NO_SOLUTION"
             return False
         return self.move_j(q, timeout=timeout)
 
-    def set_gripper(self, width_m: float, timeout: float = 3.0) -> bool:
-        """Returns True once the fingers stop: at the target, or blocked by a grasped object."""
+    def move_l(self, T_base_flange: np.ndarray, timeout: float = 10.0, step: float = 0.01) -> bool:
+        """Straight-line flange move (pyAgxArm ``move_l``): IK at ``step`` m waypoints along the line,
+        each seeded from the one before so the arm stays on its branch, driven as one trajectory."""
+        if self.halted:
+            return False
+        T0, T1 = self.flange_pose(), np.asarray(T_base_flange, float)
+        turn = Rotation.from_matrix(T0[:3, :3].T @ T1[:3, :3]).as_rotvec()
+        n = max(1, math.ceil(np.linalg.norm(T1[:3, 3] - T0[:3, 3]) / step))
+        q, path = self.joint_angles(), [self.world.data.ctrl[self._act].copy()]
+        for s in np.arange(1, n + 1) / n:
+            T = make_transform(T0[:3, :3] @ Rotation.from_rotvec(s * turn).as_matrix(), T0[:3, 3] + s * (T1[:3, 3] - T0[:3, 3]))
+            q = self.solve_ik(T, seeds=[q])
+            if q is None:
+                self.arm_status = "NO_SOLUTION"
+                return False
+            path.append(q)
+        return self._follow(path, timeout)
+
+    def set_gripper(self, width_m: float, force: float = 1.0, timeout: float = 3.0) -> bool:
+        """Returns True once the fingers stop: at the target, or blocked by a grasped object.
+        shortcut: ``force`` is not mapped onto the finger actuator (fixed +-10 N, which the sim grasps
+        are tuned for); status() reports the actuator's actual force. Map it if force tuning matters."""
         if self.halted:
             return False
         d = self.world.data
@@ -167,9 +212,11 @@ class SimArm:
     def stop(self) -> None:
         """E-stop (safe from another thread): the current move halts in place, later ones are refused."""
         self.halted = True
+        self.arm_status = "EMERGENCY_STOP"
 
     def resume(self) -> None:
         self.halted = False
+        self.arm_status = "NORMAL"
 
     # -- kinematics ------------------------------------------------------------------------------
     def fk(self, joints) -> np.ndarray:

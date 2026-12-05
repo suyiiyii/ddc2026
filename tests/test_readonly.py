@@ -36,6 +36,9 @@ class FakeState:
     def flange_pose(self):
         return self.T.copy()
 
+    def status(self):
+        return {"arm_status": "EMERGENCY_STOP", "motion_status": "REACH_TARGET_POS_FAILED", "gripper_width": None, "gripper_force": None}
+
     def close(self):
         self.closed = True
 
@@ -86,6 +89,7 @@ def test_readonly_arm_refuses_motion(rig):
     assert arm.move_p(np.eye(4)) is False
     assert arm.set_gripper(0.05) is False
     np.testing.assert_array_equal(arm.flange_pose(), rig.state.T)
+    assert arm.status()["arm_status"] == "EMERGENCY_STOP"  # the real arm's, passed through
     arm.stop()
     assert arm.halted
     arm.resume()

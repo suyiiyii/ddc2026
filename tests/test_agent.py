@@ -184,7 +184,8 @@ def test_estop_mid_pick_fails_the_tool_and_refuses_the_next(world, make_agent):
     agent = make_agent(s)
     agent.handle("把黄色方块递给我")
     res = tool_results(s)
-    assert res[0]["ok"] is False and res[1] == {"ok": False, "error": "机械臂已急停，需要先恢复"}
+    assert res[0] == {"ok": False, "error": "急停中", "arm_status": "EMERGENCY_STOP"}
+    assert res[1] == {"ok": False, "error": "机械臂已急停，需要先恢复"}
     assert [k for k, _ in agent.timings] == ["llm", "pick", "place", "llm"]
 
 
@@ -307,8 +308,17 @@ def test_where_resolution(make_agent):
     np.testing.assert_allclose(where("我面前的左边")[:2], where("我的左")[:2])
     assert where("右上")[0] < 0.25  # the whole-table upper right, far from the user
     assert 0.06 - 1e-9 <= np.linalg.norm(where("next_to:A")[:2] - scene["A"]) < 0.075
-    far = where("0.9, 0")  # out of reach: nearest reachable free point
-    assert np.hypot(far[0], far[1]) == pytest.approx(ws.r_max - 0.01, abs=0.006)
+    np.testing.assert_allclose(where("0.9, 0")[:2], (0.9, 0))  # exact spot out of reach: passed on for L1 to refuse
     assert where("slot_9")["ok"] is False and where("天花板")["ok"] is False and where("next_to:Q")["ok"] is False
     agent._scene.clear()
     np.testing.assert_allclose(where("back")[:2], origin[:2], atol=0.003)
+
+
+def test_failed_place_says_why_from_arm_status(make_agent):
+    s = Script({"tool_calls": [call("pick", target="红色方块"), call("place", cid="c2", where="0.9, 0")]}, {"content": "够不着。"})
+    agent = make_agent(s)
+    agent.handle("把红色方块放到 x=0.9,y=0")
+    pick, place = tool_results(s)
+    assert pick["ok"] is True
+    assert place == {"ok": False, "error": "够不着或这个朝向做不到", "arm_status": "NO_SOLUTION"}
+    assert agent.m.state()["holding"]  # refused before moving: still in the hand

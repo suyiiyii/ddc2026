@@ -16,9 +16,14 @@ from typing import Protocol
 
 
 class Manipulator(Protocol):
-    def grasp(self, point, width: float, yaw: float = 0.0) -> bool:
+    """Aligned with the PiPER-X SDK (pyAgxArm / agx_arm_ros; ddc-ops records/2026-12-05-2045-l1-interface-vs-piper-sdk.md):
+    like the SDK, a failed action returns False instead of raising, and the reason is
+    ``state()["arm_status"]`` (e.g. ``NO_SOLUTION`` for an unreachable target)."""
+
+    def grasp(self, point, width: float, yaw: float = 0.0, force: float = 1.0) -> bool:
         """Open, align over ``point`` (top-centre of the object), close across ``width`` m along
-        base-frame ``yaw`` (the footprint's short axis, from perception), lift. True if held."""
+        base-frame ``yaw`` (the footprint's short axis, from perception) with ``force`` N (SDK
+        ``move_gripper_m`` force), lift. True if held."""
         ...
 
     def release_at(self, point) -> bool:
@@ -27,12 +32,21 @@ class Manipulator(Protocol):
         ...
 
     def move_to(self, target) -> bool:
-        """A named pose ("ready", "hand_over", "slot_1"...) or a point: hover the fingertips there,
-        pointing down."""
+        """A named pose ("ready", "hand_over", "slot_1"...; SDK ``move_j``) or a point (``move_p``):
+        hover the fingertips there, pointing down."""
         ...
 
-    def stop(self) -> None: ...
+    def stop(self) -> None:
+        """E-stop holding position (SDK ``electronic_emergency_stop``); motions fail until ``resume()``."""
+        ...
+
+    def resume(self) -> bool:
+        """Leave e-stop (SDK ``reset`` + ``enable``); True once the arm can move again."""
+        ...
 
     def state(self) -> dict:
-        """At least ``moving``, ``holding``, ``error`` (None or a reason) and ``tcp_pose`` (4x4 as lists)."""
+        """``arm_status``, ``motion_status`` (pyAgxArm enum names, ``robot.ARM_STATUS`` / ``MOTION_STATUS``),
+        ``joints`` (6, rad), ``tcp_pose`` ([x, y, z, roll, pitch, yaw], m / rad, ZYX like the SDK's
+        pose6), ``gripper_width`` (m) and ``gripper_force`` (N) (None without gripper feedback),
+        ``holding`` (bool, inferred by L1: fingers stopped on something)."""
         ...

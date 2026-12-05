@@ -18,6 +18,7 @@ from collections import deque
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from . import robot
 from .interfaces import CameraIntrinsics, RGBDFrame
 from .real.camera import depth_to_metres
 
@@ -66,6 +67,20 @@ def joints_from_msg(msg) -> np.ndarray:
     """sensor_msgs/JointState -> joint1..joint6 positions (rad), by name so publisher order doesn't matter."""
     by_name = dict(zip(msg.name, msg.position))
     return np.array([by_name[n] for n in JOINT_NAMES], dtype=float)
+
+
+def status_from_diagnostics(msg) -> dict:
+    """/feedback/arm_status (diagnostic_msgs/DiagnosticArray; S100P 2026-12-05: status[0].values
+    holds ``arm_status``, ``motion_status``... as decimal strings) -> ``arm_status`` / ``motion_status`` names."""
+    values = {kv.key: kv.value for kv in msg.status[0].values} if msg.status else {}
+
+    def name(key, table):
+        try:
+            return table.get(int(values[key]), "UNKNOWN")
+        except (KeyError, ValueError):
+            return "UNKNOWN"
+
+    return {"arm_status": name("arm_status", robot.ARM_STATUS), "motion_status": name("motion_status", robot.MOTION_STATUS)}
 
 
 def closest_pair(colour_stamps, depth_stamps, max_dt: float, newer_than: float = -np.inf):
@@ -177,20 +192,30 @@ class RosCamera:
 
 
 class RosArmState:
-    """Read-only arm state from the arm driver's ``/feedback/joint_states`` and ``/feedback/tcp_pose``.
+    """Read-only arm state from the arm driver's ``/feedback/joint_states``, ``/feedback/tcp_pose``
+    and ``/feedback/arm_status``.
 
     tcp_pose is the flange pose while the driver's tcp_offset is 0 (as configured now); its empty
     frame_id is taken as base_link.
     """
 
     def __init__(self, prefix: str = "/feedback"):
+        from diagnostic_msgs.msg import DiagnosticArray
         from geometry_msgs.msg import PoseStamped
         from sensor_msgs.msg import JointState
 
-        self._joints = self._pose = None
+        self._joints = self._pose = self._status = None
         self._ros = _SubscriberNode("ddc_arm_state_reader")
         self._ros.subscribe(JointState, f"{prefix}/joint_states", lambda m: setattr(self, "_joints", m))
         self._ros.subscribe(PoseStamped, f"{prefix}/tcp_pose", lambda m: setattr(self, "_pose", m))
+        self._ros.subscribe(DiagnosticArray, f"{prefix}/arm_status", lambda m: setattr(self, "_status", m))
+
+    def status(self) -> dict:
+        """Latest arm_status / motion_status (UNKNOWN before the first message). Gripper values are None:
+        shortcut: the driver runs with effector_type=none, so there is no /feedback/gripper_status to
+        read; parse it here once the teammate enables agx_gripper."""
+        st = status_from_diagnostics(self._status) if self._status is not None else {"arm_status": "UNKNOWN", "motion_status": "UNKNOWN"}
+        return {**st, "gripper_width": None, "gripper_force": None}
 
     def joint_angles(self, timeout: float = 5.0) -> np.ndarray:
         return joints_from_msg(_wait(lambda: self._joints, timeout, "joint_states"))
@@ -211,7 +236,7 @@ class ReadOnlyArm:
     """
 
     def __init__(self, state):
-        self.state = state  # RosArmState, or a stand-in with joint_angles() / flange_pose()
+        self.state = state  # RosArmState, or a stand-in with joint_angles() / flange_pose() / status()
         self.halted = False
 
     def joint_angles(self) -> np.ndarray:
@@ -226,11 +251,17 @@ class ReadOnlyArm:
     def move_p(self, T_base_flange, timeout: float = 10.0) -> bool:
         return False
 
-    def set_gripper(self, width_m: float, timeout: float = 3.0) -> bool:
+    def move_l(self, T_base_flange, timeout: float = 10.0) -> bool:
+        return False
+
+    def set_gripper(self, width_m: float, force: float = 1.0, timeout: float = 3.0) -> bool:
         return False
 
     def gripper_width(self) -> float:
         return 0.0
+
+    def status(self) -> dict:
+        return self.state.status()
 
     def stop(self) -> None:
         self.halted = True

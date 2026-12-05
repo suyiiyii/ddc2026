@@ -61,10 +61,22 @@ def test_stop_from_another_thread_halts_and_resume_recovers(rig):
     assert time.monotonic() - t0 < 1.0
     PiperArm._wait(lambda: fw.estop and not fw.enabled, 0.5, "e-stop frame not seen")  # frame in flight
     assert not arm.move_j(robot.READY_JOINTS) and not arm.set_gripper(0.02)  # refused while halted
+    PiperArm._wait(lambda: arm.status()["arm_status"] == "EMERGENCY_STOP", 0.5, "firmware e-stop status not seen")
     arm.resume()
     assert fw.enabled and not fw.estop and not arm.halted
     fw.joint_speed = 4.0
     assert arm.move_j(robot.READY_JOINTS)
+    st = arm.status()
+    assert st["arm_status"] == "NORMAL" and st["motion_status"] == "REACH_TARGET_POS_SUCCESSFULLY"
+
+
+def test_status_reports_refused_targets_and_gripper(rig):
+    arm, fw = rig
+    assert not arm.move_p(make_transform(translation=(0.0, 0.0, 2.0)))  # beyond reach: our IK has no solution
+    assert arm.status()["arm_status"] == "NO_SOLUTION" and fw.q_target == [0.0] * 6
+    assert arm.move_j(robot.READY_JOINTS) and arm.status()["arm_status"] == "NORMAL"
+    st = arm.status()
+    assert st["gripper_width"] == pytest.approx(arm.gripper_width()) and st["gripper_force"] == pytest.approx(1.0)  # fake reports 1000 mN
 
 
 def test_flange_pose_matches_controller_fk(rig):

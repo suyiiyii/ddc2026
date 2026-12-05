@@ -51,3 +51,19 @@ def test_pose_and_joints():
     msg = NS(name=["joint2", "joint1", "joint3", "joint4", "joint5", "joint6"], position=[2, 1, 3, 4, 5, 6])
     np.testing.assert_array_equal(rb.joints_from_msg(msg), [1, 2, 3, 4, 5, 6])
 
+
+
+def diag(**values):
+    """/feedback/arm_status as on the S100P (2026-12-05): DiagnosticArray, codes as decimal strings."""
+    kv = [NS(key=k, value=v) for k, v in {"ctrl_mode": "0", **values, "trajectory_num": "0", "err_status": "0"}.items()]
+    return NS(status=[NS(name="arm", message="arm_status=...", hardware_id="can0:arm", values=kv)])
+
+
+def test_status_from_diagnostics():
+    assert rb.status_from_diagnostics(diag(arm_status="0", mode_feedback="1", motion_status="1")) == {
+        "arm_status": "NORMAL", "motion_status": "REACH_TARGET_POS_FAILED"}
+    assert rb.status_from_diagnostics(diag(arm_status="1", motion_status="0")) == {
+        "arm_status": "EMERGENCY_STOP", "motion_status": "REACH_TARGET_POS_SUCCESSFULLY"}
+    assert rb.status_from_diagnostics(diag(arm_status="2", motion_status="0"))["arm_status"] == "NO_SOLUTION"
+    assert rb.status_from_diagnostics(diag(arm_status="99", motion_status="x")) == {"arm_status": "UNKNOWN", "motion_status": "UNKNOWN"}
+    assert rb.status_from_diagnostics(NS(status=[])) == {"arm_status": "UNKNOWN", "motion_status": "UNKNOWN"}

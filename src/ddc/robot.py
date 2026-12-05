@@ -29,3 +29,27 @@ T_FLANGE_TCP = make_transform(translation=(0.0, 0.0, FINGERTIP_Z - 0.02))
 # Note: on PiPER-X every top-down pose needs joint4 near +-1.40 rad (limit 1.553) and joint5 near 0,
 # and top-down poses only exist up to roughly 0.2 m above the table (found by sampling the model).
 READY_JOINTS = np.array([0.0, 1.3560, -1.0969, 1.3987, 0.0, -1.5708])
+
+# pyAgxArm ``ArmMsgFeedbackStatusEnum`` names by code (``get_arm_status().msg``; the ROS driver's
+# /feedback/arm_status carries the same codes). State dicts use these names as strings.
+ARM_STATUS = {
+    0x00: "NORMAL",
+    0x01: "EMERGENCY_STOP",
+    0x02: "NO_SOLUTION",
+    0x03: "SINGULARITY_POINT",
+    0x04: "TARGET_POS_EXCEEDS_LIMIT",
+    0x05: "JOINT_COMMUNICATION_ERR",
+    0x06: "JOINT_BRAKE_NOT_RELEASED",
+    0x07: "COLLISION_OCCURRED",
+    0x08: "OVERSPEED_DURING_TEACHING_DRAG",
+    0x09: "JOINT_STATUS_ERR",
+    0x0A: "OTHER_ERR",
+    0x0B: "TEACHING_RECORD",
+    0x0C: "TEACHING_EXECUTION",
+    0x0D: "TEACHING_PAUSE",
+    0x0E: "MAIN_CONTROLLER_NTC_OVER_TEMPERATURE",
+    0x0F: "RELEASE_RESISTOR_NTC_OVER_TEMPERATURE",
+    0xFF: "UNKNOWN",
+}
+MOTION_STATUS = {0x00: "REACH_TARGET_POS_SUCCESSFULLY", 0x01: "REACH_TARGET_POS_FAILED", 0xFF: "UNKNOWN"}
+ARRIVED, NOT_ARRIVED = MOTION_STATUS[0x00], MOTION_STATUS[0x01]

@@ -6,7 +6,7 @@
 
 One worker thread owns the rig (MuJoCo's GL contexts are bound to the thread that made them) and
 runs one utterance at a time; HTTP threads only queue text, read cached JPEGs and events, and call
-``arm.stop()`` / ``resume()``, which are thread-safe. Standard library only.
+the manipulator's ``stop()`` / ``resume()``, which are thread-safe. Standard library only.
 """
 
 from __future__ import annotations
@@ -136,12 +136,12 @@ class Console:
     # -- called from HTTP threads ------------------------------------------------------------------
     def estop(self) -> None:
         if self.agent is not None:
-            self.agent.skills.arm.stop()
+            self.agent.m.stop()
             self.emit("estop")
 
     def resume(self) -> None:
         if self.agent is not None:
-            self.agent.skills.arm.resume()
+            self.agent.m.resume()
             self.emit("resume")
 
     def state(self) -> dict:
@@ -149,8 +149,9 @@ class Console:
         if a is None:
             return {"ready": False}
         objects = [{"id": k, "position_m": [round(float(v), 3) for v in s.located.position]} for k, s in a._scene.items()]
-        # Not a.m.state(): its tcp_pose read can block on a ROS arm, and this runs on every poll.
-        return {"ready": True, "readonly": bool(getattr(a, "readonly", False)), "busy": self.busy, "halted": bool(a.skills.arm.halted), "holding": a._held is not None, "objects": objects}
+        # Not a.m.state(): its tcp_pose read can block on a ROS arm, and this runs on every poll; status() never blocks.
+        return {"ready": True, "readonly": bool(getattr(a, "readonly", False)), "busy": self.busy, "halted": bool(a.skills.arm.halted),
+                "arm_status": a.skills.arm.status()["arm_status"], "holding": a._held is not None, "objects": objects}
 
     def events_after(self, after: int) -> list[dict]:
         with self._lock:
@@ -285,7 +286,7 @@ function show(e){const t=new Date(e.t*1000).toLocaleTimeString();
 async function poll(){try{const ev=await (await fetch(q('/api/events?after='+after),{headers:H})).json();
  if(Array.isArray(ev))for(const e of ev){show(e);after=e.seq}
  const s=await (await fetch(q('/api/state'),{headers:H})).json();
- document.getElementById('status').textContent=(s.readonly?'只读 · ':'')+(!s.ready?'启动中…':s.halted?'已急停':s.busy?'执行中…':'空闲'+(s.holding?' · 手里有东西':''));
+ document.getElementById('status').textContent=(s.readonly?'只读 · ':'')+(!s.ready?'启动中…':s.halted?'已急停':s.busy?'执行中…':'空闲'+(s.holding?' · 手里有东西':''))+(s.arm_status?' · 机械臂 '+s.arm_status:'');
  if(s.readonly){document.getElementById('overhead-label').textContent='腕部相机（实时，只读模式下当桌面相机用）';
   for(const id of ['estop','resume'])document.getElementById(id).hidden=true;document.getElementById('ronote').hidden=false}
  document.getElementById('objs').textContent=s.objects&&s.objects.length?'物品清单：'+s.objects.map(o=>o.id+' '+o.position_m.join(',')).join('　'):'';

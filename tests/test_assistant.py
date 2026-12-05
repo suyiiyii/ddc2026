@@ -111,6 +111,9 @@ class HandoverArm:
         self.commands.append(("grip", width))
         return True
 
+    def status(self):
+        return {"arm_status": "NORMAL", "motion_status": "REACH_TARGET_POS_SUCCESSFULLY", "gripper_width": None, "gripper_force": None}
+
 
 @pytest.mark.parametrize(
     ("backend", "taught"),

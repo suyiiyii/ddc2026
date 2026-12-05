@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import poses, robot
-from .geometry import invert, make_transform, top_down_rotation
+from .geometry import invert, make_transform, matrix_to_pose6, top_down_rotation
 from .interfaces import Arm, Camera, RGBDFrame
 from .perception import SCAN_QUERY, Detection, Detector, Located, locate
 
@@ -62,7 +62,9 @@ class Skills:
         self.wrist = wrist
         self.poses = poses or {"ready": robot.READY_JOINTS, "park": np.zeros(6)}
         self.holding = False
-        self.moving = False  # inside a grasp/release_at/move_to
+        # Our workspace check refused the last target. Like the SDK, the action just returns False and
+        # state()["arm_status"] says why (NO_SOLUTION); cleared at the start of every action.
+        self._refused: str | None = None
         self.last_view: tuple[RGBDFrame, list[Detection]] | None = None  # last find/scan, for the console
 
     # -- perception ------------------------------------------------------------------------------
@@ -109,13 +111,14 @@ class Skills:
     def tcp_pose(self) -> np.ndarray:
         return self.arm.flange_pose() @ robot.T_FLANGE_TCP
 
-    def move_tcp(self, xyz, yaw: float = 0.0) -> bool:
-        """Top-down TCP move with safety checks; returns False (without moving) if refused/unreachable."""
+    def move_tcp(self, xyz, yaw: float = 0.0, line: bool = False) -> bool:
+        """Top-down TCP move with safety checks; returns False (without moving) if refused/unreachable.
+        ``line``: straight line (``move_l``), for going down to and up from an object."""
         xyz = np.asarray(xyz, float)
         if not self.ws.contains_xy(xyz) or xyz[2] < self.ws.min_z:
-            return False
+            return self._refuse()
         T_flange = make_transform(top_down_rotation(yaw), xyz) @ invert(robot.T_FLANGE_TCP)
-        return self.arm.move_p(T_flange)
+        return (self.arm.move_l if line else self.arm.move_p)(T_flange)
 
     def go_pose(self, name: str) -> bool:
         """Joint move to a taught pose, rising to transit height first so it never sweeps the table."""
@@ -145,22 +148,27 @@ class Skills:
 
     def move_to(self, target) -> bool:
         """L1 ``move_to``: a taught pose by name, or hover the fingertips at a base-frame point."""
+        self._refused = None
         if isinstance(target, str):
-            return self._moving(self.go_pose, target)
+            return self.go_pose(target)
         p = np.asarray(target, float)
         if not self.ws.contains_xy(p):
-            return False
-        return self._moving(self._travel, p[:2], max(p[2] + FINGERTIP_BELOW_TCP, self.ws.min_z), self._yaw())
+            return self._refuse()
+        return self._travel(p[:2], max(p[2] + FINGERTIP_BELOW_TCP, self.ws.min_z), self._yaw())
 
-    def grasp(self, point, width: float, yaw: float = 0.0, max_width: float = 0.08) -> bool:
+    def grasp(self, point, width: float, yaw: float = 0.0, force: float = 1.0, max_width: float = 0.08) -> bool:
         """Top-down grasp of the object whose top-centre is ``point``, fingers closing along ``yaw``
-        across ``width``; True if something is held after lifting."""
+        across ``width`` with ``force`` N; True if something is held after lifting. Descent and lift
+        are straight lines (``move_l``)."""
+        self._refused = None
         p = np.asarray(point, float)
-        if self.holding or not self.ws.contains_xy(p) or width > max_width:
+        if self.holding or width > max_width:
             return False
-        return self._moving(self._grasp, p, width, yaw)
+        if not self.ws.contains_xy(p):
+            return self._refuse()
+        return self._grasp(p, width, yaw, force)
 
-    def _grasp(self, p, width, yaw) -> bool:
+    def _grasp(self, p, width, yaw, force) -> bool:
         top_z = p[2]
         open_w = min(width + 0.03, robot.GRIPPER_MAX_WIDTH)
         # Fingertips 1.5 cm below the top face (or half the height for flat things), never into the table.
@@ -168,32 +176,35 @@ class Skills:
         pre_z = top_z + 0.03 + FINGERTIP_BELOW_TCP
         if not (self._travel(p, max(pre_z, self.ws.transit_z), yaw) and self.arm.set_gripper(open_w)):
             return False
-        if not (self.move_tcp((p[0], p[1], pre_z), yaw) and self.move_tcp((p[0], p[1], tip_z + FINGERTIP_BELOW_TCP), yaw)):
+        if not (self.move_tcp((p[0], p[1], pre_z), yaw, line=True) and self.move_tcp((p[0], p[1], tip_z + FINGERTIP_BELOW_TCP), yaw, line=True)):
             return False
-        self.arm.set_gripper(0.0)
-        self.move_tcp((p[0], p[1], self.ws.transit_z), yaw)
+        self.arm.set_gripper(0.0, force)
+        self.move_tcp((p[0], p[1], self.ws.transit_z), yaw, line=True)
         self.holding = self.arm.gripper_width() > 0.003  # fingers stopped on the object, not closed
         return self.holding
 
     def release_at(self, target) -> bool:
         """Put the held object down with its top-centre at base-frame ``target`` and let go; a taught
         pose name (``slot_*``) releases at that pose and backs out upwards."""
+        self._refused = None
         if not self.holding:
             return False
         if isinstance(target, str):
-            return self._moving(self._release_at_pose, target)
+            return self._release_at_pose(target)
         p = np.asarray(target, float)
-        return self.ws.contains_xy(p) and self._moving(self._release_at_point, p)
+        if not self.ws.contains_xy(p):
+            return self._refuse()
+        return self._release_at_point(p)
 
     def _release_at_point(self, p) -> bool:
         yaw = self._yaw()
         # Fingertips as deep below the top as when grasped (see _grasp), plus 5 mm so it drops, not pushes.
         tip_z = max(p[2] - min(0.015, p[2] / 2), 0.005) + 0.005
-        if not (self._travel(p, self.ws.transit_z, yaw) and self.move_tcp((p[0], p[1], tip_z + FINGERTIP_BELOW_TCP), yaw)):
+        if not (self._travel(p, self.ws.transit_z, yaw) and self.move_tcp((p[0], p[1], tip_z + FINGERTIP_BELOW_TCP), yaw, line=True)):
             return False
         self.arm.set_gripper(robot.GRIPPER_MAX_WIDTH / 2)
         self.holding = False
-        self.move_tcp((p[0], p[1], self.ws.transit_z), yaw)
+        self.move_tcp((p[0], p[1], self.ws.transit_z), yaw, line=True)
         return True
 
     def _release_at_pose(self, name: str) -> bool:
@@ -202,19 +213,25 @@ class Skills:
         self.arm.set_gripper(robot.GRIPPER_MAX_WIDTH / 2)
         self.holding = False
         here = self.tcp_pose()[:3, 3]
-        self.move_tcp((here[0], here[1], self.ws.transit_z), self._yaw())  # back out of the box
+        self.move_tcp((here[0], here[1], self.ws.transit_z), self._yaw(), line=True)  # back out of the box
         return True
 
     def stop(self) -> None:
         self.arm.stop()
 
-    def state(self) -> dict:
-        return {"moving": self.moving, "holding": self.holding, "error": "急停" if self.arm.halted else None,
-                "tcp_pose": self.tcp_pose().round(4).tolist()}
+    def resume(self) -> bool:
+        self.arm.resume()
+        return not self.arm.halted
 
-    def _moving(self, fn, *args) -> bool:
-        self.moving = True
-        try:
-            return bool(fn(*args))
-        finally:
-            self.moving = False
+    def state(self) -> dict:
+        """L1 ``state()``: the arm's SDK feedback, joints, TCP pose (our grasp point, i.e. the SDK
+        tcp_pose with tcp_offset = ``robot.T_FLANGE_TCP``) and whether something is held."""
+        st = self.arm.status()
+        if st["arm_status"] == "NORMAL" and self._refused:
+            st["arm_status"] = self._refused
+        return {**st, "joints": [round(float(q), 4) for q in self.arm.joint_angles()],
+                "tcp_pose": [round(v, 4) for v in matrix_to_pose6(self.tcp_pose())], "holding": self.holding}
+
+    def _refuse(self) -> bool:
+        self._refused = "NO_SOLUTION"
+        return False

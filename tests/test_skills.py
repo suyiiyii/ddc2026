@@ -63,14 +63,38 @@ def test_move_to_point_centres_object_in_wrist_camera(skills):
 def test_release_at_named_pose_state_and_stop(world, skills):
     assert grasp(skills, skills.find("yellow").located)
     st = skills.state()
-    assert st["holding"] and not st["moving"] and st["error"] is None and np.shape(st["tcp_pose"]) == (4, 4)
+    assert set(st) == {"arm_status", "motion_status", "joints", "tcp_pose", "gripper_width", "gripper_force", "holding"}
+    assert st["holding"] is True and st["arm_status"] == "NORMAL" and st["motion_status"] == "REACH_TARGET_POS_SUCCESSFULLY"
+    assert len(st["joints"]) == 6 and len(st["tcp_pose"]) == 6 and all(isinstance(v, float) for v in st["joints"] + st["tcp_pose"])
+    np.testing.assert_allclose(st["tcp_pose"][:3], skills.tcp_pose()[:3, 3], atol=1e-3)
+    assert abs(abs(st["tcp_pose"][3]) - np.pi) < 0.05  # pointing down: roll ~ pi, as the SDK's move_p examples
+    assert 0.003 < st["gripper_width"] < 0.08 and st["gripper_force"] > 0  # fingers squeezing the block
     assert skills.release_at("hand_over")
     np.testing.assert_allclose(world.arm.joint_angles()[:5], skills.poses["hand_over"][:5], atol=0.05)
     assert world.arm.gripper_width() > 0.04 and not skills.holding
     assert skills.move_to("ready")
     skills.stop()
-    assert skills.state()["error"] and not skills.move_to("park")
-    world.arm.resume()
+    assert not skills.move_to("park") and skills.state()["arm_status"] == "EMERGENCY_STOP"
+    assert skills.resume() and skills.state()["arm_status"] == "NORMAL"
+    assert skills.move_to("park") and skills.state()["motion_status"] == "REACH_TARGET_POS_SUCCESSFULLY"
+
+
+def test_unreachable_targets_report_no_solution(skills):
+    # Inside the workspace ring but above top-down reach (~0.19 m): our IK finds no solution.
+    assert not skills.move_to((0.30, 0.0, 0.25))
+    assert skills.state()["arm_status"] == "NO_SOLUTION"
+    assert skills.move_to("ready") and skills.state()["arm_status"] == "NORMAL"  # cleared by the next good move
+    assert not skills.move_to((0.9, 0.0, 0.05))  # outside the workspace: refused before moving, same reason
+    assert skills.state()["arm_status"] == "NO_SOLUTION"
+
+
+def test_grasp_passes_force_to_the_gripper(world, skills, monkeypatch):
+    sent = []
+    real = world.arm.set_gripper
+    monkeypatch.setattr(world.arm, "set_gripper", lambda w, force=1.0, **kw: sent.append((w, force)) or real(w, force, **kw))
+    loc = skills.find("red").located
+    assert skills.grasp(loc.position, loc.width, loc.grasp_yaw, force=2.5)
+    assert sent[-1] == (0.0, 2.5)  # the closing command carries the grasp force
 
 
 def test_poses_roundtrip_and_limits(tmp_path):

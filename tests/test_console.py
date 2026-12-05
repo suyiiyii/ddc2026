@@ -20,10 +20,14 @@ class FakeArm:
     def resume(self):
         self.halted = False
 
+    def status(self):
+        return {"arm_status": "EMERGENCY_STOP" if self.halted else "NORMAL"}
+
 
 class FakeAgent:
     def __init__(self):
         self.skills = SimpleNamespace(arm=FakeArm(), overhead=None, wrist=None)
+        self.m = self.skills.arm
         self._held = None
         self._scene = {}
         self.on_tool = self.on_tool_start = self.on_think = None
@@ -64,9 +68,9 @@ def test_say_runs_agent_and_streams_steps():
 def test_estop_and_resume():
     console, base = serve()
     req(base + "/api/estop", {})
-    assert req(base + "/api/state")["halted"] is True
+    assert req(base + "/api/state")["halted"] is True and req(base + "/api/state")["arm_status"] == "EMERGENCY_STOP"
     req(base + "/api/resume", {})
-    assert req(base + "/api/state")["halted"] is False
+    assert req(base + "/api/state")["halted"] is False and req(base + "/api/state")["arm_status"] == "NORMAL"
 
 
 def test_token_required_when_set():
