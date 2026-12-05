@@ -190,10 +190,29 @@ def make_handler(console: Console, token: str | None):
             if url.path == "/api/events":
                 after = int(parse_qs(url.query).get("after", ["-1"])[0])
                 return self._json(console.events_after(after))
+            if url.path.startswith("/api/stream/"):  # MJPEG: one long response, a new part whenever the frame changes
+                return self._stream(url.path.rsplit("/", 1)[-1])
             if url.path.startswith("/api/frame/"):
                 jpg = console.frames.get(url.path.rsplit("/", 1)[-1].removesuffix(".jpg"))
                 return self._send(200, jpg, "image/jpeg") if jpg else self._json({"error": "no frame"}, 404)
             return self._json({"error": "not found"}, 404)
+
+        def _stream(self, name: str) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            last = None
+            try:
+                while True:
+                    jpg = console.frames.get(name)
+                    if jpg is not None and jpg is not last:
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg) + jpg + b"\r\n")
+                        self.wfile.flush()
+                        last = jpg
+                    time.sleep(min(FRAME_PERIOD, 0.5) / 2)
+            except (BrokenPipeError, ConnectionResetError):  # viewer closed the tab
+                pass
 
         def do_POST(self):
             if not self._authorised():
@@ -274,7 +293,7 @@ async function poll(){try{const ev=await (await fetch(q('/api/events?after='+aft
 }catch(e){document.getElementById('status').textContent='连接断开'}}
 for(const n of ['overhead','wrist','detect']){const i=document.getElementById(n);i.onerror=()=>{i.parentElement.hidden=true};i.onload=()=>{i.parentElement.hidden=false}}
 setInterval(poll,700);poll();
-for(const n of ['overhead','wrist']){const el=document.getElementById(n);el.onload=el.onerror=()=>setTimeout(()=>el.src=q('/api/frame/'+n+'.jpg?'+Date.now()),100);el.src=q('/api/frame/'+n+'.jpg?'+Date.now())}
+for(const n of ['overhead','wrist'])document.getElementById(n).src=q('/api/stream/'+n);  // MJPEG; the browser keeps the connection open
 document.getElementById('f').onsubmit=async ev=>{ev.preventDefault();const i=document.getElementById('t');const text=i.value.trim();if(!text)return;
  const r=await (await fetch(q('/api/say'),{method:'POST',headers:H,body:JSON.stringify({text})})).json();if(r.ok)i.value='';else line('bad',r.error)};
 document.getElementById('estop').onclick=()=>fetch(q('/api/estop'),{method:'POST',headers:H});

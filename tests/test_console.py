@@ -77,3 +77,12 @@ def test_token_required_when_set():
     except urllib.error.HTTPError as e:
         assert e.code == 401
     assert req(base + "/api/state", token="s3cret")["ready"] is True
+
+
+def test_mjpeg_stream_sends_the_current_frame():
+    console, base = serve()
+    console.frames["overhead"] = b"\xff\xd8fake-jpeg\xff\xd9"
+    with urllib.request.urlopen(base + "/api/stream/overhead", timeout=5) as resp:
+        assert resp.headers["Content-Type"].startswith("multipart/x-mixed-replace")
+        head = resp.read(70)  # one part is ~72 bytes; the stream then waits for the next frame
+    assert head.startswith(b"--frame\r\nContent-Type: image/jpeg") and b"fake-jpeg" in head
