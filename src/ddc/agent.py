@@ -61,7 +61,12 @@ TOOLS = [
     ("point", "把夹爪悬停在物体正上方，指给用户看。", {"target": TARGET}),
     ("inspect", "用腕部相机凑近看物体并再认一次，返回看到的名字和是否确认（confirmed）。会移动机械臂。", {"target": TARGET}),
     ("go_home", "机械臂回到待命姿态。", {}),
-    ("recall", "查询记忆：机械臂自己的操作记录，以及队友最近的对话记录（alldayrec）。用于回答'刚才X放哪了''进度到哪了'这类问题。", {"question": "要回忆的问题"}),
+    ("recall", ("查询记忆：机械臂自己的操作记录、队友最近 30 分钟的对话，以及按关键词搜到的以前几天的对话记录（alldayrec）。用于回答'刚才X放哪了''进度到哪了'"
+     "'那块板子放哪了''昨天说要备什么料''今天还有什么没做''总结一下昨天'这类问题。问到以前的事、物品放哪、借给谁、某人交代过什么时一定要填 keywords。"
+     "搜到多次说法时以日期最新的为准，回答时说清是哪天说的。"),
+     {"question": "要回忆的问题（原话）",
+      "keywords": {"type": "array", "items": {"type": "string"},
+                   "description": "可选：1-3 个搜历史用的短词，2-4 个字，是对话原文里会出现的说法，如 ESP32、斜口钳、探头、灯板、转接件；搜索按连续字匹配、不分词，整句搜不到"}}),
 ]
 # Only offered when a drawer box is set up (Agent.drawers).
 DRAWER_TOOLS = [
@@ -167,7 +172,7 @@ class Agent:
     skills: Skills
     llm: LLM
     manip: Manipulator | None = None  # L1 v2 (grasp/release_at/move_to/stop/state); None = Skills (sim, option A)
-    memory: Callable[[str], str] | None = None  # team-conversation recall (alldayrec), optional
+    memory: Callable[[str, list[str] | None], str] | None = None  # team-conversation recall (alldayrec): (question, keywords)
     max_steps: int = 60  # model rounds per utterance: "tidy the desk into a row" needs ~2 per object; e-stop stays out of band
     history_turns: int = 6
     log: list[Event] = field(default_factory=list)
@@ -898,11 +903,11 @@ class Agent:
         self._record(f"close_drawer:{target}", drawer, ok)
         return {"ok": True, "note": why or "关合轨迹完成；未读取抽屉位置"} if ok else {"ok": False, "error": why}
 
-    def _t_recall(self, question: str) -> dict:
+    def _t_recall(self, question: str, keywords: list[str] | None = None) -> dict:
         out: dict = {"ok": True, "robot_log": [e.describe() for e in self.log[-20:]], "slots": self._slots()}
         if self.memory is not None:
             try:
-                out["conversation"] = self.memory(question)
+                out["conversation"] = self.memory(question, keywords)
             except Exception as e:  # noqa: BLE001 - memory is best-effort
                 out["conversation_error"] = f"{type(e).__name__}: {e}"
         return out
