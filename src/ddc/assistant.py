@@ -5,6 +5,7 @@
     python -m ddc.assistant --backend sim --text
     python -m ddc.assistant --backend real --perception hybrid -c "杯子在哪"               # S100P: YOLOE + vision LLM
     python -m ddc.assistant --backend ros-readonly --perception hybrid -c "桌上有什么"     # S100P beside the ROS stack: look only
+    python -m ddc.assistant --backend ros --i-am-at-estop --perception hybrid --text     # S100P through the ROS driver: moves the arm (docs/real-arm.md)
     python -m ddc.assistant --backend real --voice --tts
     python -m ddc.assistant --backend real --voice --wake 小臂 --tts                     # only "小臂 ..." sentences
     python -m ddc.assistant --backend real --ptt --tts                                  # push-to-talk
@@ -214,7 +215,8 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--backend", choices=["sim", "real", "ros-readonly"], default="sim")
+    ap.add_argument("--backend", choices=["sim", "real", "ros-readonly", "ros"], default="sim")
+    ap.add_argument("--i-am-at-estop", action="store_true", help="--backend ros: someone stands at the arm's e-stop (required to move it)")
     ap.add_argument("--perception", choices=PERCEPTIONS,
                     help="world (sim default: world model) | color | vlm (board default) | yoloe | hybrid")
     ap.add_argument("--scene", choices=["default", "tools", "real", "clutter"], default="default", help="sim tabletop: default blocks, detailed 2026-11-27 tools, real-object meshes, or a messy desk of 26 real objects")
@@ -244,7 +246,7 @@ def main(argv=None) -> int:
         if "hand_over" not in arm_poses and any("pick" in actions for actions in drawer_routines.values()):
             raise SystemExit(f"real drawer pick requires a taught hand_over pose in {poses.DEFAULT_PATH}")
 
-    rig = open_rig(args.backend, drawers=args.drawers, scene=args.scene, seed=args.seed, table=args.table)
+    rig = open_rig(args.backend, drawers=args.drawers, scene=args.scene, seed=args.seed, table=args.table, confirm_motion=args.i_am_at_estop)
     recorder = listener = None
     try:
         if args.record and rig.world is not None:

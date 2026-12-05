@@ -1,8 +1,10 @@
-"""One switch between the MuJoCo sim and the hardware: ``open_rig("sim" | "real" | "ros-readonly")``.
+"""One switch between the MuJoCo sim and the hardware: ``open_rig("sim" | "real" | "ros-readonly" | "ros")``.
 
 ``ros-readonly`` reads the wrist camera and arm state from the teammate's ROS 2 topics on the S100P
 and never moves the arm (``ros_backend.ReadOnlyArm``); the wrist camera stands in for the overhead
-one, with extrinsics recomputed from the live flange pose on every look.
+one, with extrinsics recomputed from the live flange pose on every look. ``ros`` is the same rig with
+an arm that moves (``ros_backend.RosArm``, through the agx_arm_ros driver); it needs
+``confirm_motion=True`` (``--i-am-at-estop``: someone stands at the e-stop), see docs/real-arm.md.
 
 Real-backend settings come from the environment so the same command lines work on every machine::
 
@@ -10,6 +12,7 @@ Real-backend settings come from the environment so the same command lines work o
     DDC_OVERHEAD_SERIAL=...  DDC_WRIST_SERIAL=...      (python -m ddc.selfcheck lists serials)
     DDC_OVERHEAD_MODE=1280x720@30  DDC_WRIST_MODE=1280x800@30
     DDC_SPEED_PERCENT=30
+    DDC_ROS_SPEED_SCALE=0.15  DDC_ROS_GRIP_FORCE_MAX=1.5   (ros: joint speed x 3 rad/s, gripper force cap N)
 """
 
 from __future__ import annotations
@@ -101,7 +104,7 @@ def _mode(s: str) -> tuple[int, int, int]:
 
 
 def open_rig(backend: str, board: str | None = None, drawers: bool = False, scene: str = "default",
-             seed: int | None = None, table: str | None = None) -> Rig:
+             seed: int | None = None, table: str | None = None, confirm_motion: bool = False) -> Rig:
     """``board`` (sim only): place the calibration board on the "gripper" or the "table".
     ``drawers``: enable drawer skills; sim also populates the box from ``calib/inventory.json``.
     ``scene``: keep the legacy tabletop by default, or opt into the detailed ``tools`` scene, the
@@ -168,12 +171,22 @@ def open_rig(backend: str, board: str | None = None, drawers: bool = False, scen
             raise
         return rig
 
-    if backend == "ros-readonly":
-        from .ros_backend import ReadOnlyArm, RosArmState, RosCamera
+    if backend in ("ros-readonly", "ros"):
+        from .ros_backend import ReadOnlyArm, RosArm, RosArmState, RosCamera
 
+        if backend == "ros" and not confirm_motion:
+            raise ValueError("backend 'ros' moves the real arm: confirm someone is at the e-stop (--i-am-at-estop)")
         T_flange_wrist = calib.load()["T_flange_wrist"]  # copy of the teammate's calib/handeye.json
-        arm, cam = ReadOnlyArm(RosArmState()), RosCamera("wrist", "/wrist")
+        env = os.environ.get
+        arm = (RosArm(RosArmState(), speed_scale=float(env("DDC_ROS_SPEED_SCALE", "0.15")),
+                      grip_force=(0.5, float(env("DDC_ROS_GRIP_FORCE_MAX", "1.5"))))
+               if backend == "ros" else ReadOnlyArm(RosArmState()))
+        try:
+            cam = RosCamera("wrist", "/wrist")
+        except Exception:
+            arm.close()
+            raise
         return Rig(backend, arm, {"overhead": cam}, None, [arm.close, cam.close],
                    live_extrinsics=lambda: arm.flange_pose() @ T_flange_wrist)
 
-    raise ValueError(f"backend must be 'sim', 'real' or 'ros-readonly', got {backend!r}")
+    raise ValueError(f"backend must be 'sim', 'real', 'ros-readonly' or 'ros', got {backend!r}")
