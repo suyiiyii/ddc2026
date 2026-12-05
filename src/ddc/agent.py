@@ -151,7 +151,7 @@ class Agent:
     llm: LLM
     manip: Manipulator | None = None  # L1 v2 (grasp/release_at/move_to/stop/state); None = Skills (sim, option A)
     memory: Callable[[str], str] | None = None  # team-conversation recall (alldayrec), optional
-    max_steps: int = 6
+    max_steps: int = 60  # model rounds per utterance: "tidy the desk into a row" needs ~2 per object; e-stop stays out of band
     history_turns: int = 6
     log: list[Event] = field(default_factory=list)
     _history: list[dict] = field(default_factory=list)
