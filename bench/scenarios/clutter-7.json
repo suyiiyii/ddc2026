@@ -1,0 +1,11 @@
+{
+ "note": "X 选上面没压东西、在可达环内的物体（2026-12-05 按仿真真值接触关系挑）",
+ "scene": "clutter",
+ "seed": 7,
+ "perception": "world",
+ "utterances": [
+  {"text": "把香蕉拿给我", "checks": [{"in": "user", "obj": "banana"}]},
+  {"text": "把绿色胶带拿给我", "checks": [{"in": "user", "obj": "green_tape"}]},
+  {"text": "把镊子拿给我", "checks": [{"in": "user", "obj": "tweezers"}]}
+ ]
+}

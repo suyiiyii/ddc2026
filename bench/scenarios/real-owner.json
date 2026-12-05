@@ -1,0 +1,14 @@
+{
+ "note": "主人 2026-12-05 在 8080 说的原话（run 20261205-213942，--scene real --perception world），同一会话按顺序",
+ "scene": "real",
+ "perception": "world",
+ "utterances": [
+  {"text": "把红色胶带拿过来给我。", "checks": [{"in": "user", "obj": "red_tape"}]},
+  {"text": "行了，然后把黑色胶带拿过来给我。", "checks": [{"in": "user", "obj": "black_tape"}]},
+  {"text": "给我那个开发版", "checks": [{"in": "user", "obj": "rdk_x5_box"}]},
+  {"text": "拿到我这边来，", "checks": [{"in": "user", "obj": "rdk_x5_box"}]},
+  {"text": "你快速帮我看一下，把几个胶带放成一条线，放到我这边来。", "checks": [{"in": "user", "obj": "red_tape"}, {"in": "user", "obj": "black_tape"}]},
+  {"text": "把那个蓝色的钳子拿过来，给我放得远一点，不要和现在的堆在一起。",
+   "checks": [{"in": "user", "obj": "diagonal_cutters"}, {"away": "diagonal_cutters", "from": ["red_tape", "black_tape", "rdk_x5_box"], "min": 0.08}]}
+ ]
+}

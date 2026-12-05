@@ -1,0 +1,9 @@
+{
+ "scene": "default",
+ "perception": "world",
+ "utterances": [
+  {"text": "把红色方块递给我", "checks": [{"in": "user", "obj": "red_block"}]},
+  {"text": "把它放到我的右上角", "checks": [{"in": "user_top_right", "obj": "red_block"}]},
+  {"text": "整理好桌面，一字排开", "checks": [{"line": ["red_block", "blue_cylinder", "green_block", "yellow_block"], "tol": 0.02, "gap": 0.04}]}
+ ]
+}
