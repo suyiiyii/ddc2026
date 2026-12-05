@@ -13,7 +13,6 @@ import threading
 import time
 import urllib.error
 import urllib.request
-import uuid
 
 import numpy as np
 
@@ -163,25 +162,27 @@ def submit(M: np.ndarray, optimizer: str = "sa", *, level: str = "fast", samples
         body |= {"level": level} | ({"sample_number": samples} if level == "fast" else {})
     elif parameters:
         body["parameters"] = parameters
-    tid = _http("POST", url, key, body, deadline, {"Idempotency-Key": str(uuid.uuid4())})["task_id"]
-    while (task := _http("GET", f"{url}/{tid}", key, None, deadline))["status"] != "completed":
-        if time.monotonic() + poll >= deadline:
-            if optimizer == "sa":
-                with contextlib.suppress(MetisError, OSError):  # the timeout is what the caller needs to hear about
-                    _http("POST", f"{url}/{tid}/kill", key, None, time.monotonic() + 5)
-            raise TimeoutError(f"metis 任务 {tid} 超时")
-        time.sleep(poll)
+    tid = _http("POST", url, key, body, deadline)["task_id"]
+    try:
+        while (task := _http("GET", f"{url}/{tid}", key, None, deadline))["status"] != "completed":
+            if time.monotonic() + poll >= deadline:
+                raise TimeoutError(f"metis 任务 {tid} 超时")
+            time.sleep(poll)
+    except TimeoutError:
+        if optimizer == "sa":  # CIM cannot be killed
+            with contextlib.suppress(MetisError, OSError):  # the timeout is what the caller needs to hear about
+                _http("POST", f"{url}/{tid}/kill", key, None, time.monotonic() + 5)
+        raise
     return task
 
 
 def metis(Q: np.ndarray, timeout: float) -> np.ndarray:
-    """数耀量生 Metis: Q made integer (to_int), sent, the best answer's 0/1 values back. Which solver from the
-    environment: METIS_OPTIMIZER sa (default; no quota) or cim, METIS_LEVEL fast (default) or ultra, METIS_SAMPLES
-    (default 10). Raises MetisUnavailable without METIS_API_KEY, MetisError on a refused or failed task,
-    TimeoutError past `timeout`; solve() turns each into the classical answer with the reason."""
+    """数耀量生 Metis SA: Q made integer (to_int), sent, the best answer's 0/1 values back. SA only: solve() and the
+    comparison tables call this for every case, and CIM spends the team's quota on each call, so CIM is only ever
+    asked for by name, submit(M, "cim"). Raises MetisUnavailable without METIS_API_KEY, MetisError on a refused or
+    failed task, TimeoutError past `timeout`; solve() turns each into the classical answer with the reason."""
     M, _ = to_int(Q)
-    task = submit(M, os.environ.get("METIS_OPTIMIZER", "sa"), level=os.environ.get("METIS_LEVEL", "fast"),
-                  samples=int(os.environ.get("METIS_SAMPLES", "10")), timeout=timeout)
+    task = submit(M, "sa", timeout=timeout)
     if task.get("outcome") != "succeeded":
         raise MetisError(f"任务 {task.get('task_id')} {task.get('error_code') or task.get('outcome')}")
     return task["value"]["values"]
@@ -256,6 +257,8 @@ def solve(Q, solver: str = "classical", *, check=None, repair=None, timeout: flo
             reason = "metis 另一个调用尚未结束，这次没有调用"
         except MetisUnavailable:
             reason = "metis 未接入"
+        except MetisError as e:  # built here from the status, the platform's error code and the task id only
+            reason = f"metis 出错：{e}"
         except Exception as e:  # never the message: an adapter's error text can carry the request, headers, the key
             reason = f"metis 出错：{type(e).__name__}"
         else:

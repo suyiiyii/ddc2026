@@ -49,14 +49,12 @@ python -m ddc.trace runs/20261205-203956 u002     # 这句话的完整时间线
 
 ## 量子算力（数耀量生 metis）
 
-用在跨对话声纹归并，说明见 [docs/quantum-usage.md](docs/quantum-usage.md)。客户端是 `ddc.qubo.metis()` / `ddc.qubo.submit()`，凭据只从环境变量读，仓库里没有：
+用在跨对话声纹归并，说明见 [docs/quantum-usage.md](docs/quantum-usage.md)。客户端在 `ddc.qubo`：`metis()` 只用 SA（`qubo.solve(..., "metis")` 和对照表走这里，不扣额度）；CIM 会扣团队额度，只能显式调用 `submit(M, "cim")`，例如下面的 `--submit cim`。凭据只从环境变量读，仓库里没有：
 
 | 变量 | 含义 |
 |---|---|
 | `METIS_API_KEY` | 必填。metis 控制台「API 密钥」页新建的团队密钥；不设时 `qubo.solve(..., "metis")` 自动改用经典解，原因写「metis 未接入」 |
 | `METIS_BASE_URL` | 可选，默认 `https://metis.quantsparkle.cn` |
-| `METIS_OPTIMIZER` | 可选，`sa`（默认，不扣额度）或 `cim`（**每次调用扣团队额度**） |
-| `METIS_LEVEL` / `METIS_SAMPLES` | 可选，CIM 的档位 `fast`（默认）/ `ultra`，Fast 的采样数（默认 10，即最少） |
 
 ```bash
 uv run python scripts/metis_voice.py               # 离线复现：核对已记录的 CIM 任务，不联网

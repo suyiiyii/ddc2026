@@ -446,7 +446,7 @@ def platform(monkeypatch):
         def do_POST(self):
             n = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(n)) if n else None
-            st["seen"].append(("POST", self.path, self.headers["Authorization"], self.headers.get("Idempotency-Key"), body))
+            st["seen"].append(("POST", self.path, self.headers["Authorization"], body))
             if self.path.endswith("/kill"):
                 return self.reply(200, {})
             if st["http"] != 202:
@@ -455,7 +455,7 @@ def platform(monkeypatch):
             self.reply(202, {"task_id": "t-1"})
 
         def do_GET(self):
-            st["seen"].append(("GET", self.path, self.headers["Authorization"], None, None))
+            st["seen"].append(("GET", self.path, self.headers["Authorization"], None))
             if st["status"] != "completed":
                 return self.reply(200, {"task_id": "t-1", "status": st["status"]})
             x = st["answer"] if st["answer"] is not None else qubo.brute(st["M"]).tolist()
@@ -483,14 +483,16 @@ def test_metis_through_solve_sends_sa_by_default(platform):
     r = qubo.solve(Q, "metis")
     assert r["solver_used"] == "metis" and r["fallback_reason"] is None
     post = platform["seen"][0]
-    assert post[1] == "/v0/optimization-tasks" and post[2] == "Bearer test-key" and post[3]
-    assert {k: post[4][k] for k in ("optimizer", "type", "offset")} == {"optimizer": "sa", "type": "qubo", "offset": 0}
+    assert post[1] == "/v0/optimization-tasks" and post[2] == "Bearer test-key"
+    assert {k: post[3][k] for k in ("optimizer", "type", "offset")} == {"optimizer": "sa", "type": "qubo", "offset": 0}
 
 
-def test_metis_cim_fast_asks_for_samples(platform, monkeypatch):
-    monkeypatch.setenv("METIS_OPTIMIZER", "cim")
+def test_metis_cim_fast_asks_for_samples_only_by_name(platform, monkeypatch):
+    monkeypatch.setenv("METIS_OPTIMIZER", "cim")  # not read: metis() is SA only
     qubo.metis(rand_q(4, 6), 10)
-    body = platform["seen"][0][4]
+    assert platform["seen"][0][3]["optimizer"] == "sa"
+    qubo.submit(qubo.to_int(rand_q(4, 6))[0], "cim", timeout=10)
+    body = platform["seen"][-2][3]
     assert body["optimizer"] == "cim" and body["level"] == "fast" and body["sample_number"] == 10 and "parameters" not in body
 
 
@@ -499,6 +501,8 @@ def test_metis_refusal_names_the_code_not_the_key(platform):
     with pytest.raises(qubo.MetisError) as e:
         qubo.metis(rand_q(4, 7), 10)
     assert "MATRIX_NOT_SYMMETRIC" in str(e.value) and "test-key" not in str(e.value) and "127.0.0.1" not in str(e.value)
+    r = qubo.solve(rand_q(4, 7), "metis")
+    assert r["solver_used"] == "classical" and r["fallback_reason"] == "metis 出错：HTTP 422 MATRIX_NOT_SYMMETRIC"
 
 
 def test_metis_timeout_kills_the_sa_task(platform):
