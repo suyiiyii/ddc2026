@@ -20,6 +20,7 @@ world model's objects (their masks over the depth frame), so sim and real share 
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -40,6 +41,8 @@ MAX_TAPER = 1.0  # width change per metre sideways across the finger pad: more =
 MAX_CHECKS = 12  # feasibility checks per plan (an infeasible one costs ~0.2 s)
 REGRASP_MARGIN = 0.01  # a placed object must stay re-graspable (inside the ring too) this far off its spot, radially
 PLACE_CLEAR_M = 0.01  # a placed object (and the fingers around it) keeps this far from everything else
+
+log = logging.getLogger(__name__)
 
 REASONS = {
     "covered": "被 {by} 压着",
@@ -175,11 +178,20 @@ def same_grip(a: GraspCandidate, b: GraspCandidate) -> bool:
     return np.linalg.norm(a.point[:2] - b.point[:2]) < 0.01 and abs(np.sin(a.yaw - b.yaw)) < 0.5
 
 
-def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility, n: int = 3) -> list[GraspCandidate] | Failure:
+def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility, n: int = 3,
+               source=None) -> list[GraspCandidate] | Failure:
     """Up to ``n`` feasible grip candidates for the object made of ``pts`` (base frame, N x 3), best first;
-    ``others``: id -> points of every other object (obstacles for the fingers, may lie on top)."""
+    ``others``: id -> points of every other object (obstacles for the fingers, may lie on top).
+    ``source``: (pts, others) -> a hint (``grasp_net.Hint``: extra seeds, keep the grid or not, final
+    score) or None; default ``candidate_source`` (the grasp network), ``False`` = geometry only."""
     if (k := covered_by(pts, others)) is not None:
         return Failure("covered", {"by": k})
+    hint = None
+    if (source := candidate_source if source is None else source):
+        try:
+            hint = source(pts, others)
+        except Exception:  # the network is a bonus: geometry alone still plans
+            log.exception("grip candidate source failed; geometry only")
     P = thin(pts)
     lo, hi = P[:, :2].min(0) - 0.07, P[:, :2].max(0) + 0.07  # farther than any finger can land
     obst = [(k, Q) for k, Q in ((k, thin(Q[((Q[:, :2] >= lo) & (Q[:, :2] <= hi)).all(1)])) for k, Q in others.items()) if len(Q)]
@@ -192,11 +204,13 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
     g = g[d.min(1) < 0.004]  # on the object, not in a gap of it
     cands, min_width = [], np.inf
     died = {"covered": {}, "crowded": {}, "too_flat": {}}  # why grips that fit the fingers were dropped: reason -> {who: count}
-    for yaw in YAWS:
+    groups = [(yaw, g) for yaw in YAWS] if hint is None or hint.grid else []
+    groups += [(yaw, np.array([xy])) for xy, yaw in (hint.seeds if hint else [])]  # network grips go through the same checks
+    for yaw, cs in groups:
         a, b = np.array([np.cos(yaw), np.sin(yaw)]), np.array([-np.sin(yaw), np.cos(yaw)])
         t, n_ = P[:, :2] @ a, P[:, :2] @ b
         to, no = O[:, :2] @ a, O[:, :2] @ b
-        for c in g:
+        for c in cs:
             tc, nc = c @ a, c @ b
             band = np.abs(n_ - nc) < FINGER_W / 2
             if band.sum() < 5:
@@ -235,6 +249,8 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
                 continue
             p = mid * a + nc * b
             score = np.linalg.norm(p - centroid) / 0.02 + width / MAX_GRASP_WIDTH - min(top, 0.03) / 0.03  # near the centroid, narrow, tall
+            if hint is not None:
+                score = hint.score(p, yaw, score)
             cands.append(GraspCandidate(np.array([p[0], p[1], top]), float(width), float(yaw), float(score)))
     if not cands:
         n = {r: sum(d.values()) for r, d in died.items()}
@@ -336,3 +352,6 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
                 continue
             return xy, ap, spot
     return Failure("no_spot", {"why": last.reason} if last else {})
+
+
+candidate_source = None  # (pts, others) -> grasp_net.Hint | None; None = geometry only

@@ -1,0 +1,130 @@
+"""Grasp network candidate source: decoding, the virtual top-down view's geometry, merging into planning, fallback."""
+
+import numpy as np
+import pytest
+
+from ddc import grasp_net as gn
+from ddc import planning
+from ddc.feasibility import Feasibility
+from ddc.planning import plan_grasp
+from ddc.skills import Workspace
+
+HAVE_MODEL = (gn.MODELS / gn.DEFAULT_MODEL).exists()
+
+
+@pytest.fixture
+def feas(world):
+    return Feasibility(world.arm.fk, Workspace())
+
+
+def bar(cx, cy, lx, ly, z=0.02, step=0.002):
+    g = np.mgrid[cx - lx / 2 : cx + lx / 2 : step, cy - ly / 2 : cy + ly / 2 : step].reshape(2, -1).T
+    return np.column_stack([g, np.full(len(g), z)])
+
+
+def test_decode_angle_halves_and_width_in_pixels():
+    a = 0.6
+    q, ang, w = gn.decode(np.full((gn.N, gn.N), 0.8), np.full((gn.N, gn.N), np.cos(2 * a)), np.full((gn.N, gn.N), np.sin(2 * a)), np.full((gn.N, gn.N), 0.25))
+    assert np.allclose(q, 0.8, atol=1e-5) and np.allclose(ang, a, atol=1e-5)
+    assert np.allclose(w, 0.25 * gn.N / 2, atol=1e-4)  # 28 px: labels were opening / (N / 2)
+    _, ang2, _ = gn.decode(*(np.full((gn.N, gn.N), v) for v in (0, np.cos(2 * (a + np.pi)), np.sin(2 * (a + np.pi)), 0)))
+    assert np.allclose(ang2, a, atol=1e-5)  # a and a + pi: the same parallel grip
+
+
+def test_view_pixels_and_angles_map_to_the_base_frame():
+    v = gn.View(np.array([0.30, -0.05]), 0.224)  # 1 mm per pixel
+    u, w = v.to_px([0.30, -0.05])
+    assert abs(u - 111.5) < 1e-9 and abs(w - 111.5) < 1e-9
+    assert np.allclose(v.to_px([0.31, -0.05]), [111.5, 101.5])  # +x (away from the base) is image up
+    assert np.allclose(v.to_px([0.30, -0.04]), [101.5, 111.5])  # +y is image left
+    assert np.allclose(v.to_xy(*v.to_px([0.27, 0.01])), [0.27, 0.01])
+    for a in (0.0, 0.5, -1.2):  # image direction of angle a (x right, y up) is base direction yaw
+        d = v.to_xy(111.5 + 10 * np.cos(a), 111.5 - 10 * np.sin(a)) - v.centre
+        yaw = gn.angle_to_yaw(a)
+        assert np.allclose(d / np.linalg.norm(d), [np.cos(yaw), np.sin(yaw)], atol=1e-9)
+    assert np.isclose(gn.yaw_to_angle(gn.angle_to_yaw(0.3)), 0.3)
+
+
+def test_topdown_keeps_the_highest_point_and_the_object_mask():
+    obj = bar(0.30, 0.0, 0.06, 0.02, z=0.03)
+    under = bar(0.30, 0.0, 0.06, 0.02, z=0.01)  # hidden under the top face
+    table = bar(0.30, 0.0, 0.2, 0.2, z=0.0, step=0.001)
+    table = table[(abs(table[:, 0] - 0.30) > 0.03) | (abs(table[:, 1]) > 0.01)]  # the camera does not see under it
+    v = gn.topdown(np.concatenate([table, under, obj]), None, (0.30, 0.0), 0.15, obj_pts=obj)
+    u, w = np.round(v.to_px([0.30, 0.0])).astype(int)
+    assert abs(v.height[w, u] - 0.03) < 1e-6 and v.height[5, 5] == 0
+    vs, us = np.nonzero(v.mask)
+    assert np.allclose(v.to_xy(us.mean(), vs.mean()), [0.30, 0.0], atol=0.002)
+    assert np.ptp(vs) > 2 * np.ptp(us)  # 6 cm along x = image up / down, 2 cm along y
+
+
+def test_net_input_layout():
+    rgb = np.full((gn.N, gn.N, 3), 200, np.uint8)
+    h = np.zeros((gn.N, gn.N), np.float32)
+    h[100:120, 100:120] = 0.02
+    x = gn.net_input(rgb, h, 4)
+    assert x.shape == (1, 4, gn.N, gn.N) and x.dtype == np.float32
+    assert x[0, 0, 110, 110] < x[0, 0, 0, 0]  # depth channel first: the object is nearer the camera
+    assert np.allclose(x[0, 1:], 0, atol=1e-5)  # RGB minus its mean
+    assert gn.net_input(rgb, h, 1).shape == (1, 1, gn.N, gn.N) and gn.net_input(rgb, h, 3).shape == (1, 3, gn.N, gn.N)
+
+
+def _fake_hint(seeds, grid, quality=None):
+    v = gn.View(np.array([0.30, 0.0]), 0.15)
+    q = np.zeros((gn.N, gn.N), np.float32) if quality is None else quality
+    v.maps = (q, np.zeros_like(q), np.zeros_like(q))
+    return gn.Hint(seeds, grid, v)
+
+
+def test_network_seed_goes_through_the_same_checks(feas):
+    """Network only: a seed on the bar plans (measured width, top), one off the object gives nothing."""
+    pts = bar(0.30, 0.0, 0.06, 0.02)
+    plan = plan_grasp(pts, {}, feas, 3, source=lambda *_: _fake_hint([(np.array([0.30, 0.0]), np.pi / 2)], grid=False))
+    assert isinstance(plan, list) and len(plan) == 1
+    assert abs(plan[0].width - 0.02) < 0.004 and abs(plan[0].point[2] - 0.02) < 1e-6 and abs(plan[0].yaw - np.pi / 2) < 1e-9
+    off = plan_grasp(pts, {}, feas, 3, source=lambda *_: _fake_hint([(np.array([0.40, 0.10]), 0.0)], grid=False))
+    assert isinstance(off, planning.Failure)
+    big = bar(0.30, 0.0, 0.12, 0.12)
+    wide = plan_grasp(big, {}, feas, 3, source=lambda *_: _fake_hint([(np.array([0.30, 0.0]), 0.0)], grid=False))
+    assert isinstance(wide, planning.Failure) and wide.reason == "too_wide"  # the network does not get past the width check
+
+
+def test_merge_ranks_by_network_quality(feas):
+    """Merged: the geometric grid plus seeds, the network's quality moving a grip it likes to the front."""
+    pts = bar(0.30, 0.0, 0.02, 0.08)  # 8 cm along y: geometry prefers the middle
+    geo = plan_grasp(pts, {}, feas, 1, source=False)
+    q = np.zeros((gn.N, gn.N), np.float32)
+    h = _fake_hint([], grid=True, quality=q)
+    u, v = np.round(h.view.to_px([0.30, 0.03])).astype(int)
+    q[v - 3 : v + 4, u - 3 : u + 4] = 1.0  # the network likes a grip 3 cm off the middle
+    h.view.maps = (q, np.full_like(q, gn.yaw_to_angle(0.0)), np.zeros_like(q))  # closing along x, across the bar
+    net = plan_grasp(pts, {}, feas, 1, source=lambda *_: h)
+    assert abs(geo[0].point[1]) < 0.012 and abs(net[0].point[1] - 0.03) < 0.006, (geo[0].point, net[0].point)
+
+
+def test_source_failure_and_missing_model_fall_back_to_geometry(feas, monkeypatch):
+    pts = bar(0.30, 0.0, 0.02, 0.06)
+
+    def boom(*_):
+        raise RuntimeError("inference failed")
+
+    geo = plan_grasp(pts, {}, feas, 1, source=False)
+    assert isinstance(plan_grasp(pts, {}, feas, 1, source=boom), list)
+    monkeypatch.setenv("DDC_GRASP_NET", "off")
+    monkeypatch.setattr(gn, "_net", None)
+    monkeypatch.setattr(gn, "_failed", False)
+    assert gn.candidate_source(pts, {}) is None
+    same = plan_grasp(pts, {}, feas, 1)
+    np.testing.assert_allclose(same[0].point, geo[0].point)
+
+
+@pytest.mark.skipif(not HAVE_MODEL, reason="models/ has no grasp net (scripts/fetch_grasp_net_onnx.sh)")
+def test_default_source_runs_the_model(feas, monkeypatch):
+    monkeypatch.delenv("DDC_GRASP_NET", raising=False)
+    monkeypatch.setattr(gn, "_net", None)
+    monkeypatch.setattr(gn, "_failed", False)
+    pts = bar(0.30, 0.0, 0.02, 0.08)
+    h = gn.candidate_source(pts, {"B": bar(0.30, 0.08, 0.03, 0.03, z=0.04)})
+    assert isinstance(h, gn.Hint) and h.view.maps[0].shape == (gn.N, gn.N)
+    plan = plan_grasp(pts, {}, feas, 2)
+    assert isinstance(plan, list) and plan[0].width < 0.035  # across the 2 cm bar, maybe at a slant
