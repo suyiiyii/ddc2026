@@ -8,6 +8,8 @@
 A banner (and the tab title) says which rig the page drives: sim blue, real arm red. ROS cameras are
 subscribed only while a page shows a video stream or an utterance runs, and dropped after
 DDC_CONSOLE_IDLE_S (10) idle seconds: the 30 fps colour + depth callbacks cost a core on the S100P.
+Idle, the previews are rendered only while a page watches them, and the fast layer (YOLOE + world-model
+update) runs at most every DDC_CONSOLE_IDLE_FAST_S (5) seconds instead of every 0.5 s.
 
 One worker thread owns the rig (MuJoCo's GL contexts are bound to the thread that made them) and
 runs one utterance at a time; HTTP threads only queue text, read cached JPEGs and events, and call
@@ -31,7 +33,8 @@ import cv2
 
 log = logging.getLogger(__name__)
 FRAME_PERIOD = 1 / float(os.environ.get("DDC_CONSOLE_FPS", "10"))  # preview refresh; set DDC_CONSOLE_FPS=0.3 on slow boards (a sim render costs ~1.1 s on the X5 CPU)
-IDLE_S = float(os.environ.get("DDC_CONSOLE_IDLE_S", "10"))  # unsubscribe pausable (ROS) cameras after this long with no viewer and no utterance
+IDLE_S = float(os.environ.get("DDC_CONSOLE_IDLE_S", "10"))  # stop previews / unsubscribe pausable (ROS) cameras after this long with no viewer and no utterance
+IDLE_FAST_S = float(os.environ.get("DDC_CONSOLE_IDLE_FAST_S", "5"))  # idle: fast layer at most this often (utterances still step it at once)
 BANNERS = {"sim": ("仿真 · MBA", "sim"), "ros-readonly": ("真机 · S100P · 只读", "real"), "real": ("真机 · S100P", "real live")}  # backend -> (text, css class)
 
 
@@ -54,6 +57,7 @@ class Console:
         self.viewers = 0  # open /api/stream/ responses
         self._active = 0.0  # monotonic time someone last watched or talked
         self._paused = False  # pausable cameras unsubscribed
+        self._last_fast = 0.0  # monotonic time of the last idle fast-layer step
         self.ready = threading.Event()
 
     # -- worker thread -----------------------------------------------------------------------------
@@ -83,18 +87,16 @@ class Console:
             if ok:
                 self.frames[name] = jpg.tobytes()
 
-    def _cameras_live(self) -> bool:
-        """Subscribe pausable cameras (RosCamera) while a stream is open or an utterance is queued or
-        running, drop them IDLE_S after the last of those; True when the views can be read."""
-        skills = self.agent.skills
-        cams = {id(c): c for c in (skills.overhead, skills.wrist) if hasattr(c, "pause")}.values()
-        if not cams:
-            return True
+    def _watched(self) -> bool:
+        """True while a stream is open or an utterance is queued or running, and IDLE_S after the last of
+        those. Pausable cameras (RosCamera) are subscribed only then."""
         now = time.monotonic()
         if self.viewers or self.busy or not self.inbox.empty():
             self._active = now
         live = now - self._active < IDLE_S
-        if live == self._paused:
+        skills = self.agent.skills
+        cams = {id(c): c for c in (skills.overhead, skills.wrist) if hasattr(c, "pause")}.values()
+        if cams and live == self._paused:
             for c in cams:
                 c.resume() if live else c.pause()
             self._paused = not live
@@ -155,14 +157,16 @@ class Console:
             try:
                 text = self.inbox.get(timeout=FRAME_PERIOD)
             except queue.Empty:
-                if self._cameras_live():
-                    self._grab(force=True)  # idle: keep the views current (cheap at this rate)
-                    if getattr(agent, "fast", None) is not None:
-                        agent.fast.maybe_step()  # 快层: someone may move things while nobody talks
+                if self._watched():
+                    self._grab(force=True)  # a page is watching: keep the views current
+                now = time.monotonic()
+                if getattr(agent, "fast", None) is not None and not self._paused and now - self._last_fast >= IDLE_FAST_S:
+                    self._last_fast = now
+                    agent.fast.maybe_step()  # 快层: someone may move things while nobody talks; slow while idle
                 self._annotate()
                 continue
             self.busy = True
-            self._cameras_live()  # resubscribe before the agent looks
+            self._watched()  # resubscribe before the agent looks
             self.emit("user", text=text)
             t0 = time.monotonic()
             try:

@@ -193,3 +193,36 @@ def test_ros_cameras_subscribe_only_while_watched_or_talking(monkeypatch):
     assert req(base + "/api/say", {"text": "桌上有什么"})["ok"]  # an utterance resubscribes before the agent looks
     assert wait_for(lambda: any(e["kind"] == "reply" for e in console.events)) and cam.reads > reads
     assert wait_for(lambda: not cam.subscribed)
+
+
+class SimCam:
+    """Stands in for a sim camera: always readable, counts renders."""
+
+    def __init__(self):
+        self.reads = 0
+
+    def read(self):
+        self.reads += 1
+        return SimpleNamespace(rgb=__import__("numpy").zeros((4, 4, 3), "uint8"))
+
+
+def test_idle_renders_only_for_a_viewer_and_slows_the_fast_layer(monkeypatch):
+    monkeypatch.setattr(console_mod, "IDLE_S", 0.3)
+    monkeypatch.setattr(console_mod, "IDLE_FAST_S", 0.5)
+    cam, steps = SimCam(), []
+
+    def build():
+        agent = FakeAgent()
+        agent.skills.overhead = cam
+        agent.fast = SimpleNamespace(maybe_step=lambda: steps.append(time.monotonic()))
+        return agent
+
+    console, base = serve(build=build)
+    time.sleep(0.5)  # past IDLE_S with nobody watching
+    reads, n = cam.reads, len(steps)
+    time.sleep(1.2)
+    assert cam.reads == reads  # no viewer: no idle renders
+    assert 1 <= len(steps) - n <= 3  # every IDLE_FAST_S, not every 0.1 s tick
+    with urllib.request.urlopen(base + "/api/stream/overhead", timeout=5) as resp:
+        assert wait_for(lambda: cam.reads > reads + 2, timeout=1.0)  # a viewer gets fresh frames at once
+        assert resp.read(9) == b"--frame\r\n"
