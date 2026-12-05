@@ -154,6 +154,19 @@ def test_object_taken_away_is_gone():
     assert fp.skipped >= 1  # and once it is gone the bench is still again
 
 
+def test_piece_of_an_object_goes_once_the_whole_is_seen():
+    bench = Bench((0.26, 0.36, -0.02, 0.02, 0.03, RED))  # a 10 cm bar
+    v = int(K.cy - (0.31 - 0.3) * K.fy / (CAM_Z - 0.03))  # image row of its middle
+    bench.holes = [(v - 8, v + 8, 0, K.width)]  # cut in two (the arm's shadow, a sensor stripe)
+    fp = _layer(bench)
+    assert len(fp.step()) == 2
+    bench.holes = []
+    for _ in range(MISS_LIMIT + 1):
+        fp.step()
+    (t,) = fp.world.objects()
+    assert t.located.length == pytest.approx(0.10, abs=0.01)
+
+
 def test_observe_counts_misses_only_where_the_spot_is_empty():
     w = WorldModel()
     s = Segment(Located(np.array([0.3, 0.0, 0.03]), 0.03, 100, 0.04, 0.04), (0, 0, 1, 1), None, np.zeros(14))

@@ -44,6 +44,7 @@ class GeometryFastPerception(YoloeFastPerception):
         self.plane: np.ndarray | None = None
         self.footprint: dict[str, tuple[np.ndarray, np.ndarray]] = {}  # id -> (cells, position when taken)
         self.ids: list[str] | None = None
+        self._fresh: list[tuple[np.ndarray, float, float]] = []  # (cells, area, top) of this frame's segments
         self.skipped = 0  # steps that ended at the change check
 
     def step(self) -> list[str]:
@@ -63,6 +64,7 @@ class GeometryFastPerception(YoloeFastPerception):
             self.skipped += 1
         else:
             segs, cells = self.instances(frame, T, flange)
+            self._fresh = [(c, s.area, s.located.top_z) for c, s in zip(cells, segs)]
             self.ids = self.world.observe(segs, source=f"{self.name}@{frame.timestamp:.2f}", frame=frame,
                                           hidden=lambda t: _hidden(t, frame, T) or self.unseen(t), absent=self.absent)
             for k, c, s in zip(self.ids, cells, segs):
@@ -172,13 +174,18 @@ class GeometryFastPerception(YoloeFastPerception):
 
     def absent(self, t: Track) -> bool:
         """``t`` (missing from this frame's segments) has left: its footprint is seen and flat. Unseen, or still
-        standing (merged into a neighbour's region, half hidden), keeps it. A flat object (only YOLOE sees it)
-        counts as missing whenever its footprint is in view."""
+        standing (merged into a neighbour's region, half hidden), keeps it. Two exceptions: a footprint lying
+        inside a bigger object seen now, not standing on it, was a piece of that object (a screwdriver's shaft
+        cut off by the arm passing over it); a flat object (only YOLOE sees it) counts as missing whenever its
+        footprint is in view."""
         if self.unseen(t):
             return False
+        cells = self._cells(t)
+        for c, area, top in self._fresh:
+            if area > t.area and t.located.top_z <= top + 0.015 and np.isin(cells, c).mean() >= 0.8:
+                return True
         if t.located.top_z < 2 * ELEVATED_M:
             return True
-        cells = self._cells(t)
         seen = self.map.seen.ravel()[cells]
         return float((self.map.height.ravel()[cells][seen] > ELEVATED_M).mean()) < GONE_STANDING
 
