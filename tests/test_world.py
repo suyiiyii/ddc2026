@@ -21,9 +21,11 @@ NAMES = {"red_block": "红色方块", "blue_cylinder": "蓝色圆柱", "green_bl
 def seg(x, y, colour=0, area=400):
     app = np.zeros(14)
     app[colour] = 1.0
-    mask = np.zeros((20, 20), bool)
-    mask.flat[:area] = True
-    return Segment(Located(np.array([x, y, 0.04]), 0.04, area, 0.04, 0.04, 0.0), (0, 0, 20, 20), mask, app, np.zeros((8, 8, 3), np.uint8), area=area * 1e-6)
+    mask, square = np.zeros((240, 240), bool), np.zeros((20, 20), bool)
+    square.flat[:area] = True
+    r, c = int((y + 0.3) * 400), int(x * 400)  # 400 px/m, like a camera looking straight down
+    mask[r : r + 20, c : c + 20] = square
+    return Segment(Located(np.array([x, y, 0.04]), 0.04, area, 0.04, 0.04, 0.0), (c, r, c + 20, r + 20), mask, app, np.zeros((8, 8, 3), np.uint8), area=area * 1e-6)
 
 
 def test_tracking_keeps_ids_moves_adds_and_drops():
@@ -91,6 +93,22 @@ def test_visible_end_of_a_mostly_hidden_long_tool_is_that_tool():
     w.observe([pliers], "f1")
     assert w.observe([seg(0.20, 0.235, 3, area=30)], "f2") == ["A"]  # only the handle end shows past the arm
     np.testing.assert_allclose(w.get("A").position[:2], (0.25, 0.22))
+
+
+def test_uncovered_end_far_from_the_centre_is_not_a_new_object():
+    """8080 console 2026-12-05: the arm hovering over a screwdriver left only its shaft tip in view, 14 cm
+    from the handle the object's position sits on, and a phantom "J" appeared next to D."""
+    w = WorldModel()
+    whole = seg(0.25, -0.06, 0)
+    whole.mask[:] = False
+    whole.mask[60:66, 40:200] = True  # a long thin tool across the view
+    whole.located.length, whole.area = 0.10, 960e-6  # footprint of the handle only (top face)
+    w.observe([whole], "f1")
+    tip = seg(0.25, 0.08, 0, area=60)
+    tip.mask[:] = False
+    tip.mask[60:66, 180:190] = True  # only its far end shows
+    assert w.observe([tip], "f2", hidden=lambda t: True) == ["A"] and len(w.objects()) == 1
+    np.testing.assert_allclose(w.get("A").position[:2], (0.25, -0.06))  # a piece: geometry kept
 
 
 def test_hold_and_release_move_without_renaming():
@@ -317,7 +335,7 @@ def test_run_log_files_and_trace(world, world_agent, tmp_path, capsys):
     namer.close()
     run = tmp_path / "run"
     events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
-    assert [e["step"] for e in events] == ["user", "perceive", "think", "tool_start", "wait_naming", "tool", "reply", "summary"]
+    assert [e["step"] for e in events] == ["user", "perceive", "think", "tool_start", "wait_naming", "tool", "tool", "perceive", "reply", "summary"]
     assert all(e["utterance_id"] == "u001" for e in events)
     assert events[-1]["llm"]["agent"]["n"] == 2 and "对话模型 2 次" in events[-1]["text"] and agent.summary == {k: v for k, v in events[-1].items() if k not in ("ts", "utterance_id", "step")}
     assert (run / events[3]["frame"]).exists() and (run / events[5]["frame"]).exists()

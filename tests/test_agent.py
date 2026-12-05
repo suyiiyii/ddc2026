@@ -197,25 +197,26 @@ def test_look_query_filters_and_result_is_json(make_agent):
 
 
 def test_ids_stay_stable_across_looks_and_moves(world, make_agent):
+    truth = {b: world.object_pose(b)[:2, 3].copy() for b in ("red_block", "yellow_block", "green_block", "blue_cylinder")}
     s = Script(
         {"tool_calls": [call("look")]},
         {"tool_calls": [call("pick", cid="c2", target="B")]},
         {"content": "拿起来了。"},
-        {"tool_calls": [call("place", cid="c3", where="我的右上角"), call("look", cid="c4")]},
+        {"tool_calls": [call("pick", cid="c3", target="B"), call("place", cid="c4", where="我的右上角"), call("look", cid="c5")]},
         {"content": "放好了。"},
     )
     agent = make_agent(s)
-    agent.handle("桌上有什么？把第二个拿起来")
+    reply = agent.handle("桌上有什么？把第二个拿起来")
     listed, picked = tool_results(s)
     ids = {o["name"]: o["id"] for o in listed["objects"]}
     assert sorted(ids.values()) == ["A", "B", "C", "D"]
-    truth = {b: world.object_pose(b)[:2, 3] for b in ("red_block", "yellow_block", "green_block", "blue_cylinder")}
     for o in listed["objects"]:  # every listed object sits on a real block, within 1 cm
         assert min(np.linalg.norm(np.array(o["position_m"][:2]) - p) for p in truth.values()) < 0.01
-    assert picked == {"ok": True, "id": "B"} and agent.skills.holding
+    assert picked == {"ok": True, "id": "B"}
+    assert not agent.skills.holding and "放到你面前的桌上" in reply  # never left holding it: put down near the user
     agent.handle("把它放到我的右上角")
-    assert "手里拿着：B" in s.requests[-2]["messages"][0]["content"]  # "它" resolves from the world model
-    placed, again = tool_results(s)
+    assert "最近操作的物体：B" in s.requests[-2]["messages"][0]["content"]  # "它" resolves from the world model
+    _, placed, again = tool_results(s)
     assert placed["ok"] and again["ok"]
     assert {o["name"]: o["id"] for o in again["objects"]} == ids  # same ids, B at its new spot
     b = next(o for o in again["objects"] if o["id"] == "B")
@@ -267,7 +268,8 @@ def test_confirmed_true_counts_only_after_the_user_answered(world, make_agent):
     assert first["need_confirm"] and same_turn["need_confirm"] and not same_turn["ok"]
     np.testing.assert_allclose(world.arm.joint_angles(), q0)  # did not move
     agent.handle("对，就是它")
-    assert tool_results(s) == [{"ok": True, "id": a}] and agent.skills.holding
+    assert tool_results(s) == [{"ok": True, "id": a}]
+    assert not agent.skills.holding and agent.log[-1].action == "place:user"  # the turn ended: put down near the user
 
 
 def test_stale_id_is_not_searched_as_text(make_agent):
@@ -317,8 +319,78 @@ def test_where_resolution(make_agent):
 def test_failed_place_says_why_from_arm_status(make_agent):
     s = Script({"tool_calls": [call("pick", target="红色方块"), call("place", cid="c2", where="0.9, 0")]}, {"content": "够不着。"})
     agent = make_agent(s)
-    agent.handle("把红色方块放到 x=0.9,y=0")
+    reply = agent.handle("把红色方块放到 x=0.9,y=0")
     pick, place = tool_results(s)
     assert pick["ok"] is True
     assert place == {"ok": False, "error": "够不着或这个朝向做不到", "arm_status": "NO_SOLUTION"}
-    assert agent.m.state()["holding"]  # refused before moving: still in the hand
+    # The turn ended with it in the hand: the agent put it down itself (asked spot again, then near the user).
+    assert not agent.m.state()["holding"] and "放到你面前的桌上" in reply
+    assert [(e.action, e.ok) for e in agent.log][-2:] == [("place:0.9, 0", False), ("place:user", True)]
+
+
+def test_leftover_goes_user_then_back_and_the_arm_parks(world, make_agent):
+    s = Script({"tool_calls": [call("pick", target="红色方块"), call("place", cid="c2", where="我的右上")]}, {"content": "好了。"})
+    agent = make_agent(s)
+    p0 = world.object_pose("red_block")[:2, 3].copy()
+    real, tries = agent.skills.release_at, []
+
+    def release_at(target):  # the asked spot and the whole user zone fail, the pick-up spot works
+        tries.append(np.asarray(target)[:2].copy())
+        if np.linalg.norm(tries[-1] - p0) > 0.02:
+            agent.skills._refused = "NO_SOLUTION"
+            return False
+        return real(target)
+
+    agent.skills.release_at = release_at
+    reply = agent.handle("把红色方块放到我的右上角")
+    assert "放到原来拿起它的位置" in reply and not agent.skills.holding
+    assert len(tries) > 3  # the zone was searched before giving up on it
+    np.testing.assert_allclose(world.arm.joint_angles(), agent.skills.poses["park"], atol=0.01)  # out of the camera's way
+    world.settle(0.5)
+    np.testing.assert_allclose(world.object_pose("red_block")[:2, 3], p0, atol=0.015)
+
+
+def test_nothing_works_says_it_still_holds_it(make_agent):
+    s = Script({"tool_calls": [call("pick", target="红色方块")]}, {"content": "拿起来了。"})
+    agent = make_agent(s)
+
+    def nowhere(target):
+        agent.skills._refused = "NO_SOLUTION"
+        return False
+
+    agent.skills.release_at = nowhere
+    reply = agent.handle("把红色方块拿起来")
+    assert agent.skills.holding and "还拿着" in reply and "接一下" in reply
+
+
+def test_user_zone_is_an_area_but_exact_spots_are_not(make_agent):
+    agent = make_agent(Script())
+    assert agent.run_tool("pick", {"target": "红色方块"})["ok"]
+    real, tries = agent.skills.release_at, []
+
+    def release_at(target):  # the zone centre has no IK, as in the real scene (2026-12-05)
+        tries.append(np.asarray(target)[:2].copy())
+        if len(tries) == 1:
+            agent.skills._refused = "NO_SOLUTION"
+            return False
+        return real(target)
+
+    agent.skills.release_at = release_at
+    res = agent.run_tool("place", {"where": "user"})
+    assert res["ok"] and len(tries) == 2 and 0.025 < np.linalg.norm(tries[1] - tries[0]) < 0.06
+    assert tries[1][0] > 0.3  # still in the user zone
+    assert agent.run_tool("pick", {"target": res["id"]})["ok"]
+    tries.clear()
+    assert not agent.run_tool("place", {"where": "0.30,0.05"})["ok"] and len(tries) == 1  # an exact spot: no search
+
+
+def test_free_spot_keeps_off_long_objects(make_agent):
+    """Scissors 19 cm long: centre distance alone put a tape on the blade (sim, 2026-12-05)."""
+    from ddc.perception import Located
+    from ddc.world import Segment
+
+    agent = make_agent(Script())
+    scissors = Segment(Located(np.array([0.37, 0.0, 0.015]), 0.015, 100, 0.19, 0.06, 0.0), (0, 0, 1, 1), None, np.zeros(14), area=1e-3)
+    agent.world.observe([scissors], "t", full=False)  # short axis along x: x 0.34-0.40, y -0.095-0.095
+    spot = agent._free_spot(np.array([0.36, -0.06]), skip="Z")
+    assert spot[0] <= 0.30 + 1e-9 or abs(spot[1]) >= 0.135 - 1e-9, spot

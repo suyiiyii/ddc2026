@@ -173,6 +173,16 @@ class WorldModel:
                     else:
                         self._update(t, s, source, now, moved=d > MOVED_M, hidden=hidden)
             for i, s in enumerate(segs):
+                # The uncovered end of an object the arm half hides lies on that object's last full mask
+                # (the overhead camera stands still): the same object, however far from its centre.
+                if out[i] is not None or s.name is not None or s.mask is None:
+                    continue
+                k = max((k for k, t in free.items() if t.present and t.mask is not None and t.mask.shape == s.mask.shape),
+                        key=lambda k: _overlap(free[k], s), default=None)
+                if k is not None and _overlap(free[k], s) >= 0.5:
+                    out[i] = k
+                    self._update(free.pop(k), s, source, now, moved=False, hidden=lambda t: True)  # a piece: keep the geometry
+            for i, s in enumerate(segs):
                 if out[i] is not None:
                     continue
                 # Far from every known object: one that left its spot and looks the same moved here.
@@ -257,12 +267,18 @@ class WorldModel:
                 return
             t.located.position = np.asarray(position, float).copy()
             t.present, t.missed, t.last_seen = True, 0, time.time()
+            t.mask = None  # it was drawn where the object used to be; the next frame brings the new one
             self._emit("placed", t)
 
 
 def _occluded(t: Track, s: Segment, hidden: Callable[[Track], bool] | None) -> bool:
     """``s`` is a partial view of ``t``: much smaller, or a bit smaller with something in front."""
     return s.area < OCCLUDED * t.area or (s.area < 0.9 * t.area and hidden is not None and hidden(t))
+
+
+def _overlap(t: Track, s: Segment) -> float:
+    """Share of ``s``'s mask pixels that lie on ``t``'s last mask."""
+    return float((t.mask & s.mask).sum()) / max(int(s.mask.sum()), 1)
 
 
 def _similarity(a: np.ndarray, b: np.ndarray) -> float:

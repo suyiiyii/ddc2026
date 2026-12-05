@@ -176,6 +176,8 @@ class Agent:
     _full_look: bool = False  # on-demand mode: the world model holds a look at everything, not only queried objects
     _last: str | None = None  # id of the object most recently picked or placed ("它")
     _drawer_item: str | None = None  # drawer mode: what the gripper took out of a drawer
+    _asked_where: str | None = None  # this utterance: the last place the model asked for (where to put a leftover)
+    _pointed: bool = False  # this utterance ended pointing at something: leave the arm there
 
     @property
     def m(self) -> Manipulator:
@@ -197,6 +199,7 @@ class Agent:
         return reply
 
     def _handle(self, utterance: str) -> str:
+        self._asked_where, self._pointed = None, False
         self._perceive("utterance", fresh=False)  # the world as it is when the user speaks
         system = SYSTEM + (OVERHEAR if self.overhear else "")
         tools = TOOLS
@@ -249,19 +252,61 @@ class Agent:
                 self.runlog.event("tool", name=name, args=args, result=result, seconds=round(dt, 3), frame=view)
                 if self.on_tool:
                     self.on_tool(name, args, result)
+                if name in MOTION_TOOLS:
+                    self._pointed = name == "point" and bool(result.get("ok"))
                 if result.get("stop"):
                     # End this utterance without trying another movement or release.
                     reply = result["error"]
+                    self._pointed = True  # i.e. do not settle: nothing more may move
                     break
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result, ensure_ascii=False)})
             else:
                 continue
             break
+        reply = self._settle(reply)
         if self.overhear and IGNORE in reply:
             return ""  # not for us: keep it out of the history too
         # Keep only user/assistant text across turns: tool chatter would bloat every later request.
         self._history = (self._history + [{"role": "user", "content": utterance}, {"role": "assistant", "content": reply}])[-2 * self.history_turns :]
         return reply
+
+    def _settle(self, reply: str) -> str:
+        """End every utterance with empty hands and the table in view (主人 2026-12-05：「我期望他所有东西的话都应该
+        是放在某个地方，而不是拿在手里」): put down whatever is still held, then park out of the overhead
+        camera's view and look once. Not after a successful point (the pose is the answer), not when read-only,
+        in drawer mode, halted, or after a tool asked to stop."""
+        if self.readonly or self.drawers or self._pointed or self.skills.arm.halted:
+            return reply
+        if self.m.state()["holding"] and self.world.held is not None:
+            k = self.world.held
+            t = self.world.get(k)
+            name = t.name if t is not None and t.name else "东西"
+            tried = []
+            for where in dict.fromkeys(w for w in (self._asked_where, "user", "back") if w):
+                res = self._auto("place", {"where": where, "auto": True}, lambda: self._t_place(where))
+                tried.append(res)
+                if res.get("ok"):
+                    spot = {"user": "你面前的桌上", "back": "原来拿起它的位置"}.get(where, where)
+                    reply += f"（{name}没能留在手里，我已经把它放到{spot}了。）"
+                    break
+            else:
+                return reply + f"（我手里还拿着{name}，没能放下：{tried[-1].get('error', '')}。请帮我接一下。）"
+        park = self.skills.poses.get("park")
+        if park is not None and np.max(np.abs(self.skills.arm.joint_angles() - park)) > 0.05:
+            self._auto("settle", {"to": "park"}, lambda: {"ok": self.m.move_to("park")})
+        self._perceive("settle")
+        return reply
+
+    def _auto(self, name: str, args: dict, fn) -> dict:
+        """A motion the agent makes on its own, logged like a tool call."""
+        t0 = time.monotonic()
+        result = fn()
+        dt = time.monotonic() - t0
+        self.timings.append((name, dt))
+        self.runlog.event("tool", name=name, args=args, result=result, seconds=round(dt, 3))
+        if self.on_tool:
+            self.on_tool(name, args, result)
+        return result
 
     def _perceive(self, why: str, fresh: bool = True) -> None:
         """Run the fast layer; ``fresh=False`` skips it when it ran within its period (console idle loop)."""
@@ -505,10 +550,19 @@ class Agent:
         if not self.m.state()["holding"] or self.world.held is None:
             return {"ok": False, "error": "手里没有东西，先 pick"}
         k, origin = self.world.held, self.world.held_from
+        self._asked_where = where
         target = self._where(where, k, origin)
         if isinstance(target, dict):
             return target
         ok = self.m.release_at(target)
+        if not ok and not isinstance(target, str) and _is_area(where):
+            # "user" / "我的右上" name an area, not a point: try other free spots in it, nearest first.
+            for xy in self._zone_spots(target[:2], skip=k):
+                if self.m.state()["arm_status"] != "NO_SOLUTION":
+                    break
+                target = np.array([xy[0], xy[1], target[2]])
+                if ok := self.m.release_at(target):
+                    break
         t = self.world.get(k)
         name = f"{k}（{t.name}）" if t is not None and t.name else k
         self._record(f"place:{where}", name, ok, None if isinstance(target, str) else target)
@@ -545,7 +599,10 @@ class Agent:
                 return {"ok": False, "error": f"看不懂位置 {where!r}：用 user、我的右上 这类靠近用户的方位、九宫格方位（如 右上）、back、slot_N、next_to:编号 或 x,y"}
             if not self.skills.ws.contains_xy(xy):  # an exact spot out of reach: L1 refuses it and says why
                 return np.array([xy[0], xy[1], origin[2]])
-        spot = self._free_spot(np.asarray(xy, float), skip=held)
+        xy = np.asarray(xy, float)
+        # Near the user means in the user zone: its nearest free point, before anything else on the table.
+        zone = self._zone_spots(xy, skip=held, n=1, gap=0.0) if _is_area(where) else []
+        spot = zone[0] if zone else self._free_spot(xy, skip=held)
         if spot is None:
             return {"ok": False, "error": "桌上够得着的地方都没空位了"}
         return np.array([spot[0], spot[1], origin[2]])  # the top stays as high above the table as when picked
@@ -559,19 +616,43 @@ class Agent:
         centre = np.array([(ws.r_min + ws.r_max) / 2, 0.0]) + (USER_ZONE_M * down if user else 0)
         return centre + GRID_STEP_M * cell[0] * right + (USER_ROW_M if user else GRID_STEP_M) * cell[1] * down
 
-    def _free_spot(self, xy: np.ndarray, skip: str) -> np.ndarray | None:
-        """Nearest point to ``xy`` that is 1 cm inside the reach ring and CLEARANCE_M from every other object."""
+    def _free(self, g: np.ndarray, skip: str) -> np.ndarray:
+        """Which of the points ``g`` are 1 cm inside the reach ring, CLEARANCE_M from every other object's
+        centre and clear of its footprint by the held object's radius + 1 cm. Centres alone let a tape
+        land on the blade of 19 cm scissors whose centre was 7 cm away (sim, 2026-12-05)."""
         ws, edge = self.skills.ws, 0.01
-        g = np.mgrid[0 : ws.r_max : 0.005, -ws.r_max : ws.r_max : 0.005].reshape(2, -1).T
         r = np.hypot(g[:, 0], g[:, 1])
         ok = (r >= ws.r_min + edge) & (r <= ws.r_max - edge) & (g[:, 0] >= ws.min_x + edge)
+        held = self.world.get(skip)
+        reach = (np.hypot(held.located.length, held.located.width) / 2 if held is not None else 0.03) + 0.01
         for t in self.world.objects():
             if t.id != skip:
-                ok &= np.linalg.norm(g - t.position[:2], axis=1) >= CLEARANCE_M
-        if not ok.any():
-            return None
-        g = g[ok]
-        return g[np.argmin(np.linalg.norm(g - xy, axis=1))]
+                d = g - t.position[:2]
+                u = np.array([np.cos(t.located.grasp_yaw), np.sin(t.located.grasp_yaw)])  # short axis
+                off_short = np.abs(d @ u) - t.located.width / 2
+                off_long = np.abs(d @ np.array([-u[1], u[0]])) - t.located.length / 2
+                ok &= (np.linalg.norm(d, axis=1) >= CLEARANCE_M) & (np.hypot(np.maximum(off_short, 0), np.maximum(off_long, 0)) >= reach)
+        return ok
+
+    def _free_spot(self, xy: np.ndarray, skip: str) -> np.ndarray | None:
+        """Nearest point to ``xy`` that is free (see ``_free``)."""
+        ws = self.skills.ws
+        g = np.mgrid[0 : ws.r_max : 0.005, -ws.r_max : ws.r_max : 0.005].reshape(2, -1).T
+        g = g[self._free(g, skip)]
+        return g[np.argmin(np.linalg.norm(g - xy, axis=1))] if len(g) else None
+
+    def _zone_spots(self, xy: np.ndarray, skip: str, n: int = 8, gap: float = 0.03) -> list[np.ndarray]:
+        """Up to ``n`` free points of the user zone other than ``xy``, nearest first, ``gap`` apart."""
+        R = self.skills._T_overhead()[:3, :3]
+        right, down = (v[:2] / np.linalg.norm(v[:2]) for v in (R[:, 0], R[:, 1]))
+        a, b = np.meshgrid(np.arange(-1.5, 1.51, 0.1) * GRID_STEP_M, np.arange(-1.5, 1.51, 0.25) * USER_ROW_M)
+        g = self._grid((0, 0), user=True) + a.reshape(-1, 1) * right + b.reshape(-1, 1) * down
+        g = g[self._free(g, skip)]
+        out: list[np.ndarray] = []
+        for p in g[np.argsort(np.linalg.norm(g - xy, axis=1))]:
+            if len(out) < n and all(np.linalg.norm(p - q) >= gap for q in [xy, *out]):
+                out.append(p)
+        return out
 
     def _slots(self) -> list[str]:
         return sorted(k for k in self.skills.poses if k.startswith("slot"))
@@ -617,3 +698,9 @@ class Agent:
                 out["conversation_error"] = f"{type(e).__name__}: {e}"
         return out
 
+
+
+def _is_area(where: str) -> bool:
+    """``user`` and 「我的…」 name a stretch of table near the user, not an exact point."""
+    w = where.strip()
+    return w.lower() in USER_WORDS or w.startswith("我")
