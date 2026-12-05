@@ -96,13 +96,14 @@ def _mode(s: str) -> tuple[int, int, int]:
 def open_rig(backend: str, board: str | None = None, drawers: bool = False, scene: str = "default") -> Rig:
     """``board`` (sim only): place the calibration board on the "gripper" or the "table".
     ``drawers``: enable drawer skills; sim also populates the box from ``calib/inventory.json``.
-    ``scene``: keep the legacy tabletop by default, or opt into the detailed ``tools`` scene."""
-    if scene not in ("default", "tools"):
-        raise ValueError(f"unknown scene {scene!r}; use 'default' or 'tools'")
+    ``scene``: keep the legacy tabletop by default, or opt into the detailed ``tools`` scene or the
+    ``real`` scene (scanned / modelled meshes of the bench tools)."""
+    if scene not in ("default", "tools", "real"):
+        raise ValueError(f"unknown scene {scene!r}; use 'default', 'tools' or 'real'")
     if scene != "default" and (backend != "sim" or board is not None or drawers):
         raise ValueError("the detailed tools scene is available only in plain sim tabletop mode")
     if backend == "sim":
-        from .sim.scene import SceneConfig, tool_objects
+        from .sim.scene import SceneConfig, real_objects, tool_objects
         from .sim.world import SimWorld
 
         if drawers:
@@ -118,6 +119,8 @@ def open_rig(backend: str, board: str | None = None, drawers: bool = False, scen
             )
         elif scene == "tools":
             world = SimWorld(SceneConfig(objects=tool_objects()))
+        elif scene == "real":
+            world = SimWorld(SceneConfig(objects=real_objects()))
         else:
             world = SimWorld(SceneConfig(board=board, objects=[]) if board else None)
         return Rig("sim", world.arm, world.cameras, world, [world.close])

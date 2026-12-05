@@ -29,6 +29,7 @@ class Measurement:
 
 VIDEO_CABINET = "video 04-drawer-cabinet-1820.mp4, 50–56 s"
 VIDEO_TOOLS = "video 01-tool-bench-0000.mp4, 20–44 s"
+VENUE_DESK = "2026-12-05 venue overhead Gemini 335 photo, scissors as scale"
 
 # The green/orange GREENER 18-drawer cabinet is a different product; no catalogue dimensions are reused.
 CABINET: dict[str, Measurement] = {
@@ -94,6 +95,11 @@ TOOLS: dict[str, dict[str, Measurement]] = {
         "width": Measurement(90, "mm", 10, VIDEO_TOOLS, "medium"),
         "thickness": Measurement(2, "mm", 1, VIDEO_TOOLS, "low"),
         "green_edge_width": Measurement(4, "mm", 2, VIDEO_TOOLS, "medium"),
+    },
+    "rdk_x5_box": {
+        "length": Measurement(160, "mm", 20, VENUE_DESK, "low"),
+        "width": Measurement(85, "mm", 15, VENUE_DESK, "low"),
+        "height": Measurement(50, "mm", 10, VENUE_DESK, "low"),
     },
 }
 

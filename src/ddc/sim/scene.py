@@ -9,7 +9,7 @@ sent to the arm without another transform.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import mujoco
@@ -20,17 +20,21 @@ from .dimensions import cabinet_m
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PIPER_XML = REPO_ROOT / "assets" / "sim" / "piper_x" / "piper_x.xml"
+REAL_ASSETS = REPO_ROOT / "assets" / "sim" / "real"
 
 
 @dataclass(frozen=True)
 class SimPart:
-    shape: str  # "box" | "cylinder"
+    shape: str  # "box" | "cylinder" | "mesh"
     size: tuple[float, ...]
     pos: tuple[float, float, float]
     rgba: tuple[float, float, float, float]
     yaw: float = 0.0
     mass: float = 0.001
     collision: bool = True
+    mesh: str = ""  # OBJ under assets/sim/real (shape "mesh")
+    texture: str = ""  # PNG under assets/sim/real, mapped by the OBJ's UVs
+    visible: bool = True  # False: geom group 3, which the cameras do not render (collision proxy)
 
 
 @dataclass(frozen=True)
@@ -168,6 +172,19 @@ def _perfboard(xy, yaw: float) -> SimObject:
     return SimObject("perfboard", "compound", (length / 2, width / 2, thick / 2), board, xy, yaw=yaw, mass=0.042, parts=tuple(parts))
 
 
+def _mesh_assets(spec: mujoco.MjSpec, name: str, part: SimPart) -> dict:
+    mesh = spec.add_mesh(name=name, file=str(REAL_ASSETS / part.mesh))
+    if not part.collision:  # visual shells are not watertight: do not derive volume inertia from them
+        mesh.inertia = mujoco.mjtMeshInertia.mjMESH_INERTIA_SHELL
+    out = {"meshname": name}
+    if part.texture:
+        tex = spec.add_texture(name=name, type=mujoco.mjtTexture.mjTEXTURE_2D, file=str(REAL_ASSETS / part.texture))
+        mat = spec.add_material(name=name, specular=0.3, shininess=0.3)
+        mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = tex.name
+        out["material"] = name
+    return out
+
+
 def tool_objects() -> list[SimObject]:
     """Detailed opt-in scene matching the 2026-11-27 tool-bench video."""
     return [
@@ -178,6 +195,53 @@ def tool_objects() -> list[SimObject]:
         _solder_spool((0.39, 0.15)),
         _tweezers((0.19, -0.20), 0.10),
         _perfboard((0.39, -0.18), -0.12),
+    ]
+
+
+def _obj_half_extents(files: list[str]) -> tuple[float, float, float]:
+    v = np.array([ln.split()[1:4] for f in files for ln in (REAL_ASSETS / f).read_text().splitlines() if ln.startswith("v ")], float)
+    return tuple(float(x) for x in np.abs(v).max(0))  # build.py centres every object at the origin
+
+
+def _real(name: str, xy, yaw: float, visuals, *, mass: float = 0.0, proxy: SimObject | None = None) -> SimObject:
+    """Scanned / modelled mesh under assets/sim/real/<name> for the cameras; collision from the
+    object's convex decomposition (collision_*.obj) or, for the self-built ones, the primitive proxy."""
+    vis = tuple(
+        SimPart("mesh", (), (0, 0, 0), rgba, mass=0.0, collision=False, mesh=f"{name}/{m}", texture=f"{name}/{tex}" if tex else "")
+        for m, rgba, tex in visuals
+    )
+    if proxy is None:
+        hulls = sorted((REAL_ASSETS / name).glob("collision_*.obj"))
+        hidden = tuple(SimPart("mesh", (), (0, 0, 0), (0.5, 0.5, 0.5, 1), mass=mass / len(hulls), mesh=f"{name}/{h.name}", visible=False) for h in hulls)
+        size = _obj_half_extents([f"{name}/{m}" for m, _, _ in visuals])
+    else:
+        hidden = tuple(replace(p, visible=False) for p in proxy.parts if p.collision)
+        size, mass = proxy.size, proxy.mass
+    return SimObject(name, "compound", size, visuals[0][1], xy, yaw=yaw, mass=mass, parts=hidden + vis)
+
+
+def real_objects() -> list[SimObject]:
+    """Opt-in scene with realistic meshes: downloaded scans/models where a licensed one exists,
+    self-built meshes otherwise. Sources and licences: assets/sim/real/<name>/SOURCE.md."""
+    from .dimensions import tool_m
+
+    white, steel = (1.0, 1.0, 1.0, 1.0), (0.45, 0.47, 0.50, 1.0)
+    L, W, H = (tool_m("rdk_x5_box", k) for k in ("length", "width", "height"))
+    box = SimObject("rdk_x5_box", "compound", (L / 2, W / 2, H / 2), white, (0, 0), mass=0.15,
+                    parts=(SimPart("box", (L / 2, W / 2, H / 2), (0, 0, 0), white, mass=0.15),))
+    return [
+        _real("needle_nose_pliers", (0.27, 0.20), -0.2, [("handle.obj", (0.95, 0.72, 0.08, 1), ""), ("metal.obj", steel, "")], mass=0.16),
+        _real("diagonal_cutters", (0.27, -0.20), 0.2, [("handle.obj", (0.10, 0.32, 0.80, 1), ""), ("metal.obj", steel, "")], mass=0.16),
+        _real("scissors", (0.37, 0.04), math.pi / 2, [("visual.obj", white, "texture.png")], mass=0.082),
+        _real("phillips_screwdriver", (0.25, 0.0), math.pi / 2, [("visual.obj", white, "texture.png")], mass=0.098),
+        _real("red_tape", (0.17, 0.10), 0.0, [("roll.obj", (0.80, 0.06, 0.05, 1), ""), ("core.obj", (0.86, 0.85, 0.80, 1), "")],
+              proxy=_tape("red_tape", (0.80, 0.06, 0.05, 1), (0, 0))),
+        _real("black_tape", (0.17, -0.10), 0.0, [("roll.obj", (0.05, 0.05, 0.05, 1), ""), ("core.obj", (0.86, 0.85, 0.80, 1), "")],
+              proxy=_tape("black_tape", (0.05, 0.05, 0.05, 1), (0, 0))),
+        _real("solder_spool", (0.17, 0.0), 0.0, [("coil.obj", white, "texture.png"), ("flanges.obj", (0.93, 0.93, 0.90, 0.45), ""),
+                                                 ("hub.obj", (0.90, 0.90, 0.88, 1), ""), ("label.obj", white, "label.png")], proxy=_solder_spool((0, 0))),
+        _real("tweezers", (0.36, -0.13), 0.4, [("visual.obj", steel, "")], proxy=_tweezers((0, 0), 0.0)),
+        _real("rdk_x5_box", (0.14, -0.28), 0.0, [("visual.obj", white, "texture.png")], proxy=box),
     ]
 
 
@@ -259,13 +323,17 @@ def build_spec(cfg: SceneConfig) -> mujoco.MjSpec:
         body.add_freejoint(name=f"{obj.name}_free")
         if obj.parts:
             for i, part in enumerate(obj.parts):
-                gtype = mujoco.mjtGeom.mjGEOM_BOX if part.shape == "box" else mujoco.mjtGeom.mjGEOM_CYLINDER
+                gtype = {"box": mujoco.mjtGeom.mjGEOM_BOX, "mesh": mujoco.mjtGeom.mjGEOM_MESH}.get(part.shape, mujoco.mjtGeom.mjGEOM_CYLINDER)
                 size = list(part.size) + [0.0] * (3 - len(part.size))
                 quat = [math.cos(part.yaw / 2), 0, 0, math.sin(part.yaw / 2)]
+                extra = {} if part.visible else {"group": 3}
+                if part.shape == "mesh":
+                    extra.update(_mesh_assets(spec, f"{obj.name}_part{i}", part))
                 body.add_geom(
                     name=obj.name if i == 0 else f"{obj.name}_part{i}",
                     type=gtype,
                     size=size,
+                    **extra,
                     pos=list(part.pos),
                     quat=quat,
                     rgba=list(part.rgba),

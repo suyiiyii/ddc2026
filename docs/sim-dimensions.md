@@ -54,6 +54,7 @@ Normalize width against the estimated 108 ±8 mm front: at 52.2 s the plate occu
 | tweezers | length / max width / thickness | 120 / 11 / 3 mm | ±12 / ±3 / ±1 mm | same | medium / low thickness | yes | |
 | green-edge perfboard | length / width / thickness | 120 / 90 / 2 mm | ±10 / ±10 / ±1 mm | same | medium / low thickness | yes | |
 | green-edge perfboard | edge width | 4 mm | ±2 mm | same | medium | yes | |
+| RDK X5 box | length / width / height | 160 / 85 / 50 mm | ±20 / ±15 / ±10 mm | 2026-12-05 venue overhead Gemini 335 photo, scissors as scale | low | yes | `--scene real` only |
 
 ## Event measurements with the highest leverage
 

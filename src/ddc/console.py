@@ -310,7 +310,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", choices=["sim", "real", "ros-readonly"], default="sim")
     ap.add_argument("--detector", choices=["vlm", "color", "yoloe", "hybrid"], default="vlm")
-    ap.add_argument("--scene", choices=["default", "tools"], default="default")
+    ap.add_argument("--scene", choices=["default", "tools", "real"], default="default")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     args = ap.parse_args(argv)

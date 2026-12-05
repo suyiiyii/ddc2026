@@ -188,7 +188,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", choices=["sim", "real", "ros-readonly"], default="sim")
     ap.add_argument("--detector", choices=["vlm", "color", "yoloe", "hybrid"], default="vlm")
-    ap.add_argument("--scene", choices=["default", "tools"], default="default", help="sim tabletop: default blocks or detailed 2026-11-27 tools")
+    ap.add_argument("--scene", choices=["default", "tools", "real"], default="default", help="sim tabletop: default blocks, detailed 2026-11-27 tools, or real-object meshes")
     ap.add_argument("-c", "--command", action="append", default=[], help="utterance to run (repeatable)")
     ap.add_argument("-w", "--wav", action="append", default=[], type=Path, help="16 kHz mono WAV to transcribe as a command")
     mode = ap.add_mutually_exclusive_group()

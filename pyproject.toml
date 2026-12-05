@@ -12,6 +12,8 @@ dependencies = [
 
 [project.optional-dependencies]
 sim = ["mujoco>=3.3"]
+# Only to rebuild assets/sim/real from the downloaded originals (assets/sim/real/build.py).
+assets = ["trimesh>=4", "fast-simplification>=0.1", "coacd>=1.0", "pillow>=10"]
 # Hardware backend (RDK S100P or X5 / any Linux with can0 + Orbbec cameras). Offline aarch64 wheels: vendor/.
 real = [
     "pyAgxArm @ git+https://github.com/agilexrobotics/pyAgxArm@d90e234ba8e408cfa964b38aa9120b3131fc9f85",
