@@ -25,8 +25,8 @@ SIMWORLD_MEMBERS = {"data", "model", "cfg", "settle", "step", "arm", "cameras", 
 SIM = "SimWorld"
 
 ALLOWED = {
-    # Assembles the sim rig: builds the SimWorld and runs the sim calibration (sim.world.calibrated_overhead) on its
-    # scene config (self.world.cfg: the camera mount, not a measurement).
+    # Assembles the sim rig: builds the SimWorld and runs the sim calibrations (sim.world.calibrated_overhead /
+    # calibrated_wrist) on its scene config (self.world.cfg: the camera mounts, not a measurement).
     "backend.py": {"ddc.sim", SIM},
     # Prints the sim calibration's error against the true camera pose (evaluation output, not used), and in sim
     # aims the arm at the board using the scene's board_xy (rig.world.cfg) - the operator's job on hardware.

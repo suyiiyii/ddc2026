@@ -30,15 +30,24 @@ SIM_DEFAULTS = {
     # Arm upright over its base (PiPER's zero/home pose): hides none of the workspace from the
     # overhead camera (ready hides 7 %, sim-measured), so every overhead capture is taken from here.
     "park": [0.0] * 6,
+    # Wrist-camera scan pose (--overview wrist, until the overhead 335 is mounted): the camera sits in front of the
+    # gripper (joint 6 turned ~180 deg), ~0.36 m over (0.20, 0), 18 deg off vertical, so the fingers only hide the
+    # corners nearest the base; its image is turned round (image down = base -x). Sim 2026-12-06: sees 97 % of
+    # x 0.10-0.45, |y| <= 0.32 (85 % unhidden by the arm); YOLOE matched 24 of 57 objects over real / clutter 2 /
+    # clutter 7 (the teammate's [0,50,-65,80,0,-90] deg: 19 of 48, fingers over the user zone).
+    "scan": [0.0, 0.6981, -1.0472, 1.3963, 0.0, -2.8798],
     # Gripper down at TCP (0.18, 0.30, 0.14), off to the left where a person can take the object.
     "hand_over": [1.0304, 1.7088, -1.4477, 1.3967, 0.0, -2.1112],
 }
 
 
 def load(path: Path = DEFAULT_PATH, *, include_sim_handover: bool = True) -> dict[str, np.ndarray]:
+    """``include_sim_handover=False`` (the real arm): no sim default for the poses that must be taught on it,
+    ``hand_over`` and ``scan`` (the sim scan pose has joint 6 5 deg off its limit; never move the real arm there blind)."""
     data = dict(SIM_DEFAULTS)
     if not include_sim_handover:
         data.pop("hand_over")
+        data.pop("scan")
     if Path(path).exists():
         data.update(json.loads(Path(path).read_text()))
     return {k: np.array(v, float) for k, v in data.items()}

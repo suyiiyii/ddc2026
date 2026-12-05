@@ -123,9 +123,9 @@ def test_failed_lift_fails_the_grasp(world, skills, monkeypatch):
     loc = skills.find("red").located
     calls = []
     move_j = world.arm.move_j
-    monkeypatch.setattr(world.arm, "move_j", lambda q, **kw: (calls.append(q), len(calls) < 3 and move_j(q, **kw))[1])  # over, down, 3rd = lift
+    monkeypatch.setattr(world.arm, "move_j", lambda q, **kw: (calls.append(q), len(calls) < 4 and move_j(q, **kw))[1])  # over, down, slow down, 4th = lift
     assert not grasp(skills, loc)
-    assert len(calls) == 3 and skills.holding  # closed on it but not lifted: still in the fingers
+    assert len(calls) == 4 and skills.holding  # closed on it but not lifted: still in the fingers
 
 
 def test_own_refusals_do_not_report_a_stale_arm_status(skills):
@@ -139,3 +139,28 @@ def test_own_refusals_do_not_report_a_stale_arm_status(skills):
     assert not skills.move_to((0.30, 0.0, 0.25))
     assert not skills.release_at((0.3, 0.0, 0.04))  # nothing held
     assert skills.state()["arm_status"] == "NORMAL"
+
+
+def test_descent_ends_slowly_and_the_wrist_stays_locked_while_carrying(world, skills):
+    """The teammate's execution details: the last SLOW_M of a descent is a move of its own (from ``Approach.near``),
+    and while something is held only the yaw it was picked up with is tried, never yaw + pi."""
+    from ddc.feasibility import SLOW_M
+
+    loc = skills.find("red").located
+    ap = skills.feas.top_down(loc.position[:2], 0.05, 0.3)
+    z = lambda q: (world.arm.fk(q) @ robot.T_FLANGE_TCP)[2, 3]
+    assert abs(z(ap.near) - z(ap.low) - SLOW_M) < 1e-3
+    xy = np.array([0.30, -0.10])
+    free = skills.feas.yaws(xy, 0.3)
+    assert len(free) == 2 and skills.feas.yaws(xy, 0.3, j6=0.0) == [pytest.approx(0.3)]
+    held = skills.feas.top_down(xy, 0.05, 0.3, j6=0.0)
+    assert held.yaw == pytest.approx(0.3)
+
+
+def test_grasp_gives_up_when_the_fingers_hit_something_above_the_slow_part(world, skills, monkeypatch):
+    loc = skills.find("red").located
+    calls = []
+    move_j = world.arm.move_j
+    monkeypatch.setattr(world.arm, "move_j", lambda q, **kw: (calls.append(q), len(calls) != 2 and move_j(q, **kw))[1])  # 2nd = to near
+    assert not grasp(skills, loc)
+    assert len(calls) == 2 and not skills.holding  # never pushed on down to the grip depth

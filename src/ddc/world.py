@@ -103,8 +103,10 @@ class WorldModel:
         self.held_from: np.ndarray | None = None  # top-centre where the held object was picked
         self.version = 0
         self.frame: RGBDFrame | None = None  # the frame of the last full observation
+        self.frame_T: np.ndarray | None = None  # T_base_cam of that frame (a camera on the arm moves between frames)
         self.frame_seq = 0
         self._ids_used = 0
+        self.occupancy = None  # the geometry fast layer's height map (ddc.occupancy.HeightMap), else None
         self.listeners: list[Callable[[dict], None]] = []  # e.g. RunLog.world: one dict per change
 
     # -- reading ---------------------------------------------------------------------------------
@@ -141,14 +143,17 @@ class WorldModel:
         self.changed.notify_all()
 
     def observe(self, segs: list[Segment], source: str, full: bool = True, frame: RGBDFrame | None = None,
-                miss_limit: int = MISS_LIMIT, hidden: Callable[[Track], bool] | None = None) -> list[str]:
+                miss_limit: int = MISS_LIMIT, hidden: Callable[[Track], bool] | None = None,
+                absent: Callable[[Track], bool] | None = None, T_base_cam: np.ndarray | None = None) -> list[str]:
         """Merge one frame's segments; returns their object ids in order. ``full``: the frame shows
         the whole bench, so known objects missing from ``miss_limit`` such frames in a row are gone,
-        unless ``hidden(track)`` says something stands in front of where it was (the arm)."""
+        unless ``hidden(track)`` says something stands in front of where it was (the arm).
+        ``absent(track)`` (geometry fast layer): a missing object only counts a miss when its spot is seen
+        empty; things do not vanish, a segmenter just failed to cut it out, so otherwise it stays."""
         with self._lock:
             now = time.time()
             if frame is not None:
-                self.frame, self.frame_seq = frame, self.frame_seq + 1
+                self.frame, self.frame_T, self.frame_seq = frame, T_base_cam, self.frame_seq + 1
             free = {k: t for k, t in self.tracks.items() if k != self.held}
             out: list[str | None] = [None] * len(segs)
             # Nearest pairs first; a gone object only comes back if it also looks the same.
@@ -201,7 +206,9 @@ class WorldModel:
                     out[i] = self._add(s, source, now)
             if full:
                 for t in free.values():
-                    if t.present and not (hidden and hidden(t)):
+                    if t.present and absent is not None and not absent(t):
+                        t.missed = 0  # its spot is still taken (or unseen): it is there
+                    elif t.present and not (hidden and hidden(t)):
                         t.missed += 1
                         if t.missed >= miss_limit:
                             t.present = False
@@ -249,6 +256,17 @@ class WorldModel:
             self._set_name(t, name, category=category, attributes=attributes, confidence=confidence, by=by)
             self._emit("named", t, by=by, category=category, attributes=t.attributes, name_confidence=round(float(confidence), 2))
             return True
+
+    def refine(self, tid: str, located: Located, source: str) -> None:
+        """A close-up look measured ``tid`` again (抓前近景复检): position and size now come from there. Its mask
+        stays the global view's: the next global look compares masks pixel for pixel."""
+        with self._lock:
+            t = self.tracks.get(tid)
+            if t is None:
+                return
+            shift = float(np.linalg.norm(located.position[:2] - t.position[:2]))
+            t.located, t.source, t.last_seen = located, source, time.time()
+            self._emit("refined", t, source=source, shift_m=round(shift, 4))
 
     def hold(self, tid: str) -> None:
         with self._lock:
@@ -397,7 +415,7 @@ class FastPerception:
         frame, masks = self.read()
         T = self.T() if callable(self.T) else self.T
         segs = self.segments(frame, masks, T)
-        ids = self.world.observe(segs, source=f"{self.name}@{frame.timestamp:.2f}", frame=frame, hidden=lambda t: _hidden(t, frame, T))
+        ids = self.world.observe(segs, source=f"{self.name}@{frame.timestamp:.2f}", frame=frame, hidden=lambda t: _hidden(t, frame, T), T_base_cam=T)
         self._last = time.monotonic()
         self.seconds = self._last - t0
         return ids
@@ -433,12 +451,14 @@ class YoloeFastPerception(FastPerception):
         frame = self.camera.read()
         return frame, self.masks(frame.rgb)
 
-    def masks(self, rgb: np.ndarray) -> list[np.ndarray]:
+    def masks(self, rgb: np.ndarray, max_share: float | None = None) -> list[np.ndarray]:
+        """``max_share``: background threshold, default ``MAX_SHARE`` (a close-up's object fills more of the frame)."""
+        max_share = self.MAX_SHARE if max_share is None else max_share
         out: list[np.ndarray] = []
         taken = np.zeros(rgb.shape[:2], bool)
         for d in self.detector.infer(rgb):  # best first
             m = d.mask
-            if m is None or not m.any() or m.mean() > self.MAX_SHARE:
+            if m is None or not m.any() or m.mean() > max_share:
                 continue
             if (m & taken).sum() > self.DUP * m.sum():
                 continue
@@ -460,7 +480,11 @@ class YoloeFastPerception(FastPerception):
             # the top of a pile or a tall object in front of the arm. The arm's height over the table: base top ->
             # flange -> TCP (all links are in the vertical plane of joint 1; the elbow only rises above that line).
             pts = [np.array([0.0, 0.0, self.BASE_TOP_M]), flange[:3, 3], tcp]
-            dist, z = min(_nearest_on(p[:2], a, b) for a, b in zip(pts, pts[1:]))
+            near = [_nearest_on(p[:2], a, b) for a, b in zip(pts, pts[1:])]
+            # The gripper hangs from the flange down to the TCP whatever its tilt: its fingers in the wrist camera's view
+            # at the scan pose (tool 35 deg off vertical) lie below the flange-TCP line, not at its height.
+            near[-1] = (near[-1][0], min(float(flange[2, 3]), float(tcp[2])))
+            dist, z = min(near)
             return not (dist <= self.ARM_M + 0.03 and s.located.top_z >= z - self.HELD_DROP_M)
         # Low: only a gripper down at the table can look like an object.
         return not (tcp[2] < HELD_Z + 0.05 and np.linalg.norm(p[:2] - tcp[:2]) < self.ARM_M)

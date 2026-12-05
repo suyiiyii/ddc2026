@@ -287,3 +287,51 @@ def test_listener_messages_partial_final_and_muted():
     li.muted.set()
     li.on_message(msg("好，我看一下", True))
     assert li.sentences.empty() and len(partial) == 2
+
+
+@pytest.mark.skipif(not __import__("ddc.yoloe", fromlist=["ONNX_PATH"]).ONNX_PATH.exists(), reason="YOLOE ONNX not fetched")
+def test_overview_default_by_backend_and_close_up_switch(monkeypatch, tmp_path):
+    """DDC_OVERVIEW unset: overhead on sim, wrist (the scan pose) on the hardware backends, where the wrist camera
+    stands in until the overhead mount arrives; the env / argument always wins. DDC_CLOSEUP=off skips the close-up."""
+    from ddc.backend import Rig, open_rig
+
+    monkeypatch.chdir(tmp_path)
+    for k, v in {"DDC_LLM_BASE_URL": "http://llm.invalid/v1", "DDC_LLM_API_KEY": "test",
+                 "DDC_VLM_BASE_URL": "http://llm.invalid/v1", "DDC_VLM_API_KEY": "test"}.items():
+        monkeypatch.setenv(k, v)
+    for k in ("DDC_OVERVIEW", "DDC_CLOSEUP", "ALLDAYREC_URL", "LIVE_RECORD_URL"):
+        monkeypatch.delenv(k, raising=False)
+    rig = open_rig("sim")
+    agents = []
+    try:
+        def build(r, **kw):
+            agents.append(assistant.build_agent(r, "world", **kw))
+            return agents[-1]
+
+        a = build(rig)
+        assert a.scan_pose is None and a.close_up and a.skills.overhead is rig.cameras["overhead"]
+        monkeypatch.setenv("DDC_OVERVIEW", "wrist")
+        monkeypatch.setenv("DDC_CLOSEUP", "off")
+        a = build(rig)
+        assert a.scan_pose == "scan" and not a.close_up and a.skills.overhead is rig.cameras["wrist"]
+        assert build(rig, overview="overhead").scan_pose is None  # the argument wins over the env
+        monkeypatch.setenv("DDC_CLOSEUP", "maybe")
+        with pytest.raises(ValueError):
+            build(rig)
+        monkeypatch.delenv("DDC_OVERVIEW")
+        monkeypatch.delenv("DDC_CLOSEUP")
+        # The ros backends' one camera is the wrist one: wrist by default, but only with a taught scan pose.
+        ros = Rig("ros", rig.arm, {"wrist": rig.cameras["wrist"]}, rig.world)  # rig.world: the sim's wrist calibration
+        with pytest.raises(SystemExit, match="scan"):
+            build(ros)  # the sim default scan pose is never used on the real arm
+        taught = {**poses.load(include_sim_handover=False), "scan": np.array(poses.SIM_DEFAULTS["scan"])}
+        a = build(ros, arm_poses=taught)
+        assert a.scan_pose == "scan" and a.skills.wrist is rig.cameras["wrist"] and a.skills.overhead is rig.cameras["wrist"]
+        assert callable(a.skills.T_base_wrist)
+        ro = Rig("ros-readonly", rig.arm, {"wrist": rig.cameras["wrist"]}, rig.world)
+        a = build(ro)
+        assert a.scan_pose is None and a.skills.overhead is rig.cameras["wrist"] and a.skills.wrist is None  # read-only: never moves to scan
+    finally:
+        for a in agents:
+            a.namer.close()
+        rig.close()

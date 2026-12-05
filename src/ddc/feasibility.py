@@ -25,6 +25,7 @@ from . import kinematics, robot
 from .geometry import invert, make_transform, top_down_rotation
 
 LINE_STEP_M = 0.02  # the vertical line is checked at this spacing (each point seeded from the one above)
+SLOW_M = 0.03  # the last this-many metres of a descent: a move of its own (Skills._down), joints checked here
 
 
 def wrap(a: float) -> float:
@@ -39,6 +40,7 @@ class Approach:
     yaw: float  # the yaw that works (the asked one or it + π)
     above: np.ndarray  # joints at z_high (drive here with move_j, then go straight down)
     low: np.ndarray  # joints at z_low
+    near: np.ndarray | None = None  # joints SLOW_M above z_low, where the slow last part of the descent starts
 
 
 @dataclass(frozen=True)
@@ -70,18 +72,20 @@ class Feasibility:
         return kinematics.dls(self.fk, T, seed, self.limits)
 
     def yaws(self, xy, yaw: float, j6: float | None = None) -> list[float]:
-        """θ and θ+π: the one with more joint-6 room first, or with ``j6`` (joint 6 now, holding something)
-        the one that turns joint 6 least, so a held object is not spun round on the way."""
+        """θ and θ+π, the one with more joint-6 room first; with ``j6`` (holding something) only θ, the yaw it was
+        picked up with: the wrist stays locked while carrying, the held object is never turned round (the
+        teammate's grasp flow; before, the yaw that turned joint 6 least could be θ+π)."""
+        if j6 is not None:
+            return [wrap(yaw)]
         a = np.arctan2(xy[1], xy[0])
-        ref = 0.0 if j6 is None else j6
-        return sorted((wrap(yaw), wrap(yaw + np.pi)), key=lambda t: abs(wrap(a - t - np.pi / 2) - ref))
+        return sorted((wrap(yaw), wrap(yaw + np.pi)), key=lambda t: abs(wrap(a - t - np.pi / 2)))
 
     def top_down(self, xy, z_low: float, yaw: float, z_high: float | None = None, j6: float | None = None) -> Approach | Infeasible:
         """Check the straight vertical TCP line over ``xy`` from ``z_high`` (default transit height)
         down to ``z_low`` at yaw θ, then θ+π (order: see ``yaws``); the first that works, else why not."""
         z_high = max(self.ws.transit_z, z_low) if z_high is None else max(z_high, z_low)
         first = self.yaws(xy, yaw, j6)[0]
-        key = (round(float(xy[0]), 4), round(float(xy[1]), 4), round(z_low, 4), round(z_high, 4), round(first, 3))
+        key = (round(float(xy[0]), 4), round(float(xy[1]), 4), round(z_low, 4), round(z_high, 4), round(first, 3), j6 is None)
         if key not in self._cache:
             self._cache[key] = self._top_down(np.asarray(xy[:2], float), z_low, z_high, yaw, j6)
         return self._cache[key]
@@ -92,14 +96,16 @@ class Feasibility:
             return Infeasible("out_of_reach", r, z_low)
         if z_low < self.ws.min_z:
             return Infeasible("too_low", r, z_low)
-        zs = np.append(np.arange(z_high, z_low, -LINE_STEP_M), z_low)
+        z_near = min(z_low + SLOW_M, z_high)
+        zs = np.unique(np.concatenate([np.arange(z_high, z_low, -LINE_STEP_M), [z_near, z_low]]))[::-1]
         for t in self.yaws(xy, yaw, j6):
-            q = above = None
+            q = above = near = None
             for z in zs:
                 q = self.ik((xy[0], xy[1], z), t, q)
                 if q is None:
                     break
                 above = q if above is None else above
+                near = q if z == z_near else near
             if q is not None:
-                return Approach((float(xy[0]), float(xy[1])), t, above, q)
+                return Approach((float(xy[0]), float(xy[1])), t, above, q, near)
         return Infeasible("no_ik", r, z_low)

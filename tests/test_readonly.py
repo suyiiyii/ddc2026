@@ -99,7 +99,7 @@ def test_readonly_arm_refuses_motion(rig):
 def test_extrinsics_follow_the_flange(rig):
     # By hand: p_cam (0.06, 0, 0.3) -> T_flange_wrist -> (0.05, 0.06, 0.3) in the flange frame;
     # DOWN flips y and z -> (0.05, -0.06, -0.3), plus the flange origin.
-    skills = Skills(rig.arm, rig.cameras["overhead"], rig.T_base_overhead(), OffCentreDetector())
+    skills = Skills(rig.arm, rig.cameras["wrist"], rig.T_base_wrist(), OffCentreDetector())
     np.testing.assert_allclose(skills.find("剪刀", park=False).located.position, [0.25, -0.06, 0.2], atol=0.005)
     rig.state.T = flange(0.3, 0.1, 0.45)  # the teammate moved the arm
     np.testing.assert_allclose(skills.find("剪刀", park=False).located.position, [0.35, 0.04, 0.15], atol=0.005)
@@ -112,7 +112,7 @@ def test_readonly_agent_offers_only_looking(rig):
         sent.append(json.loads(json.dumps(body)))
         return {"choices": [{"message": {"content": "只读模式下不能动。"}}]}
 
-    skills = Skills(rig.arm, rig.cameras["overhead"], rig.T_base_overhead(), OffCentreDetector())
+    skills = Skills(rig.arm, rig.cameras["wrist"], rig.T_base_wrist(), OffCentreDetector())
     agent = Agent(skills, LLM("http://llm.invalid/v1", "k", "m", transport=transport), readonly=True)
     agent.handle("把剪刀递给我")
     assert {t["function"]["name"] for t in sent[0]["tools"]} == {"look", "recall"}
@@ -127,7 +127,7 @@ def test_readonly_agent_never_tries_to_park(rig, monkeypatch):
     for name in ("move_j", "move_p", "set_gripper"):
         monkeypatch.setattr(rig.arm, name, lambda *a, _n=name, **kw: rig.state.calls.append(_n) or False)
     rig.state.q = np.full(6, 0.5)  # far from the park pose
-    skills = Skills(rig.arm, rig.cameras["overhead"], rig.T_base_overhead(), OffCentreDetector())
+    skills = Skills(rig.arm, rig.cameras["wrist"], rig.T_base_wrist(), OffCentreDetector())
     agent = Agent(skills, LLM("http://llm.invalid/v1", "k", "m"), readonly=True)
     assert agent.run_tool("look", {})["ok"] and agent.run_tool("look", {"query": "剪刀"})["ok"]
     assert rig.state.calls == []  # no motion, not even a joint read for the park check

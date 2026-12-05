@@ -5,17 +5,23 @@
     python -m ddc.assistant --backend sim --text
     python -m ddc.assistant --backend real --perception hybrid -c "杯子在哪"               # S100P: YOLOE + vision LLM
     python -m ddc.assistant --backend ros-readonly --perception hybrid -c "桌上有什么"     # S100P beside the ROS stack: look only
+    python -m ddc.assistant --backend ros --i-am-at-estop --perception hybrid --text     # S100P through the ROS driver: moves the arm (docs/real-arm.md)
     python -m ddc.assistant --backend real --voice --tts
     python -m ddc.assistant --backend real --voice --wake 小臂 --tts                     # only "小臂 ..." sentences
     python -m ddc.assistant --backend real --ptt --tts                                  # push-to-talk
 
 E-stop while the arm moves: say "停" (with --voice), or Ctrl+C. Say or type "恢复" to move again.
 
---perception: world = 世界模型 (MuJoCo segmentation fast layer + background naming,
-sim only for now); color / vlm / yoloe / hybrid = the detector looks on demand when the Agent asks.
+--perception: world = 世界模型 (YOLOE fast layer + background naming); color / vlm / yoloe / hybrid = the
+detector looks on demand when the Agent asks.
+--overview (env DDC_OVERVIEW): which camera the world model's global view comes from. wrist = the arm's wrist
+camera from the taught "scan" pose at the start of every utterance, the real rig's stopgap until the overhead
+335's mount arrives (default on the real / ros backends); overhead = the fixed overhead camera with the arm
+parked out of its view (default on sim). DDC_CLOSEUP=on|off (default on): the close-up look before each grasp.
 Every run logs to runs/<time>/ (see ddc.runlog; replay with ``python -m ddc.trace runs/<time>``).
 
 Env: DDC_LLM_* / DDC_VLM_* (LLM + vision), DDC_NAMER_MODEL (slow-layer model, default qwen4-max),
+DDC_FAST (world-mode fast layer: yoloe, default, or geometry = depth occupancy first),
 DASHSCOPE_API_KEY (speech), ALLDAYREC_* (memory).
 """
 
@@ -41,6 +47,7 @@ from .skills import Skills
 
 log = logging.getLogger(__name__)
 PERCEPTIONS = ["world", "color", "vlm", "yoloe", "hybrid"]
+OVERVIEWS = ["wrist", "overhead"]
 
 
 RESUME_WORDS = ("恢复", "继续")
@@ -156,8 +163,21 @@ class FallbackDetector:
         return dets or self.backup.detect(rgb, query)
 
 
-def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, runlog: RunLog | None = None) -> Agent:
-    """``perception``: one of PERCEPTIONS. Model calls go through ``runlog`` (llm.jsonl), tagged by purpose."""
+def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, runlog: RunLog | None = None,
+                overview: str | None = None) -> Agent:
+    """``perception``: one of PERCEPTIONS. ``overview``: one of OVERVIEWS (else env DDC_OVERVIEW, else overhead on
+    sim and wrist on the hardware backends: 主人 2026-12-06「我们还是会用 335 看全局，…现在是让臂上的摄像头去看一下」,
+    a stopgap for the real rig until the overhead mount arrives); wrist applies to the world model on an arm that
+    may move (not read-only, not drawer mode). Model calls go through ``runlog`` (llm.jsonl), tagged by purpose."""
+    overview = overview or os.environ.get("DDC_OVERVIEW") or ("overhead" if rig.backend == "sim" else "wrist")
+    if overview not in OVERVIEWS:
+        raise ValueError(f"overview must be one of {OVERVIEWS}, got {overview!r}")
+    close_up = os.environ.get("DDC_CLOSEUP", "on")
+    if close_up not in ("on", "off"):
+        raise ValueError(f"DDC_CLOSEUP must be on or off, got {close_up!r}")
+    wrist_cam = rig.cameras.get("wrist")
+    moving = rig.backend != "ros-readonly"
+    scan = perception == "world" and overview == "wrist" and wrist_cam is not None and drawer_routines is None and moving
     rl = runlog or RunLog()
     if perception in ("world", "vlm", "hybrid"):
         from .vlm import VLMDetector
@@ -180,8 +200,16 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
         det = ColorDetector()
     if arm_poses is None:
         arm_poses = poses.load(include_sim_handover=rig.backend == "sim")
-    skills = Skills(rig.arm, rig.cameras["overhead"], rig.T_base_overhead(), det, wrist=rig.cameras.get("wrist"),
-                    poses=arm_poses)
+    if scan and "scan" not in arm_poses:
+        raise SystemExit(f"{poses.DEFAULT_PATH} 缺少示教点 scan（腕部相机当全局时每句话先到这里看桌面）：先在真机上示教"
+                         "（python -m ddc.poses record scan），或用 --overview overhead")
+    # The global view: the overhead camera, or the wrist camera (scan; or a rig with no overhead camera, the ros ones),
+    # its pose from the flange on every frame (Rig.T_base_wrist).
+    wrist_global = wrist_cam is not None and (scan or "overhead" not in rig.cameras)
+    T_wrist = rig.T_base_wrist() if wrist_cam is not None and (wrist_global or (perception == "world" and moving)) else None
+    view, T_view = (wrist_cam, T_wrist) if wrist_global else (rig.cameras["overhead"], rig.T_base_overhead())
+    skills = Skills(rig.arm, view, T_view, det, wrist=wrist_cam if moving else None, poses=arm_poses,
+                    T_base_wrist=T_wrist if perception == "world" and moving else None)
     memory = None
     try:
         from .memory import AlldayrecMemory
@@ -189,20 +217,32 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
         memory = AlldayrecMemory.from_env()
     except (ImportError, RuntimeError):
         pass
-    agent = Agent(skills, LLM.from_env(transport=rl.transport("agent")), memory=memory, readonly=rig.backend == "ros-readonly", runlog=rl)
+    agent = Agent(skills, LLM.from_env(transport=rl.transport("agent")), memory=memory, readonly=rig.backend == "ros-readonly", runlog=rl,
+                  close_up=close_up == "on")
     agent.world.listeners.append(rl.world)
     if perception == "world":
         from .world import Namer, YoloeFastPerception
         from .yoloe import YoloeDetector
 
-        # 快层: YOLOE on the board's BPU, the same model as ONNX in the sim (仿真只模拟硬件: no segmentation rendering)
-        agent.fast = YoloeFastPerception(agent.world, rig.cameras["overhead"], YoloeDetector(), skills.T_base_overhead, rig.arm, skills.ws)
+        # 快层: YOLOE on the board's BPU, the same model as ONNX in the sim (仿真只模拟硬件: no segmentation rendering);
+        # DDC_FAST=geometry: depth occupancy finds the objects, YOLOE only splits touching ones and adds flat ones.
+        fast = os.environ.get("DDC_FAST", "yoloe")
+        if fast == "geometry":
+            from .geomperception import GeometryFastPerception as fast_layer
+        elif fast == "yoloe":
+            fast_layer = YoloeFastPerception
+        else:
+            raise SystemExit(f"DDC_FAST must be geometry or yoloe, not {fast!r}")
+        agent.fast = fast_layer(agent.world, view, YoloeDetector(), skills.T_base_overhead, rig.arm, skills.ws)
+        agent.scan_pose = "scan" if scan else None
         agent.resolver = vlm("resolve")
         namer = vlm("namer")
         namer.model = os.environ.get("DDC_NAMER_MODEL", "qwen4-max")
         agent.namer = Namer(agent.world, namer).start()
-        skills.go_pose("park")  # first look with the arm out of view (at ready it hides things near the base)
-        agent.fast.step()  # the slow layer starts naming what is on the bench right away
+        if rig.backend != "ros":  # the real arm moves only after the operator's take-over (恢复)
+            skills.go_pose(agent.scan_pose or "park")  # first look: from the scan pose, or with the arm out of the overhead's view
+        if rig.backend != "ros" or not agent.scan_pose:  # ros + wrist: the first utterance's scan is the first look
+            agent.fast.step()  # the slow layer starts naming what is on the bench right away
     if drawer_routines is not None:
         agent.drawers = DrawerSkills(skills, DrawerBox(), drawer_routines, Inventory())
         if not agent.drawers.available():
@@ -214,12 +254,14 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--backend", choices=["sim", "real", "ros-readonly"], default="sim")
+    ap.add_argument("--backend", choices=["sim", "real", "ros-readonly", "ros"], default="sim")
+    ap.add_argument("--i-am-at-estop", action="store_true", help="--backend ros: someone stands at the arm's e-stop (required to move it)")
     ap.add_argument("--perception", choices=PERCEPTIONS,
                     help="world (sim default: world model) | color | vlm (board default) | yoloe | hybrid")
     ap.add_argument("--scene", choices=["default", "tools", "real", "clutter"], default="default", help="sim tabletop: default blocks, detailed 2026-11-27 tools, real-object meshes, or a messy desk of 26 real objects")
     ap.add_argument("--seed", type=int, help="--scene clutter layout (default fixed)")
     ap.add_argument("--table", choices=["wood", "black"], help="sim table colour; black = the venue desk (default for clutter)")
+    ap.add_argument("--overview", choices=OVERVIEWS, help="global view for --perception world (env DDC_OVERVIEW; default overhead on sim, wrist on hardware)")
     ap.add_argument("-c", "--command", action="append", default=[], help="utterance to run (repeatable)")
     ap.add_argument("-w", "--wav", action="append", default=[], type=Path, help="16 kHz mono WAV to transcribe as a command")
     mode = ap.add_mutually_exclusive_group()
@@ -244,7 +286,7 @@ def main(argv=None) -> int:
         if "hand_over" not in arm_poses and any("pick" in actions for actions in drawer_routines.values()):
             raise SystemExit(f"real drawer pick requires a taught hand_over pose in {poses.DEFAULT_PATH}")
 
-    rig = open_rig(args.backend, drawers=args.drawers, scene=args.scene, seed=args.seed, table=args.table)
+    rig = open_rig(args.backend, drawers=args.drawers, scene=args.scene, seed=args.seed, table=args.table, confirm_motion=args.i_am_at_estop)
     recorder = listener = None
     try:
         if args.record and rig.world is not None:
@@ -256,7 +298,8 @@ def main(argv=None) -> int:
             rig.world.settle(0.3)
         if args.drawers and args.backend == "sim":
             drawer_routines = load_routines(ROUTINES_PATH)
-        agent = build_agent(rig, args.perception, arm_poses=arm_poses, drawer_routines=drawer_routines, runlog=RunLog.create())
+        agent = build_agent(rig, args.perception, arm_poses=arm_poses, drawer_routines=drawer_routines, runlog=RunLog.create(),
+                            overview=args.overview)
         if agent.fast is not None:
             t0 = time.monotonic()
             done = agent.world.wait_named(60)

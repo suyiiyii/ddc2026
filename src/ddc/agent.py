@@ -25,7 +25,8 @@ from .perception import SCAN_QUERY, Detection
 from .runlog import MOTION_TOOLS, RunLog
 from .skills import FindResult, Skills
 from .vlm import Transport, _http_post
-from .world import FastPerception, Segment, Track, WorldModel, _alike, appearance, box_mask, metric_area
+from .geometry import invert, transform_points
+from .world import FastPerception, Segment, Track, WorldModel, _alike, appearance, box_mask, metric_area, segment_of
 
 log = logging.getLogger(__name__)
 
@@ -90,6 +91,14 @@ GRID = {"左上": (-1, -1), "上": (0, -1), "右上": (1, -1), "左": (-1, 0), "
 # user zone, a strip along the image bottom edge; plain X is X on the whole-table grid.
 USER_ZONE_M = 0.08  # user-zone centre: this far image-down of the table grid centre
 USER_ROW_M = 0.035  # row pitch inside the (shallow) user zone; columns keep GRID_STEP_M
+# 抓前近景复检: fingertips this high over the object's top put it mid-image ~19 cm under the wrist camera (its axis
+# crosses the tool axis ~12 cm past the fingertips); lower ones are fallbacks, as for inspect().
+CLOSE_UP_M = (0.12, 0.09, 0.06)
+CLOSE_SHARE = 0.6  # a close-up's background threshold (YOLOE masks over this share of the frame: the table)
+CLOSE_MATCH = 0.3  # share of the global view's points of the object that must project into a close-up mask
+# The close-up mask's area (m², so views compare) over the global view's: YOLOE close up sometimes masks one handle of
+# a pair of cutters (centre 3 cm off, sim 2026-12-06) or runs into a neighbour; then the global view's geometry stays.
+CLOSE_AREA = (0.6, 1.5)
 ID = re.compile(r"[A-Z]\d*")  # a scene id as look() hands them out (see _letter)
 USER_WORDS = ("user", "me", "我", "我的", "我这里", "我这边", "我面前", "给我")
 # Why an L1 action failed: state()["arm_status"] (pyAgxArm names) in words the model can pass on.
@@ -174,6 +183,10 @@ class Agent:
     fast: FastPerception | None = None  # 快层 (--perception world); None = the detector looks on demand (color / vlm / hybrid)
     namer: object | None = None  # 慢层 world.Namer (background thread), with ``fast``
     resolver: object | None = None  # VLMDetector: with ``fast``, picks the object a description means from the numbered view
+    scan_pose: str | None = None  # --overview wrist: the fast layer's camera rides on the arm; every look is taken from this pose
+    close_up: bool = True  # DDC_CLOSEUP: look again close up before each grasp (_close_up)
+    _utterance: str = ""  # the one being handled (a stop word in it: the arm never moves to look)
+    _look_due: bool = False  # scan mode, overhearing: the utterance's look waits until a tool shows it was for us
     runlog: RunLog = field(default_factory=RunLog)
     summary: dict = field(default_factory=dict)  # last handle(): RunLog timing summary
     _turn: int = 0  # handle() calls so far: confirmed=true counts only after the user has spoken again
@@ -187,6 +200,7 @@ class Agent:
     _held_shape: tuple | None = None  # (outline relative to the grip point, gripper yaw, width) of what pick took
     _pts_cache: dict = field(default_factory=dict)  # id -> (frame key, its 3D points): one deprojection per frame
     _pick_notes: dict = field(default_factory=dict)  # (id, frame_seq, held) -> the planner's 能抓 / 不能抓 for the world note
+    _close: dict = field(default_factory=dict)  # id -> (world frame_seq, its 3D points from the close-up look before the grasp)
 
     @property
     def m(self) -> Manipulator:
@@ -213,8 +227,12 @@ class Agent:
 
     def _handle(self, utterance: str) -> str:
         self._asked_where, self._pointed, self._stopped = None, False, False
-        self._failed_where = set()
-        self._perceive("utterance", fresh=False)  # the world as it is when the user speaks
+        self._failed_where, self._utterance = set(), utterance
+        # The world as it is when the user speaks. Overheard chatter must not move the arm to the scan pose:
+        # then the look waits for the first tool call (the model took it as meant for us).
+        self._look_due = bool(self.scan_pose and self.overhear)
+        if not self._look_due:
+            self._perceive("utterance", fresh=bool(self.scan_pose))
         system = SYSTEM + (OVERHEAR if self.overhear else "")
         tools = TOOLS
         if self.drawers:
@@ -253,6 +271,9 @@ class Agent:
                 # The view before a tool is the one after the previous tool; only the first needs its own.
                 view = view or self.runlog.frame(f"{n:02d}-{name}-before", self._view())
                 self.runlog.event("tool_start", name=name, args=args, frame=view)
+                if self._look_due and name != "recall":
+                    self._look_due = False
+                    self._perceive("utterance")
                 t0 = time.monotonic()
                 result = self.run_tool(name, args)
                 dt = time.monotonic() - t0
@@ -317,7 +338,8 @@ class Agent:
             if (why := self._fault()) is not None:
                 return reply + f"（机械臂报{why}，没有回待命位置。）"
             self._auto("settle", {"to": "park"}, lambda: {"ok": self.m.move_to("park")})
-        self._perceive("settle")
+        if not self.scan_pose:  # a look from the scan pose would leave the arm there: the next utterance looks first
+            self._perceive("settle")
         return reply
 
     def _fault(self) -> str | None:
@@ -340,9 +362,33 @@ class Agent:
         return result
 
     def _perceive(self, why: str, fresh: bool = True) -> None:
-        """Run the fast layer; ``fresh=False`` skips it when it ran within its period (console idle loop)."""
-        if self.fast is not None and (self.fast.step() if fresh else self.fast.maybe_step()) is not None:
-            self.runlog.event("perceive", after=why, seconds=round(self.fast.seconds, 3), version=self.world.version)
+        """Run the fast layer; ``fresh=False`` skips it when it ran within its period (console idle loop).
+        With ``scan_pose`` the arm first goes there (the camera's pose comes from the flange, per frame); the
+        time it takes is logged as ``scan_s``. No look if it cannot get there: another pose's view would not
+        line up with the masks of earlier looks."""
+        if self.fast is None:
+            return
+        extra = {}
+        if self.scan_pose:
+            if (why_not := self._scan_blocked()) is not None:
+                self.runlog.event("perceive_skipped", after=why, why=why_not)
+                return
+            t0 = time.monotonic()
+            if not self.m.move_to(self.scan_pose):
+                self.runlog.event("perceive_skipped", after=why, why="没能到扫描位")
+                return
+            extra["scan_s"] = round(time.monotonic() - t0, 3)
+        if (self.fast.step() if fresh else self.fast.maybe_step()) is not None:
+            self.runlog.event("perceive", after=why, seconds=round(self.fast.seconds, 3), version=self.world.version, **extra)
+
+    def _scan_blocked(self) -> str | None:
+        """Why the arm must not go to the scan pose to look now, or None: stopped (e-stop, a stop word, a tool said
+        stop), an arm fault, or something in the hand (the scan pose tilts the wrist ~35 deg and turns joint 6 round)."""
+        if self.skills.arm.halted or self._stopped or any(w in self._utterance for w in STOP_WORDS):
+            return "停"
+        if (why := self._fault()) is not None:
+            return why
+        return "手里拿着东西" if self.m.state()["holding"] else None
 
     def _view(self):
         """The overhead view for the run log (only when logging). World mode reuses the fast layer's last
@@ -441,7 +487,15 @@ class Agent:
             cands = [t for t in objs if t.present and t.mask is not None and t.frame_seq == w.frame_seq]
         if frame is None or not cands:
             return []
-        picks = self.resolver.pick(frame.rgb, [Detection(t.name, t.bbox, t.name_confidence, t.mask) for t in cands], q)
+        rgb, dets = frame.rgb, [Detection(t.name, t.bbox, t.name_confidence, t.mask) for t in cands]
+        if w.frame_T is not None and w.frame_T[:2, 1] @ self._user_axes()[1] < 0:
+            # A view turned round (the wrist scan pose has the camera in front of the gripper): show the model the table
+            # as the user sees it, or 「左边那个」 would be mirrored.
+            H, W = rgb.shape[:2]
+            rgb = np.ascontiguousarray(rgb[::-1, ::-1])
+            dets = [Detection(d.label, (W - d.bbox[2], H - d.bbox[3], W - d.bbox[0], H - d.bbox[1]), d.score,
+                              None if d.mask is None else d.mask[::-1, ::-1]) for d in dets]
+        picks = self.resolver.pick(rgb, dets, q)
         for i, name in picks:
             t = cands[i]
             if name and (t.pending or not t.name or t.name_confidence < RESOLVED_CONFIDENCE):  # before (or instead of) the namer
@@ -552,6 +606,7 @@ class Agent:
                               "等用户下一句确认后再带 confirmed=true 调 pick（同一轮里带 confirmed=true 无效）"}
         tried: list[planning.GraspCandidate] = []
         for attempt in range(1, 4):  # the planner's candidates, best first; a miss looks again and moves on
+            self._close_up(seen)
             plan = self._grasp_plan(seen, n=3 + len(tried))
             cand = plan if isinstance(plan, planning.Failure) else next(
                 (c for c in plan if all(np.linalg.norm(c.point[:2] - q.point[:2]) > 0.01 for q in tried)), None)  # a miss: elsewhere
@@ -588,11 +643,51 @@ class Agent:
         return {"ok": False, "reason": "grasp_missed", "attempts": len(tried), "error": f"试了 {len(tried)} 个抓取点都没抓住",
                 "suggestion": "请用户看一下它是不是卡住了或形状特殊"}
 
+    def _close_up(self, t: Track) -> None:
+        """抓前近景复检 (the teammate's grasp flow, step ③): the wrist camera ~19 cm over the object, one frame through
+        YOLOE only (no LLM), the same object found by where the global view's points of it project, and its close-up points and geometry replace the global view's for planning this grasp. Fixes
+        the grip point jumping a few cm between global looks. Not found: the global view's, logged."""
+        if (not self.close_up or self.fast is None or self.skills.wrist is None or self.skills.T_base_wrist is None
+                or not hasattr(self.fast, "masks")):
+            return
+        if self._close.get(t.id, (None,))[0] == self.world.frame_seq:
+            return  # this global look's object was already seen close up
+        t0, far, loc = time.monotonic(), self._points(t), t.located
+
+        def done(ok: bool, **kw) -> None:
+            self.runlog.event("close_up", id=t.id, ok=ok, seconds=round(time.monotonic() - t0, 3), **kw)
+
+        if not any(self.m.move_to(np.array([*loc.position[:2], loc.top_z + c])) for c in CLOSE_UP_M):
+            return done(False, why="没法凑近看，用远景结果")
+        frame, T = self.skills.wrist.read(), self.skills.T_base_wrist()
+        # Not the fast layer's keep(): it drops whatever lies right under a low gripper, i.e. the object itself here.
+        # The fingers in view are 6 cm or more above its top.
+        segs = [x for m in self.fast.masks(frame.rgb, CLOSE_SHARE) if m.sum() >= self.fast.min_area
+                and (x := segment_of(frame, T, m, with_crop=False)) is not None and x.located.top_z < loc.top_z + 0.03]
+        # Only where its own points project: the nearest segment could be a look-alike neighbour (a second tape),
+        # and the grasp would move onto it.
+        best = _projected_match(segs, far, frame, T)
+        if best is not None and not CLOSE_AREA[0] <= best.area / max(t.area, 1e-6) <= CLOSE_AREA[1]:
+            return done(False, why="近景只认出一部分（或连着别的），用远景结果", area_ratio=round(best.area / max(t.area, 1e-6), 2))
+        pts = None if best is None else planning.mask_points(best.mask, frame, T)
+        if pts is None:
+            return done(False, why="近景没找回，用远景结果", segments=len(segs))
+        shift = float(np.linalg.norm(best.located.position[:2] - loc.position[:2]))
+        self.world.refine(t.id, best.located, source=f"close@{frame.timestamp:.2f}")
+        self._close[t.id] = (self.world.frame_seq, pts)
+        done(True, shift_m=round(shift, 4))
+
     def _points(self, t: Track) -> np.ndarray:
+        if (c := self._close.get(t.id)) is not None and c[0] == self.world.frame_seq:
+            return c[1]  # seen close up since the last global look
         key = (t.id, self.world.frame_seq, t.frame_seq, tuple(np.round(t.position, 4)))
         if self._pts_cache.get(t.id, (None,))[0] != key:
-            self._pts_cache[t.id] = (key, planning.track_points(t, self.world.frame, self.skills._T_overhead(), self.world.frame_seq))
+            self._pts_cache[t.id] = (key, planning.track_points(t, self.world.frame, self._frame_T(), self.world.frame_seq))
         return self._pts_cache[t.id][1]
+
+    def _frame_T(self) -> np.ndarray:
+        """T_base_cam of the world model's frame (the camera on the arm has moved on since), else the overhead's."""
+        return self.world.frame_T if self.world.frame_T is not None else self.skills._T_overhead()
 
     def _others(self, skip: str | None) -> dict[str, np.ndarray]:
         """Points of every object on the table except ``skip`` and the held one."""
@@ -625,6 +720,11 @@ class Agent:
         if nothing like it is left. A box it lay on, now uncovered, does not count.
         shortcut: masks compared pixel for pixel, i.e. a fixed overhead camera; warp them for one on the arm."""
         if self.fast is None or before.mask is None:
+            return None
+        if self.scan_pose:
+            # shortcut: with the camera on the arm the check would mean carrying the object to the scan pose (wrist
+            # tilted, joint 6 turned round, 1 N grip); the gripper width alone (L1's grasp) says it is held. Compare with
+            # a look from the close-up pose if wrong grabs show up.
             return None
         self._perceive("pick")
         for t in self.world.objects():
@@ -738,8 +838,7 @@ class Agent:
         if not _is_area(where):
             return table, None
         # Near the user means in the user zone: its spots nearest first, then the rest of the table.
-        R = self.skills._T_overhead()[:3, :3]
-        right, down = (v[:2] / np.linalg.norm(v[:2]) for v in (R[:, 0], R[:, 1]))
+        right, down = self._user_axes()
         a, b = np.meshgrid(np.arange(-1.5, 1.51, 0.1) * GRID_STEP_M, np.arange(-1.5, 1.51, 0.25) * USER_ROW_M)
         zone = self._grid((0, 0), user=True) + a.reshape(-1, 1) * right + b.reshape(-1, 1) * down
         zone = np.vstack([xy, zone[np.argsort(np.linalg.norm(zone - xy, axis=1))]])
@@ -748,11 +847,18 @@ class Agent:
     def _grid(self, cell: tuple[int, int], user: bool = False) -> np.ndarray:
         """Centre of a 3x3 grid cell over the whole table, or over the user zone (``user``), laid out
         along the overhead image's right/down directions."""
-        R = self.skills._T_overhead()[:3, :3]
-        right, down = (v[:2] / np.linalg.norm(v[:2]) for v in (R[:, 0], R[:, 1]))
+        right, down = self._user_axes()
         ws = self.skills.ws
         centre = np.array([(ws.r_min + ws.r_max) / 2, 0.0]) + (USER_ZONE_M * down if user else 0)
         return centre + GRID_STEP_M * cell[0] * right + (USER_ROW_M if user else GRID_STEP_M) * cell[1] * down
+
+    def _user_axes(self) -> tuple[np.ndarray, np.ndarray]:
+        """(right, down) on the table as the user sees it: the overhead image's (people sit at its bottom edge); with the
+        wrist camera as the global view (its scan image is turned round), the overhead's in the sim: base +y, +x."""
+        if self.scan_pose:
+            return np.array([0.0, 1.0]), np.array([1.0, 0.0])
+        R = self.skills._T_overhead()[:3, :3]
+        return tuple(v[:2] / np.linalg.norm(v[:2]) for v in (R[:, 0], R[:, 1]))
 
     def _slots(self) -> list[str]:
         return sorted(k for k in self.skills.poses if k.startswith("slot"))
@@ -801,6 +907,21 @@ class Agent:
                 out["conversation_error"] = f"{type(e).__name__}: {e}"
         return out
 
+
+
+def _projected_match(segs: list[Segment], pts: np.ndarray, frame, T_base_cam: np.ndarray) -> Segment | None:
+    """The segment of a close-up frame most of an object's 3D points (from another view) project into, if at least
+    ``CLOSE_MATCH`` of them do."""
+    p = transform_points(invert(T_base_cam), pts)
+    p = p[p[:, 2] > 0]
+    if not len(p) or not segs:
+        return None
+    uv = np.round(frame.intrinsics.project(p)).astype(int)
+    H, W = frame.depth_m.shape
+    uv = uv[(uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)]
+    share = [float(s.mask[uv[:, 1], uv[:, 0]].sum()) / len(p) if s.mask is not None else 0.0 for s in segs]
+    i = int(np.argmax(share))
+    return segs[i] if share[i] >= CLOSE_MATCH else None
 
 
 def _is_area(where: str) -> bool:

@@ -2,6 +2,7 @@
 
     python -m ddc.console --backend sim                           # http://127.0.0.1:8080/ (--perception world)
     python -m ddc.console --backend sim --perception vlm          # old: whole-frame VLM per question
+    DDC_CONSOLE_TOKEN_REAL=... python -m ddc.console --backend ros --i-am-at-estop --perception hybrid   # S100P, moves the arm (docs/real-arm.md)
     DDC_CONSOLE_TOKEN_SIM=... python -m ddc.console --host 0.0.0.0    # LAN: open /?token=...
     DDC_CONSOLE_TOKEN_REAL=... python -m ddc.console --backend ros-readonly --perception hybrid --host 0.0.0.0 --port 8090
 
@@ -35,7 +36,7 @@ log = logging.getLogger(__name__)
 FRAME_PERIOD = 1 / float(os.environ.get("DDC_CONSOLE_FPS", "10"))  # preview refresh; set DDC_CONSOLE_FPS=0.3 on slow boards (a sim render costs ~1.1 s on the X5 CPU)
 IDLE_S = float(os.environ.get("DDC_CONSOLE_IDLE_S", "10"))  # stop previews / unsubscribe pausable (ROS) cameras after this long with no viewer and no utterance
 IDLE_FAST_S = float(os.environ.get("DDC_CONSOLE_IDLE_FAST_S", "5"))  # idle: fast layer at most this often (utterances still step it at once)
-BANNERS = {"sim": ("仿真 · MBA", "sim"), "ros-readonly": ("真机 · S100P · 只读", "real"), "real": ("真机 · S100P", "real live")}  # backend -> (text, css class)
+BANNERS = {"sim": ("仿真 · MBA", "sim"), "ros-readonly": ("真机 · S100P · 只读", "real"), "real": ("真机 · S100P", "real live"), "ros": ("真机 · S100P · ROS 可动", "real live")}  # backend -> (text, css class)
 
 
 class Console:
@@ -160,7 +161,8 @@ class Console:
                 if self._watched():
                     self._grab(force=True)  # a page is watching: keep the views current
                 now = time.monotonic()
-                if getattr(agent, "fast", None) is not None and not self._paused and now - self._last_fast >= IDLE_FAST_S:
+                if (getattr(agent, "fast", None) is not None and not getattr(agent, "scan_pose", None)  # a wrist scan would move the arm
+                        and not self._paused and now - self._last_fast >= IDLE_FAST_S):
                     self._last_fast = now
                     agent.fast.maybe_step()  # 快层: someone may move things while nobody talks; slow while idle
                 self._annotate()
@@ -204,7 +206,7 @@ class Console:
         # Not a.m.state(): its tcp_pose read can block on a ROS arm, and this runs on every poll; status() never blocks.
         return {"ready": True, "readonly": bool(getattr(a, "readonly", False)), "busy": self.busy, "halted": bool(a.skills.arm.halted),
                 "arm_status": a.skills.arm.status()["arm_status"], "holding": w.held is not None, "objects": objects, "version": w.version,
-                "cameras_paused": self._paused}
+                "cameras_paused": self._paused, "global_cam": getattr(a.skills.overhead, "name", "overhead")}
 
     def events_after(self, after: int) -> list[dict]:
         with self._lock:
@@ -369,6 +371,7 @@ async function poll(){try{const ev=await (await fetch(q('/api/events?after='+aft
  if(Array.isArray(ev))for(const e of ev){show(e);after=e.seq}
  const s=await (await fetch(q('/api/state'),{headers:H})).json();
  document.getElementById('status').textContent=(s.readonly?'只读 · ':'')+(!s.ready?'启动中…':s.halted?'已急停':s.busy?'执行中…':'空闲'+(s.holding?' · 手里有东西':''))+(s.arm_status?' · 机械臂 '+s.arm_status:'');
+ if(s.global_cam==='wrist'&&!s.readonly)document.getElementById('overhead-label').textContent='腕部相机（当全局相机用，每句话先到扫描位拍）';
  if(s.readonly){document.getElementById('overhead-label').textContent='腕部相机（实时，只读模式下当桌面相机用）';
   for(const id of ['estop','resume'])document.getElementById(id).hidden=true;document.getElementById('ronote').hidden=false}
  document.getElementById('objs').textContent=s.objects&&s.objects.length?'世界模型 v'+s.version+'：'+s.objects.map(o=>o.id+' '+o.name+' '+o.position_m.join(',')).join('　'):'';
@@ -387,7 +390,8 @@ document.getElementById('resume').onclick=()=>fetch(q('/api/resume'),{method:'PO
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--backend", choices=["sim", "real", "ros-readonly"], default="sim")
+    ap.add_argument("--backend", choices=["sim", "real", "ros-readonly", "ros"], default="sim")
+    ap.add_argument("--i-am-at-estop", action="store_true", help="--backend ros: someone stands at the arm's e-stop (required to move it)")
     ap.add_argument("--perception", choices=["world", "color", "vlm", "yoloe", "hybrid"],
                     help="world (sim default: world model) | color | vlm (board default) | yoloe | hybrid")
     ap.add_argument("--scene", choices=["default", "tools", "real", "clutter"], default="default")
@@ -398,6 +402,8 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     args.perception = args.perception or ("world" if args.backend == "sim" else "vlm")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(threadName)s %(name)s: %(message)s")
+    if args.backend == "ros" and not args.i_am_at_estop:
+        ap.error("--backend ros moves the real arm: pass --i-am-at-estop with someone at the e-stop")
     token = console_token(args.backend)
     if args.host not in ("127.0.0.1", "localhost", "::1") and not token:
         ap.error(f"listening beyond localhost moves a real arm: set DDC_CONSOLE_TOKEN_{'SIM' if args.backend == 'sim' else 'REAL'} first")
@@ -407,7 +413,7 @@ def main(argv=None) -> int:
         from .backend import open_rig
         from .runlog import RunLog
 
-        return build_agent(open_rig(args.backend, scene=args.scene, seed=args.seed, table=args.table), args.perception, runlog=RunLog.create())
+        return build_agent(open_rig(args.backend, scene=args.scene, seed=args.seed, table=args.table, confirm_motion=args.i_am_at_estop), args.perception, runlog=RunLog.create())
 
     console = Console(build)
     threading.Thread(target=console.run, name="rig", daemon=True).start()

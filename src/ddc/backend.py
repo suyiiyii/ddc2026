@@ -1,8 +1,11 @@
-"""One switch between the MuJoCo sim and the hardware: ``open_rig("sim" | "real" | "ros-readonly")``.
+"""One switch between the MuJoCo sim and the hardware: ``open_rig("sim" | "real" | "ros-readonly" | "ros")``.
 
 ``ros-readonly`` reads the wrist camera and arm state from the teammate's ROS 2 topics on the S100P
-and never moves the arm (``ros_backend.ReadOnlyArm``); the wrist camera stands in for the overhead
-one, with extrinsics recomputed from the live flange pose on every look.
+and never moves the arm (``ros_backend.ReadOnlyArm``); its only camera is the wrist one (``T_base_wrist``: the
+live flange pose x calibrated ``T_flange_wrist`` on every look), which the agent then uses as the global view
+(``assistant.build_agent``: from the taught scan pose when the arm may move). ``ros`` is the same rig with
+an arm that moves (``ros_backend.RosArm``, through the agx_arm_ros driver); it needs
+``confirm_motion=True`` (``--i-am-at-estop``: someone stands at the e-stop), see docs/real-arm.md.
 
 Real-backend settings come from the environment so the same command lines work on every machine::
 
@@ -10,6 +13,8 @@ Real-backend settings come from the environment so the same command lines work o
     DDC_OVERHEAD_SERIAL=...  DDC_WRIST_SERIAL=...      (python -m ddc.selfcheck lists serials)
     DDC_OVERHEAD_MODE=1280x720@30  DDC_WRIST_MODE=1280x800@30
     DDC_SPEED_PERCENT=30
+    DDC_ROS_SPEED_SCALE=0.15 (ros: joint speed x 3 rad/s, at most 0.3)  DDC_ROS_GRIP_FORCE_MAX=1.5 (N)
+    DDC_ROS_ZONE=calib/zone.json   (ros: the owner's palm-follow zone, used if the file exists)
 """
 
 from __future__ import annotations
@@ -32,15 +37,12 @@ class Rig:
     cameras: dict[str, Camera]
     world: object | None = None  # SimWorld for the sim backend (ground truth, stepping)
     _closers: list[Callable[[], None]] = field(default_factory=list)
-    live_extrinsics: Callable[[], np.ndarray] | None = None  # "overhead" camera rides on the arm
     _sim_T: np.ndarray | None = None  # sim: overhead extrinsics from the sim calibration run
 
-    def T_base_overhead(self, path: Path | None = None) -> np.ndarray | Callable[[], np.ndarray]:
+    def T_base_overhead(self, path: Path | None = None) -> np.ndarray:
         """Calibrated overhead extrinsics from ``path`` (default: calib/handeye.json on hardware). The sim,
         without a path, calibrates like the real rig (board in the gripper, once per rig), never reading the
-        camera's true pose. A camera on the arm gets a callable instead, evaluated per frame by ``Skills``."""
-        if self.live_extrinsics is not None:
-            return self.live_extrinsics
+        camera's true pose."""
         if path is None and self.world is not None:
             if self._sim_T is None:
                 from .sim.world import calibrated_overhead
@@ -51,6 +53,18 @@ class Rig:
         if Path(path).exists() and "T_base_overhead" in (c := calib.load(path)):
             return c["T_base_overhead"]
         raise FileNotFoundError(f"{path}: run `python -m ddc.calibrate overhead --backend real` first")
+
+    def T_base_wrist(self, path: Path | None = None) -> Callable[[], np.ndarray]:
+        """The wrist camera's extrinsics, evaluated per frame: the flange pose times the calibrated
+        ``T_flange_wrist`` (sim: calibrated like the real rig, never the true mount; hardware: ``path``,
+        default calib/handeye.json from ``python -m ddc.calibrate wrist``)."""
+        if path is None and self.world is not None:
+            from .sim.world import calibrated_wrist
+
+            T = calibrated_wrist(self.world.cfg)
+        else:
+            T = calib.load(calib.DEFAULT_PATH if path is None else path)["T_flange_wrist"]
+        return lambda: self.arm.flange_pose() @ T
 
     def close(self) -> None:
         for fn in reversed(self._closers):
@@ -101,7 +115,7 @@ def _mode(s: str) -> tuple[int, int, int]:
 
 
 def open_rig(backend: str, board: str | None = None, drawers: bool = False, scene: str = "default",
-             seed: int | None = None, table: str | None = None) -> Rig:
+             seed: int | None = None, table: str | None = None, confirm_motion: bool = False) -> Rig:
     """``board`` (sim only): place the calibration board on the "gripper" or the "table".
     ``drawers``: enable drawer skills; sim also populates the box from ``calib/inventory.json``.
     ``scene``: keep the legacy tabletop by default, or opt into the detailed ``tools`` scene, the
@@ -168,12 +182,24 @@ def open_rig(backend: str, board: str | None = None, drawers: bool = False, scen
             raise
         return rig
 
-    if backend == "ros-readonly":
-        from .ros_backend import ReadOnlyArm, RosArmState, RosCamera
+    if backend in ("ros-readonly", "ros"):
+        from .ros_backend import ZONE_PATH, ReadOnlyArm, RosArm, RosArmState, RosCamera
 
+        if backend == "ros" and not confirm_motion:
+            raise ValueError("backend 'ros' moves the real arm: confirm someone is at the e-stop (--i-am-at-estop)")
         T_flange_wrist = calib.load()["T_flange_wrist"]  # copy of the teammate's calib/handeye.json
-        arm, cam = ReadOnlyArm(RosArmState()), RosCamera("wrist", "/wrist")
-        return Rig(backend, arm, {"overhead": cam}, None, [arm.close, cam.close],
-                   live_extrinsics=lambda: arm.flange_pose() @ T_flange_wrist)
+        env = os.environ.get
+        scale = float(env("DDC_ROS_SPEED_SCALE", "0.15"))
+        if backend == "ros" and not 0 < scale <= RosArm.MAX_SPEED_SCALE:  # before any ROS node exists
+            raise ValueError(f"DDC_ROS_SPEED_SCALE must be in (0, {RosArm.MAX_SPEED_SCALE}], got {scale}")
+        arm = (RosArm(RosArmState(), zone=env("DDC_ROS_ZONE", str(ZONE_PATH)), camera=T_flange_wrist[:3, 3], speed_scale=scale,
+                      grip_force=(0.5, float(env("DDC_ROS_GRIP_FORCE_MAX", "1.5"))))
+               if backend == "ros" else ReadOnlyArm(RosArmState()))
+        try:
+            cam = RosCamera("wrist", "/wrist")
+        except Exception:
+            arm.close()
+            raise
+        return Rig(backend, arm, {"wrist": cam}, None, [arm.close, cam.close])  # extrinsics: Rig.T_base_wrist
 
-    raise ValueError(f"backend must be 'sim', 'real' or 'ros-readonly', got {backend!r}")
+    raise ValueError(f"backend must be 'sim', 'real', 'ros-readonly' or 'ros', got {backend!r}")
