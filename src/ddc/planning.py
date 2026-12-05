@@ -193,9 +193,6 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
                 continue
             top = float(np.percentile(P[band, 2], 80))
             tip = grasp_heights(top)[0] - FINGERTIP_BELOW_TCP
-            band &= P[:, 2] > tip + 0.002  # only what reaches up to the fingertips gets gripped (not a thin blade beside a tall pivot)
-            if band.sum() < 5:
-                continue
             band[band] = _segment(t[band], tc)  # the piece the fingers close on: a finger fits in the gaps beside it
             side = n_[band] < nc
             if side.all() or not side.any():
@@ -217,7 +214,7 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
                     blockers[k] = blockers.get(k, 0) + 1
                 continue
             p = mid * a + nc * b
-            score = np.linalg.norm(p - centroid) / 0.02 + width / MAX_GRASP_WIDTH - min(top, 0.03) / 0.03
+            score = np.linalg.norm(p - centroid) / 0.02 + width / MAX_GRASP_WIDTH - min(top, 0.03) / 0.03  # near the centroid, narrow, tall
             cands.append(GraspCandidate(np.array([p[0], p[1], top]), float(width), float(yaw), float(score)))
     if not cands:
         if min_width == np.inf:

@@ -553,10 +553,11 @@ class Agent:
         for attempt in range(1, 4):  # the planner's candidates, best first; a miss looks again and moves on
             plan = self._grasp_plan(seen, n=3 + len(tried))
             cand = plan if isinstance(plan, planning.Failure) else next(
-                (c for c in plan if not any(planning.same_grip(c, q) for q in tried)), None)
+                (c for c in plan if all(np.linalg.norm(c.point[:2] - q.point[:2]) > 0.01 for q in tried)), None)  # a miss: elsewhere
             if not isinstance(cand, planning.GraspCandidate):
                 self._record("pick", target, False, loc.position)
-                return self._why(cand) if cand else {"ok": False, "reason": "grasp_missed", "attempts": attempt - 1,
+                return {**self._why(cand), **({"attempts": attempt - 1} if attempt > 1 else {})} if cand else {
+                    "ok": False, "reason": "grasp_missed", "attempts": attempt - 1,
                                                      "error": "换了几个抓取点都没抓住", "suggestion": "请用户看一下它是不是卡住了或形状特殊"}
             tried.append(cand)
             pts = self._points(seen)
