@@ -110,7 +110,7 @@ python -m ddc.assistant --backend sim --scene tools --perception vlm --record re
 | `DDC_VLM_BASE_URL` / `DDC_VLM_API_KEY` / `DDC_VLM_MODEL` | 识别物体用的视觉大模型 | 模型默认 `gpt-6-luna` |
 | `DASHSCOPE_API_KEY` | 语音识别（百炼 `qwen-audio-3.1-asr-flash-streaming`） | — |
 | `DDC_TTS_API_KEY`、`DDC_TTS_VOICE` | 语音合成（`qwen-audio-3.1-tts-flash`） | 不设时用 `DASHSCOPE_API_KEY`；音色 `longanhuan_v3.1` |
-| `ALLDAYREC_URL` / `ALLDAYREC_TOKEN`、`ALLDAYREC_WINDOW_MIN` | 对话记忆 | 时间窗口 30 分钟；不设则不接记忆 |
+| `ALLDAYREC_URL` / `ALLDAYREC_TOKEN`、`ALLDAYREC_WINDOW_MIN` | 对话记忆 | 最近 30 分钟转写，加上按 Agent 给的关键词搜以前几天的对话、问待办时的到期待办、问「我不在时」的留言、问「总结昨天」时那天的对话列表；不设则不接记忆 |
 | `DDC_CAN_CHANNEL`、`DDC_FIRMWARE`、`DDC_SPEED_PERCENT` | 机械臂 | `can0`、`auto`、`30` |
 | `DDC_OVERHEAD_SERIAL`、`DDC_WRIST_SERIAL`、`DDC_OVERHEAD_MODE`、`DDC_WRIST_MODE` | 相机 | 不设序列号时按枚举顺序；模式 `1280x720@30`、`1280x800@30` |
 | `DDC_AUDIO_IN`、`DDC_AUDIO_OUT` | ALSA 录音、放音设备 | 系统默认设备 |

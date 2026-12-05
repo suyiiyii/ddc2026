@@ -134,7 +134,7 @@ def test_step_limit(make_agent):
 
 
 def test_memory_hook_errors_are_contained(make_agent):
-    def broken(q):
+    def broken(q, keywords):
         raise ConnectionError("alldayrec down")
 
     s = Script({"tool_calls": [call("recall", question="进度")]}, {"content": "记录暂时查不到。"})
