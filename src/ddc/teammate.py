@@ -150,8 +150,23 @@ def _drawer(v) -> str:
     return v
 
 
+# His rrt_grasp.py --grip-force: default 0.8 N, clipped to 0.5..1.2 (MIN/MAX_GRIP_FORCE). Real arm 12-07 06:24 尖嘴钳 with
+# splayed handles: 0.8 N closed at 30.8 mm on contact and slipped, then 7 mm empty. His maximum for every pick.
+GRIP_FORCE_N = 1.2
+
+
 def pick_cmd(obj: str, box: str) -> list[str]:
-    return [str(ROOT / "grasp_anything/task.sh"), "pick-place", _arg(obj), _arg(box)]
+    return [str(ROOT / "grasp_anything/task.sh"), "pick-place", _arg(obj), _arg(box), f"--grip-force={GRIP_FORCE_N}"]
+
+
+def work_zone() -> tuple[float, float, float] | None:
+    """His recorded work zone (grasp_anything/work_zone.json, rrt_grasp.py record-work-zone): (x, y, r) m, or None."""
+    try:
+        d = json.loads((ROOT / "grasp_anything/work_zone.json").read_text())
+        (x, y), r = d["center_xy_m"], d["radius_m"]
+        return float(x), float(y), float(r)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def put_cmd(obj: str, drawer: str) -> list[str]:

@@ -63,7 +63,7 @@ def test_lend_sends_nothing_while_it_runs_and_takes_over_after(fake, monkeypatch
     seen = []
     code = arm.lend(teammate.pick_cmd("黄色大笔", "白色小盒子"), 10, on_line=lambda l: seen.append((l, arm.status()["arm_status"])), settle=0.01)
     assert code == 0
-    assert seen == [("fake task.sh pick-place 黄色大笔 白色小盒子", "ARM_LENT")]
+    assert seen == [("fake task.sh pick-place 黄色大笔 白色小盒子 --grip-force=1.2", "ARM_LENT")]
     assert ros.calls[-2:] == [("/enable_agx_arm", True), ("/control_enable", True)]  # taken over again
     assert arm.status()["arm_status"] == "NORMAL" and arm.move_j(arm.joint_angles()) is True
 
@@ -507,7 +507,7 @@ def test_agent_tidy_desk_uses_its_own_timeout(make_agent, fake, tmp_path, monkey
 
 def test_work_zone_and_a_thin_grip(fake, tmp_path):
     """His 手机 into 工作区 (12-07 02:0x plan.json): the gripper closed at 3.8 mm, which the old 3 mm floor passed only just."""
-    assert teammate.pick_cmd("手机", "工作区")[-1] == "工作区"
+    assert teammate.pick_cmd("手机", "工作区")[3:] == ["工作区", "--grip-force=1.2"]  # his max force (0.5..1.2 N)
     p, since = tmp_path / "plan.json", time.time() - 1
     phone = {"action": "pick-place", "query": "手机", "destination_box": {"mode": "work_zone_7cm", "label": "工作区"},
              "execution": {"gripper_close": {"actual_m": 0.0038, "contacted": True}, "total_time_s": 22.36}}
@@ -968,11 +968,87 @@ def test_xsl_pick_and_put_aim_the_scan_pose_at_the_object(make_agent, fake, monk
     agent.run_tool("pick_into_box", {"object": "镊子", "box": "工作区"})
     names["斜口钳"] = ["A", "A"]
     agent.run_tool("pick_into_box", {"object": "斜口钳", "box": "工作区"})
-    assert len(js) == n and all(not c[-1].startswith("--") for c in cmds[-3:]) and moves[-1] == "scan" and agent._aimed is None
+    assert len(js) == n and all("scan-deg" not in c[-1] for c in cmds[-3:]) and moves[-1] == "scan" and agent._aimed is None
     # the turn blocked (a stop word): the fixed pose, no flag
     names["斜口钳"], agent._utterance = ["A"], "停"
     agent.run_tool("pick_into_box", {"object": "斜口钳", "box": "工作区"})
-    assert len(js) == n and not cmds[-1][-1].startswith("--") and ("aim_skipped", {"name": "pick_into_box", "why": "停"}) in events
+    assert len(js) == n and "scan-deg" not in cmds[-1][-1] and ("aim_skipped", {"name": "pick_into_box", "why": "停"}) in events
+
+
+def test_scan_frame_waits_for_the_arm_to_settle_then_takes_a_fresh_frame(make_agent, fake, monkeypatch):
+    """Real arm 12-07 06:24: our frame grabbed right after our turn (move_j returns within 1.15 deg; read() gives the newest
+    buffered frame) missed his by max diff 203-216 / 41; unmoved it hit (4). Now: within 0.3 deg or stopped, 0.15 s, the
+    buffered frame dropped."""
+    agent = make_agent(Script(), xsl=True)
+    scan = np.radians([-1.4, 40, -46, 61.7, 0, 2.6])
+    monkeypatch.setattr(agent.skills, "poses", {**(agent.skills.poses or {}), "scan": scan}, raising=False)
+    monkeypatch.setattr(agent.skills, "T_base_wrist", lambda: np.eye(4))
+    reads = []
+    monkeypatch.setattr(agent.skills, "wrist", SimpleNamespace(read=lambda: reads.append(time.monotonic()) or len(reads)))
+    off = lambda *deg: scan + np.radians([deg[0], 0, 0, 0, 0, 0]) if len(deg) == 1 else scan
+    seq = iter([off(1.0), off(0.6), off(0.2)])  # still turning in, then within 0.3
+    last = {"q": None}
+    monkeypatch.setattr(agent.skills.arm, "joint_angles", lambda: last.update(q=next(seq, last["q"])) or last["q"], raising=False)
+    t0 = time.monotonic()
+    frame, _ = agent._scan_frame()
+    assert frame == 2 and len(reads) == 2 and reads[0] - t0 >= 0.2 + 0.15  # two 0.1 s polls, the settle, then a drain
+    for q in (off(0.45), off(10.0)):  # his flows end 0.3-0.46 deg off and stay: taken; parked elsewhere: none
+        monkeypatch.setattr(agent.skills.arm, "joint_angles", lambda q=q: q, raising=False)
+        reads.clear()
+        t0 = time.monotonic()
+        got = agent._scan_frame()
+        assert time.monotonic() - t0 < 0.5 and (got is not None) == (q is not None and abs(q[0] - scan[0]) < np.radians(1.5))
+
+
+def test_xsl_moves_onto_the_aimed_pose_even_when_close(make_agent, fake, monkeypatch):
+    """Real arm 12-07 06:27 黑胶带: at 35 deg, aimed 33: the old 3 deg "there" skipped the turn, our 1.5 deg frame gate took
+    no frame (no prefetch) and his flow ran from 2.45 deg off. Past 0.5 deg we turn."""
+    agent = make_agent(Script(), xsl=True)
+    scan = np.radians([-1.4, 40, -46, 61.7, 0, 2.6])
+    monkeypatch.setattr(agent.skills, "poses", {**(agent.skills.poses or {}), "scan": scan}, raising=False)
+    q = {"now": scan.copy()}
+    q["now"][0] = np.radians(35)
+    js = []
+    monkeypatch.setattr(agent.skills.arm, "joint_angles", lambda: q["now"], raising=False)
+    monkeypatch.setattr(agent.skills.arm, "move_j", lambda j: js.append(np.degrees(j)) or q.update(now=j) or True)
+    agent._aimed = scan.copy()
+    agent._aimed[0] = np.radians(33)
+    assert agent._to_scan_first("pick_into_box") is None and len(js) == 1 and js[0][0] == pytest.approx(33)
+    q["now"] = agent._aimed + np.radians([0.4, 0, 0, 0, 0, 0])  # where his flow leaves it: no move
+    assert agent._to_scan_first("pick_into_box") is None and len(js) == 1
+
+
+def test_xsl_work_zone_object_already_there(make_agent, fake, monkeypatch):
+    """「把X放到工作区」 when the last look has X inside his work zone (+1 cm): said so, his flow not run."""
+    agent = make_agent(Script(), xsl=True)
+    agent.fast = SimpleNamespace()
+    objs = {"A": SimpleNamespace(id="A", position=np.array([0.39, 0.37, 0.02]), last_seen=time.time() - 5, source="catalog")}
+    monkeypatch.setattr(agent, "_named", lambda q: ["A"] if q == "斜口钳" else [])
+    monkeypatch.setattr(agent.world, "get", objs.get)
+    monkeypatch.setattr(teammate, "work_zone", lambda: (0.3994, 0.3181, 0.07))
+    cmds = []
+    monkeypatch.setattr(agent.skills.arm, "lend", lambda cmd, timeout, on_line=None: cmds.append(cmd) or 1, raising=False)
+    monkeypatch.setattr(teammate, "pick_result", lambda code, since: {"ok": False, "error": "x"})
+    monkeypatch.setattr(agent, "_to_scan_first", lambda name: None)
+    monkeypatch.setattr(agent, "_scan_frame", lambda: None)
+    r = agent.run_tool("pick_into_box", {"object": "斜口钳", "box": "工作区"})  # 5.3 cm from the centre
+    assert r["ok"] and "已经在工作区了" in r["summary"] and cmds == []
+    objs["A"].position = np.array([0.30, 0.05, 0.02])  # outside; or a stale look; or no zone file: his flow
+    agent.run_tool("pick_into_box", {"object": "斜口钳", "box": "工作区"})
+    objs["A"].position, objs["A"].last_seen = np.array([0.39, 0.37, 0.02]), time.time() - 120
+    agent.run_tool("pick_into_box", {"object": "斜口钳", "box": "工作区"})
+    objs["A"].last_seen = time.time()
+    monkeypatch.setattr(teammate, "work_zone", lambda: None)
+    agent.run_tool("pick_into_box", {"object": "斜口钳", "box": "工作区"})
+    assert len(cmds) == 3
+
+
+def test_work_zone_reads_his_file(tmp_path, monkeypatch):
+    (tmp_path / "grasp_anything").mkdir()
+    monkeypatch.setattr(teammate, "ROOT", tmp_path)
+    assert teammate.work_zone() is None
+    (tmp_path / "grasp_anything/work_zone.json").write_text(json.dumps({"radius_m": 0.07, "center_xy_m": [0.3994, 0.3181]}))
+    assert teammate.work_zone() == (0.3994, 0.3181, 0.07)
 
 
 def test_xsl_tonight_leaves_drawers_and_boxes_alone(make_agent, fake, monkeypatch):

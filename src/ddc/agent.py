@@ -195,6 +195,14 @@ TABLE_FLOWS = frozenset({"pick_into_box", "put_into_drawer", "tidy_desk"})  # hi
 # turn joint 1 of the scan pose to face the object when the last look placed it: at most this far (the multi-view look turns 24)
 AIM_MAX_DEG = 35.0
 AIM_FRESH_S = 60.0  # a look older than this (and not this sentence's) does not aim
+# Our scan-pose frame (catalog prefetch, 放完复核) must be his frame: real arm 12-07 06:24, grabbed right after our turn
+# (move_j stops waiting within 1.15 deg; read() gives the newest buffered frame) it missed his by max diff 203-216 and 41,
+# hit (4) whenever we had not moved. Now: within SCAN_GRAB_DEG of the pose, or stopped (his flows end 0.3-0.46 deg off,
+# SCAN_STILL_DEG in 0.1 s), at most SCAN_WAIT_S; then SCAN_SETTLE_S (his capture_fresh_rgbd's 0.15 s) and a frame newer than that.
+SCAN_AT_DEG = 0.5  # closer than this to the scan / aimed pose: no move before his flow (he moves himself only past 2.5)
+SCAN_GRAB_DEG, SCAN_STILL_DEG, SCAN_NEAR_DEG = 0.3, 0.05, 1.5
+SCAN_WAIT_S, SCAN_SETTLE_S = 1.0, 0.15
+ZONE_MARGIN_M = 0.01  # 「把X放到工作区」: the last look has X this close inside his work-zone circle: already there
 TEAMMATE_TOOLS = frozenset({"pick_into_box", "put_into_drawer", "tidy_desk"})  # teammate.tools(), real arm only
 # On the real arm these names run the teammate's drawer flow / read his memory (teammate.tools()), not our replay
 TEAMMATE_DRAWER = frozenset({"open_drawer", "close_drawer", "drawer_lookup"})
@@ -1809,6 +1817,8 @@ class Agent:
         return {"ok": True, "note": why or "关合轨迹完成；未读取抽屉位置"} if ok else {"ok": False, "error": why}
 
     def _t_pick_into_box(self, object: str, box: str) -> dict:
+        if getattr(self, "_xsl", False) and "工作区" in box and self._in_work_zone(object):
+            return {"ok": True, "summary": f"{object}已经在工作区了，没有再搬"}
         if getattr(self, "_xsl", False) and _no_containers() and "工作区" not in box:  # 12-07 05:5x: only the work zone in front of the user
             return {"ok": False, "error": f"今晚只放到工作区（你面前），「{box}」先不放（主人定的）"}
         if "抽屉" in box or any(d in box for d in teammate.drawer_names()):  # 12-07 04:13: 「右中抽屉」 was grounded onto pliers
@@ -1832,8 +1842,7 @@ class Agent:
         q0 = self.skills.poses.get(self.scan_pose or "scan")
         if q0 is None or self.fast is None:
             return None
-        now = time.time()
-        hits = [t for k in self._named(obj) if (t := self.world.get(k)) is not None and (self._seen or now - t.last_seen <= AIM_FRESH_S)]
+        now, hits = time.time(), self._fresh(obj)
         if len(hits) != 1:
             return None
         t = hits[0]
@@ -1844,21 +1853,36 @@ class Agent:
         q[0] = np.radians(az)
         return q
 
+    def _fresh(self, obj: str) -> list:
+        """The world's objects named ``obj`` from the last look: this sentence's, or under AIM_FRESH_S old."""
+        now = time.time()
+        return [t for k in self._named(obj) if (t := self.world.get(k)) is not None and (self._seen or now - t.last_seen <= AIM_FRESH_S)]
+
+    def _in_work_zone(self, obj: str) -> bool:
+        """The last look (``_fresh``) has ``obj`` and every one of that name inside his work zone (+ ZONE_MARGIN_M)."""
+        hits, zone = self._fresh(obj), teammate.work_zone()
+        if not hits or zone is None:
+            return False
+        x, y, r = zone
+        d = [round(float(np.hypot(t.position[0] - x, t.position[1] - y)), 3) for t in hits]
+        self.runlog.event("work_zone_check", object=obj, ids=[t.id for t in hits], dist_m=d, zone=list(zone))
+        return max(d) <= r + ZONE_MARGIN_M
+
     def _to_scan_first(self, name: str) -> dict | None:
         """12-07 05:36 / 04:00: his move from the drawer front pose (left by close_drawer) to the table scan pose tripped his
         joint2 22 Nm watchdog. Table flows start from our scan pose (his first move is then a no-op); we move at our
         speed scale. Then, with ``_aimed``, joint 1 alone turns there (``arm.move_j``: its limits, speed scale, stop checks,
-        as the multi-view look's side moves); a turn that cannot happen drops the aim. None when there (within 3 deg) or
+        as the multi-view look's side moves); a turn that cannot happen drops the aim. None when there (within SCAN_AT_DEG) or
         moved; an error dict when the move to the scan pose failed."""
         q0 = self.skills.poses.get(self.scan_pose or "scan")
         if q0 is None:
             self._aimed = None
             return None
-        near = lambda q: np.max(np.abs(np.asarray(self.skills.arm.joint_angles()) - q)) <= np.radians(3.0)
+        near = lambda q, j=0: np.max(np.abs(np.asarray(self.skills.arm.joint_angles())[j:] - q[j:])) <= np.radians(SCAN_AT_DEG)
         try:
             if near(q0 if self._aimed is None else self._aimed):
                 return None
-            here = near(q0)
+            here = near(q0, 0 if self._aimed is None else 1)  # aimed: the scan pose turned elsewhere needs only the turn
         except Exception:  # noqa: BLE001 - no joint reading: let his flow do its own move, as before
             self._aimed = None
             return None
@@ -1960,14 +1984,25 @@ class Agent:
 
     def _scan_frame(self):
         """(wrist RGBDFrame, T_base_cam) when the arm stands at the scan pose, or this flow's aimed one (``_aimed``; his
-        flows end there), else None."""
+        flows end there), else None; settled and fresh (SCAN_GRAB_DEG ...)."""
         q0 = self.skills.poses.get(self.scan_pose or "scan") if self._aimed is None else self._aimed
         if q0 is None or self.skills.wrist is None or self.skills.T_base_wrist is None:
             return None
         try:
-            if np.max(np.abs(np.asarray(self.skills.arm.joint_angles()) - q0)) > np.radians(1.5):
+            t0, arm, want = time.monotonic(), self.skills.arm, np.degrees(np.asarray(q0, float))
+            q = np.degrees(np.asarray(arm.joint_angles(), float))
+            while np.max(np.abs(q - want)) > SCAN_GRAB_DEG and time.monotonic() - t0 < SCAN_WAIT_S:
+                time.sleep(0.1)
+                prev, q = q, np.degrees(np.asarray(arm.joint_angles(), float))
+                if np.max(np.abs(q - prev)) <= SCAN_STILL_DEG:
+                    break
+            if (err := float(np.max(np.abs(q - want)))) > SCAN_NEAR_DEG:
                 return None
-            return self.skills.wrist.read(), self.skills.T_base_wrist()
+            time.sleep(SCAN_SETTLE_S)
+            self.skills.wrist.read()  # the newest buffered frame may be from before the settle; the next one is not
+            frame = self.skills.wrist.read()
+            log.info("scan frame at %s deg (err %.2f deg, %.2f s after asked)", np.round(q, 2).tolist(), err, time.monotonic() - t0)
+            return frame, self.skills.T_base_wrist()
         except Exception:  # noqa: BLE001 - no frame: the result is not verified, never failed
             log.exception("放完复核: no wrist frame")
             return None
