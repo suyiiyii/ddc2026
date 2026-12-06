@@ -28,7 +28,7 @@ from .runlog import MOTION_TOOLS, RunLog
 from .skills import FindResult, Skills
 from .vlm import Transport, _http_post, numbered
 from .geometry import invert, transform_points
-from .world import FastPerception, mosaic, Segment, Track, WorldModel, _alike, appearance, box_mask, metric_area, segment_of
+from .world import FastPerception, mosaic, Segment, Track, WorldModel, _alike, appearance, bbox_of, box_mask, metric_area, segment_of
 
 log = logging.getLogger(__name__)
 
@@ -90,6 +90,14 @@ TOOLS = [
      {"question": "要回忆的问题（原话）",
       "keywords": {"type": "array", "items": {"type": "string"},
                    "description": "可选：1-3 个搜历史用的短词，2-4 个字，是对话原文里会出现的说法，如 ESP32、斜口钳、探头、灯板、转接件；搜索按连续字匹配、不分词，整句搜不到"}}),
+    ("view", ("看一眼相机当前的画面：图会附在下一条用户消息里，物体轮廓里写着世界模型清单的编号。用来看清单里没有的信息（颜色、样子、上面印的字、摆得乱不乱、倒没倒、某块地方有什么）"
+     "和核对清单对不对。位置、尺寸仍以清单数字为准。只看不动。"),
+     {"camera": {"type": "string", "enum": ["overhead", "wrist"], "description": "可选：overhead（俯拍全桌，默认）或 wrist（腕部相机，机械臂现在对着哪就看哪）"},
+      "region": {"type": "string", "description": "可选：只看一块并放大：物体编号（如 A），或基座坐标框 x0,y0,x1,y1（米）"}}),
+    ("history", ("查世界模型的变化时间线：物体什么时候出现（new）、被挪动（moved）、认出名字（named）、被机械臂拿起（held）、放下（placed）、不见了（gone）、又回来（back），"
+     "带时间和来源，外加机械臂的动作记录。用来回答「刚才谁动了它」「它原来在哪」「刚才那个东西去哪了」。id 不填时给最近的变化。只看不动。"),
+     {"id": {"type": "string", "description": "可选：物体编号（如 A）或名字，已经不在桌上的也能查"},
+      "since_s": {"type": "number", "description": "可选：只看最近这么多秒"}}),
 ]
 # Only offered when a drawer box is set up (Agent.drawers).
 DRAWER_TOOLS = [
@@ -99,15 +107,17 @@ DRAWER_TOOLS = [
 ]
 DRAWER_TOOL_NAMES = frozenset({"pick", "place", "recall"})
 # Read-only backend (the teammate's stack drives the arm): look, never move.
-READONLY_TOOL_NAMES = frozenset({"look", "recall"})
+READONLY_TOOL_NAMES = frozenset({"look", "recall", "view", "history"})
 READONLY = f"""
-- 现在机械臂只读，只能看不能动：只有 look、recall 可用。要求移动、指、凑近看、抓取时，直接说明现在是只读模式做不到。
+- 现在机械臂只读，只能看不能动：只有 look、recall、view、history 可用。要求移动、指、凑近看、抓取时，直接说明现在是只读模式做不到。
 - 画面来自机械臂腕部相机。这是网页文字控制台，不播报语音，这条覆盖上面"不要报坐标数字"：每个物体都照抄工具返回的 position_m，写成"基座坐标 (x, y, z) 米"，保留两位小数；不要自己换算成前后左右的方位词。
 - 物体名字由大模型从检测框里挑选，画面里没有要找的东西时也可能硬挑一个；name_confidence 是名字的置信度（0-1）。低于 {CONFIDENT:g} 或名字和要找的东西对不上时，说"不太确定"。"""
 
 # name_confidence of a name that came from resolve: the pick prompt gives no confidence, so stay under
 # CONFIDENT and let pick's confirm path (inspect / ask) run; names below it may be overwritten by resolve.
 RESOLVED_CONFIDENCE = 0.4
+VIEW_PX = 800  # view(): longest side of the picture; a region is cropped and enlarged to this
+HISTORY_N = 30  # history() without an id: this many latest world events
 LOOK_WAIT_S = 8.0  # look() waits this long for the slow layer to name new objects, then lists them as 命名中
 PLACE_STEP_M = 0.01  # pitch of the candidate spots place() hands the planner
 GRID_STEP_M = 0.10  # pitch of the 3x3 placing grid on the table
@@ -308,6 +318,7 @@ class Agent:
             if not calls:
                 reply = (msg.get("content") or "").strip() or "好的。"
                 break
+            images = []  # view() pictures: a tool message carries text only, so they follow as one user message
             for call in calls:
                 name = call["function"]["name"]
                 try:
@@ -326,6 +337,9 @@ class Agent:
                 q0 = self.skills.arm.joint_angles() if name in MOTION_TOOLS else None
                 t0 = time.monotonic()
                 result = self.run_tool(name, args)
+                if (img := result.pop("_image", None)) is not None:
+                    images.append(img)
+                    self.runlog.frame(f"{n:02d}-{name}-image", img)
                 dt = time.monotonic() - t0
                 self.timings.append((name, dt))
                 if q0 is not None and not result.get("ok") and np.max(np.abs(self.skills.arm.joint_angles() - q0)) > MOVED_RAD:
@@ -347,6 +361,8 @@ class Agent:
                     break
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result, ensure_ascii=False)})
             else:
+                if images:
+                    messages.append({"role": "user", "content": [{"type": "text", "text": "（view 看到的画面）"}, *map(_image_part, images)]})
                 continue
             break
         reply = self._settle(reply, utterance)
@@ -519,7 +535,7 @@ class Agent:
     def run_tool(self, name: str, args: dict) -> dict:
         if self.readonly and name not in READONLY_TOOL_NAMES:
             return {"ok": False, "error": "只读模式：机械臂不能动"}
-        if self.skills.arm.halted and name != "recall":
+        if self.skills.arm.halted and name not in ("recall", "view", "history"):
             return {"ok": False, "error": "机械臂已急停，需要先恢复"}
         if self.drawers:
             if name not in DRAWER_TOOL_NAMES and all(name != tool[0] for tool in DRAWER_TOOLS):
@@ -1090,6 +1106,93 @@ class Agent:
                 out["conversation_error"] = f"{type(e).__name__}: {e}"
         return out
 
+    def _t_view(self, camera: str = "overhead", region: str = "") -> dict:
+        """The camera's picture with every world-model object outlined and labelled with its id (the same drawing the
+        resolver gets), optionally cropped to one object or a base-frame box and enlarged. Never moves the arm."""
+        w = self.world
+        if camera == "wrist":
+            if self.skills.wrist is None or self.skills.T_base_wrist is None:
+                return {"ok": False, "error": "腕部相机没接上（或没有外参，只有 world 感知模式接了），用 overhead 看"}
+            frame, T = self.skills.wrist.read(), self.skills.T_base_wrist()
+        elif camera == "overhead":
+            if self.fast is not None and not self.scan_pose:  # a fresh look; with scan_pose it would move the arm
+                self._perceive("view")
+            frame, T = (w.frame, self._frame_T()) if w.frame is not None else (self.skills.overhead.read(), self.skills._T_overhead())
+        else:
+            return {"ok": False, "error": "camera 只能是 overhead 或 wrist"}
+        H, W = frame.rgb.shape[:2]
+        ids, masks = [], []
+        for t in w.objects():
+            if t.id == w.held:
+                continue
+            if frame is w.frame and t.mask is not None and t.frame_seq == w.frame_seq and t.mask.shape == (H, W):
+                m = t.mask.astype(np.uint8)
+            else:  # another camera or an older frame: the outline of its 3D points as this camera sees them
+                m = _hull(self._points(t), frame, T)
+            if m.any():
+                ids.append(t.id)
+                masks.append(m)
+        rgb, focus = frame.rgb, None
+        if region := region.strip():
+            try:
+                box = [float(v) for v in region.replace("，", ",").split(",")]
+            except ValueError:
+                box = None
+            if box is not None and len(box) == 4:
+                x0, y0, x1, y1 = box
+                focus = _hull(np.array([[x0, y0, 0], [x1, y0, 0], [x1, y1, 0], [x0, y1, 0]], float), frame, T)
+            elif region.upper() in ids:
+                focus = masks[ids.index(region.upper())]
+            else:
+                return {"ok": False, "error": f"画面里没有 {region}（填物体编号或 x0,y0,x1,y1）"}
+            if not focus.any():
+                return {"ok": False, "error": "这块不在画面里"}
+        if T[:2, 1] @ self._user_axes()[1] < 0:  # camera turned round (wrist scan pose): show the table as the user sees it
+            rgb, masks = rgb[::-1, ::-1], [m[::-1, ::-1] for m in masks]
+            focus = None if focus is None else focus[::-1, ::-1]
+        if focus is not None:
+            x0, y0, x1, y1 = bbox_of(focus)
+            pad = max(16, (x1 - x0 + y1 - y0) // 4)
+            x0, y0, x1, y1 = max(0, x0 - pad), max(0, y0 - pad), min(W, x1 + pad), min(H, y1 + pad)
+            s = VIEW_PX / max(x1 - x0, y1 - y0)
+            size = (round((x1 - x0) * s), round((y1 - y0) * s))
+            rgb = cv2.resize(np.ascontiguousarray(rgb[y0:y1, x0:x1]), size, interpolation=cv2.INTER_CUBIC)
+            masks = [cv2.resize(np.ascontiguousarray(m[y0:y1, x0:x1]), size, interpolation=cv2.INTER_NEAREST) for m in masks]
+        shown = [(k, m) for k, m in zip(ids, masks) if m.any()]
+        img = numbered(np.ascontiguousarray(rgb), [Detection(k, (0, 0, 0, 0), 1.0, m) for k, m in shown], [k for k, _ in shown], VIEW_PX)
+        return {"ok": True, "camera": camera, "ids_in_view": [k for k, _ in shown], "note": "画面附在下一条用户消息里", "_image": img}
+
+    def _t_history(self, id: str = "", since_s: float = 0) -> dict:  # noqa: A002 - the model's parameter name
+        """The world model's change timeline (in-memory ring buffer) for one object (id or name), or the latest
+        HISTORY_N changes, plus the arm's own action log over the same span."""
+        now, q = time.time(), id.strip()
+        evs = [e for e in self.world.events if not since_s or now - e["t"] <= since_s]
+        if q:
+            evs = [e for e in evs if e.get("id") == q.upper() or (e.get("name") and q in e["name"])]
+            if not evs:
+                return {"ok": False, "error": f"没有 {q} 的变化记录"}
+        else:
+            evs = evs[-HISTORY_N:]
+        keep = ("id", "name", "position_m", "source", "by")
+        out = [{"time": time.strftime("%H:%M:%S", time.localtime(e["t"])), "ago_s": round(now - e["t"]), "kind": e["kind"],
+                **{k: e[k] for k in keep if e.get(k) not in (None, "")}} for e in evs]
+        arm_log = [e.describe() for e in self.log if not since_s or now - e.t <= since_s][-20:]
+        return {"ok": True, "events": out, "robot_log": arm_log}
+
+
+def _hull(pts: np.ndarray, frame, T_base_cam: np.ndarray) -> np.ndarray:
+    """uint8 mask of the convex outline base-frame points ``pts`` project to in ``frame`` (clipped to the image)."""
+    m = np.zeros(frame.rgb.shape[:2], np.uint8)
+    p = transform_points(invert(T_base_cam), pts)
+    p = p[p[:, 2] > 0]
+    if len(p) >= 3:
+        cv2.fillConvexPoly(m, cv2.convexHull(np.round(frame.intrinsics.project(p)).astype(np.int32)), 1)
+    return m
+
+
+def _image_part(rgb: np.ndarray) -> dict:
+    ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 80])
+    return {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpg).decode()}}
 
 
 def _projected_match(segs: list[Segment], pts: np.ndarray, frame, T_base_cam: np.ndarray) -> Segment | None:

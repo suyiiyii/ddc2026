@@ -20,6 +20,7 @@ import logging
 import math
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -36,6 +37,7 @@ ASSOC_M = 0.03  # an observation this close (xy) to a known object (or on its fo
 MOVED_M = 0.01  # ...and counts as moved (world.jsonl "moved") past this
 APPEARANCE_SAME = 0.6  # histogram intersection: a far-moved or returning object must look this alike
 OCCLUDED = 0.5  # a mask below this share of the object's last full area is partly hidden: keep the old geometry
+EVENTS_KEPT = 500  # world events kept in memory for the agent's history tool (world.jsonl has them all)
 MISS_LIMIT = 3  # full observations without an object before it is gone
 HELD_Z = 0.10  # a top surface this high is in the gripper, not on the table
 FAST_SCORE = 0.25  # YOLOE score threshold of the fast layer (scripts/eval_perception.py --score to compare)
@@ -108,6 +110,7 @@ class WorldModel:
         self._ids_used = 0
         self.occupancy = None  # the geometry fast layer's height map (ddc.occupancy.HeightMap), else None
         self.listeners: list[Callable[[dict], None]] = []  # e.g. RunLog.world: one dict per change
+        self.events: deque[dict] = deque(maxlen=EVENTS_KEPT)  # the last changes, each with its time "t"
 
     # -- reading ---------------------------------------------------------------------------------
     def get(self, tid: str) -> Track | None:
@@ -135,6 +138,7 @@ class WorldModel:
         ev = {"kind": kind, "version": self.version, **extra}
         if t is not None:
             ev.update(id=t.id, name=t.name, position_m=[round(float(v), 3) for v in t.position], size_cm=t.size_cm())
+        self.events.append({"t": time.time(), **ev})
         for fn in self.listeners:
             try:
                 fn(ev)

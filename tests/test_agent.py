@@ -57,7 +57,7 @@ def test_point_flow(world, make_agent):
 
 def test_tool_set_and_optional_params():
     by = {t["function"]["name"]: t["function"]["parameters"] for t in tool_schemas()}
-    assert list(by) == ["look", "pick", "place", "point", "inspect", "go_home", "recall"]
+    assert list(by) == ["look", "pick", "place", "point", "inspect", "go_home", "recall", "view", "history"]
     assert by["look"]["required"] == [] and by["pick"]["required"] == ["target"]
     assert by["pick"]["properties"]["confirmed"]["type"] == "boolean"
 
@@ -928,3 +928,52 @@ def test_env_switches_default_and_validation(monkeypatch):
         monkeypatch.setenv(k, v)
         with pytest.raises(ValueError):
             (A._env_confident if k == "DDC_PICK_CONFIDENT" else A._env_auto_park)()
+
+
+def test_view_sends_the_outlined_picture_as_a_user_message_and_crops_a_region(world, make_agent):
+    s = Script({"tool_calls": [call("look"), call("view", cid="c2")]}, {"content": "看到了。"})
+    agent = make_agent(s)
+    agent.handle("看看桌上")
+    look, view = tool_results(s)
+    assert view["ok"] and "_image" not in view and sorted(view["ids_in_view"]) == sorted(o["id"] for o in look["objects"])
+    last = s.requests[-1]["messages"]
+    # The picture follows the tool messages (a tool message carries text only) as one user message.
+    assert [m["role"] for m in last[-4:]] == ["assistant", "tool", "tool", "user"]
+    assert last[-1]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    red = next(o["id"] for o in look["objects"] if o["name"] == "red")
+    res = agent.run_tool("view", {"region": red})
+    img = res["_image"]
+    assert max(img.shape[:2]) == 800 and red in res["ids_in_view"]
+    h, w = img.shape[:2]
+    c = img[h // 3 : 2 * h // 3, w // 3 : 2 * w // 3].reshape(-1, 3).astype(int)
+    assert np.mean((c[:, 0] > 120) & (c[:, 1] < 80) & (c[:, 2] < 80)) > 0.3  # the red block fills the middle of the crop
+    x, y, _ = world.object_pose("red_block")[:3, 3]
+    box = agent.run_tool("view", {"region": f"{x - 0.03:.3f},{y - 0.03:.3f},{x + 0.03:.3f},{y + 0.03:.3f}"})
+    assert box["ok"] and red in box["ids_in_view"] and len(box["ids_in_view"]) < len(look["objects"])
+    assert not agent.run_tool("view", {"region": "Z"})["ok"] and not agent.run_tool("view", {"camera": "side"})["ok"]
+    assert not agent.run_tool("view", {"camera": "wrist"})["ok"]  # no wrist extrinsics outside world mode
+    agent.skills.T_base_wrist = lambda: world.cameras["wrist"].true_pose()
+    wrist = agent.run_tool("view", {"camera": "wrist"})
+    assert wrist["ok"] and wrist["_image"].shape[2] == 3
+
+
+def test_history_is_a_bounded_timeline_per_object(make_agent):
+    from ddc.world import EVENTS_KEPT
+
+    agent = make_agent(Script())
+    agent.run_tool("look", {})
+    w = agent.world
+    k = w.objects()[0].id
+    w.hold(k)
+    w.release(k, w.get(k).position + [0.05, 0, 0])
+    res = agent.run_tool("history", {"id": k})
+    assert [e["kind"] for e in res["events"]] == ["new", "held", "placed"] and all(e["id"] == k for e in res["events"])
+    assert res["events"][-1]["position_m"][0] > res["events"][0]["position_m"][0]
+    assert agent.run_tool("history", {"id": w.get(k).name})["events"] == res["events"]  # by name too
+    assert not agent.run_tool("history", {"id": "Z"})["ok"]
+    with w.changed:
+        for _ in range(EVENTS_KEPT + 5):
+            w._emit("changed", w.get(k))
+    assert len(w.events) == EVENTS_KEPT and w.events[-1]["version"] == w.version
+    latest = agent.run_tool("history", {})["events"]
+    assert len(latest) == 30 and all(e["kind"] == "changed" for e in latest)
