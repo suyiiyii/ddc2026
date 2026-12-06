@@ -26,7 +26,7 @@ from .runlog import MOTION_TOOLS, RunLog
 from .skills import FindResult, Skills
 from .vlm import Transport, _http_post
 from .geometry import invert, transform_points
-from .world import FastPerception, Segment, Track, WorldModel, _alike, appearance, box_mask, metric_area, segment_of
+from .world import FastPerception, mosaic, Segment, Track, WorldModel, _alike, appearance, box_mask, metric_area, segment_of
 
 log = logging.getLogger(__name__)
 
@@ -483,7 +483,8 @@ class Agent:
         are contained in it), else the vision LLM picks from the numbered current view (written back)."""
         objs = [t for t in self.world.objects() if t.id != self.world.held]
         q = query.strip()
-        hits = [t.id for t in objs if t.name and not t.pending and (t.name in q or q in t.name)]
+        hits = [t.id for t in objs if not t.pending and (t.name and (t.name in q or q in t.name)
+                or (txt := t.attributes.get("text", "").lower()) and txt in q.lower())]
         if hits or self.resolver is None:  # several hits ("方块": red and yellow) go back as such, never just the first
             return hits
         w = self.world
@@ -500,7 +501,8 @@ class Agent:
             rgb = np.ascontiguousarray(rgb[::-1, ::-1])
             dets = [Detection(d.label, (W - d.bbox[2], H - d.bbox[3], W - d.bbox[0], H - d.bbox[1]), d.score,
                               None if d.mask is None else d.mask[::-1, ::-1]) for d in dets]
-        picks = self.resolver.pick(rgb, dets, q)
+        closeups = mosaic([t.crop for t in cands]) if all(t.crop is not None for t in cands) else None  # the namer's own tiles
+        picks = self.resolver.pick(rgb, dets, q, closeups)
         for i, name in picks:
             t = cands[i]
             if name and (t.pending or not t.name or t.name_confidence < RESOLVED_CONFIDENCE):  # before (or instead of) the namer
@@ -527,6 +529,8 @@ class Agent:
         out = {"id": t.id, "name": t.name or "命名中", "name_confidence": round(float(t.name_confidence), 2),
                "position_m": [round(float(v), 3) for v in t.position], "size_cm": t.size_cm(),
                "can_pick": self._can_pick(t)}
+        if text := t.attributes.get("text"):
+            out["text"] = text  # printed on the object: the strongest identity evidence
         if t.pending:
             out["naming"] = True
         return out

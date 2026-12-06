@@ -503,8 +503,10 @@ def _nearest_on(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> tuple[float, flo
 
 NAME_PROMPT = """You are the eyes of a robot arm on a workbench. The image is a grid of {n} tiles numbered 1 to {n}.
 Each tile is a close-up of one object on the table, outlined in cyan (neighbours may show at the edges; describe only the outlined one).
-For every tile say what the object is. Output JSON only, no prose:
-[{{"id": <tile number>, "name": "<short Chinese name, 2-8 characters; add the colour when it tells objects apart, e.g. 红色方块, 黄柄尖嘴钳>",
+For every tile say what the object is. Read any printed text or brand on it: when it names the product, put it in the name (e.g. RDK X5 包装盒, 3M 胶带).
+Output JSON only, no prose:
+[{{"id": <tile number>, "name": "<short Chinese name, 2-12 characters; add the colour when it tells objects apart, e.g. 红色方块, 黄柄尖嘴钳>",
+"text": "<the printed text / brand / model visible on the object, exactly as written; empty string if none legible>",
 "category": "<one Chinese word, e.g. 工具, 积木, 胶带, 电子元件, 容器, 其他>", "color": "<main colour in Chinese>",
 "material": "<material in Chinese, 未知 if unsure>", "confidence": <0..1, how sure the name is>}}]"""
 

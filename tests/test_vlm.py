@@ -157,3 +157,19 @@ def test_transport_retries_rate_limits_and_logs_them(tmp_path):
         vlm.time.sleep = vlm_time_sleep
     [e] = [_json.loads(line) for line in (tmp_path / "llm.jsonl").read_text().splitlines()]
     assert e["retries"] == [{"status": 429, "wait_s": 1.0}] and e["error"] is None
+
+
+def test_pick_sends_closeups_as_a_second_image():
+    sent = []
+
+    def post(url, headers, body, timeout):
+        sent.append(body)
+        return {"choices": [{"message": {"content": '[{"id": 1, "name": "RDK X5 包装盒"}]'}}]}
+
+    rgb = np.zeros((360, 640, 3), np.uint8)
+    from ddc.perception import Detection
+
+    det = VLMDetector("http://x", "k", transport=post)
+    assert det.pick(rgb, [Detection("b", (10, 10, 50, 50), 1.0)], "开发版", np.zeros((192, 192, 3), np.uint8)) == [(0, "RDK X5 包装盒")]
+    content = sent[0]["messages"][0]["content"]
+    assert [c["type"] for c in content] == ["image_url", "image_url", "text"] and "second image" in content[2]["text"]

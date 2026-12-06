@@ -45,7 +45,12 @@ Return the numbered objects that satisfy the request, best match first, each wit
 name for what the object is (2 to 6 characters, e.g. 剪刀, 黑色充电宝).
 Output JSON only, no prose:
 [{{"id": <box number>, "name": "<short Chinese name>"}}]
-Pick only objects that really are what the user asks for; if none is, output []."""
+Pick only objects that really are what the user asks for; if none is, output []. A box or packaging that
+carries the asked-for thing's name or model (the user asks for a board, a box is printed with that board) counts
+as a match: name it with the printed text, e.g. RDK X5 包装盒.{closeups}"""
+
+CLOSEUPS_NOTE = """
+A second image shows close-ups of the same numbered objects (tile numbers = box numbers); read printed text there."""
 
 Transport = Callable[[str, dict, dict, float], dict]
 
@@ -141,11 +146,12 @@ class VLMDetector:
                 d.bbox = (int(x0 * W / w), int(y0 * H / h), min(W, int(np.ceil(x1 * W / w))), min(H, int(np.ceil(y1 * H / h))))
         return dets
 
-    def pick(self, rgb: np.ndarray, dets: list[Detection], query: str) -> list[tuple[int, str]]:
+    def pick(self, rgb: np.ndarray, dets: list[Detection], query: str, closeups: np.ndarray | None = None) -> list[tuple[int, str]]:
         """(index into ``dets``, short Chinese name) of the detected objects matching ``query``, best first.
 
         The model sees each detection outlined (mask contour, else box) with its number from 1 written
-        inside it: numbers at box corners got matched to the wrong one of two overlapping boxes."""
+        inside it: numbers at box corners got matched to the wrong one of two overlapping boxes. ``closeups``: the
+        objects' own close-up tiles (same numbering), a second image, since printed text is unreadable at 640 px."""
         small = self._downscale(rgb).copy()
         h, w = small.shape[:2]
         regions = []
@@ -165,27 +171,30 @@ class VLMDetector:
             x, y = int(cx) - tw // 2, int(cy) + th // 2
             cv2.rectangle(small, (x - 3, y - th - 3), (x + tw + 3, y + 4), (255, 255, 0), -1)
             cv2.putText(small, str(i), (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 2)
-        return parse_picks(self._ask(small, PICK_PROMPT.format(n=len(dets), query=query)), len(dets))
+        prompt = PICK_PROMPT.format(n=len(dets), query=query, closeups=CLOSEUPS_NOTE if closeups is not None else "")
+        return parse_picks(self._ask(small, prompt, closeups), len(dets))
 
     def _downscale(self, rgb: np.ndarray) -> np.ndarray:
         H, W = rgb.shape[:2]
         s = min(1.0, self.max_width / W)
         return cv2.resize(rgb, (round(W * s), round(H * s)), interpolation=cv2.INTER_AREA) if s < 1.0 else rgb
 
-    def _ask(self, rgb: np.ndarray, prompt: str) -> str:
-        """The model's text answer about one image."""
-        ok, png = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
-        if not ok:
-            raise VLMError("failed to encode image")
+    def _ask(self, rgb: np.ndarray, prompt: str, extra: np.ndarray | None = None) -> str:
+        """The model's text answer about one image (plus an optional second one)."""
+        urls = []
+        for im in (rgb, extra):
+            if im is None:
+                continue
+            ok, png = cv2.imencode(".png", cv2.cvtColor(im, cv2.COLOR_RGB2BGR))
+            if not ok:
+                raise VLMError("failed to encode image")
+            urls.append({"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}})
         body = {
             "model": self.model,
             "messages": [
                 {
                     "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}},
-                        {"type": "text", "text": prompt},
-                    ],
+                    "content": [*urls, {"type": "text", "text": prompt}],
                 }
             ],
         }
@@ -242,7 +251,7 @@ def parse_detections(text: str, width: int, height: int) -> list[Detection]:
 
 
 def parse_names(text: str, n: int) -> dict[int, dict]:
-    """Parse the namer's ``[{"id": 1, "name": ..., "category": ..., "color": ..., "material": ..., "confidence": ...}]``
+    """Parse the namer's ``[{"id": 1, "name": ..., "category": ..., "color": ..., "material": ..., "text": ..., "confidence": ...}]``
     into {0-based tile index: {name, category, attributes, confidence}}; drops tiles outside 1..n and nameless items."""
     m = re.search(r"\[.*\]", text, re.S)
     try:
@@ -258,7 +267,7 @@ def parse_names(text: str, n: int) -> dict[int, dict]:
         if not (0 <= i < n) or i in out or not name:
             continue
         conf = it.get("confidence")
-        attrs = {k: str(it[k]) for k in ("color", "material") if it.get(k)}
+        attrs = {k: str(it[k]) for k in ("color", "material", "text") if it.get(k)}
         out[i] = {"name": name, "category": str(it.get("category") or ""), "attributes": attrs,
                   "confidence": min(1.0, max(0.0, float(conf))) if isinstance(conf, (int, float)) else 0.5}
     return out

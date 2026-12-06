@@ -210,7 +210,7 @@ class Resolver:
     def __init__(self, pick=None):
         self.queries, self._pick = [], pick
 
-    def pick(self, rgb, dets, query):
+    def pick(self, rgb, dets, query, closeups=None):
         self.queries.append(query)
         return self._pick(dets) if self._pick else []
 
@@ -351,3 +351,28 @@ def test_run_log_files_and_trace(world, world_agent, tmp_path, capsys):
     assert "user: 桌上有什么" in out and "LLM[agent]" in out and "-> look" in out and "summary: 耗时" in out and "named A 新名字" in out
     trace.main([str(run)])
     assert "u001  桌上有什么" in capsys.readouterr().out
+
+
+def test_printed_text_is_kept_listed_and_matches_a_description(world, world_agent):
+    from ddc.vlm import parse_names
+
+    it = parse_names(json.dumps([{"id": 1, "name": "RDK X5 包装盒", "text": "RDK X5", "color": "黑", "confidence": 0.8}]), 1)[0]
+    assert it["attributes"] == {"color": "黑", "text": "RDK X5"}
+    agent = world_agent(Script())  # a name match needs no resolve call
+    t = agent.world.objects()[0]
+    agent.world.set_name(t.id, t.rev, "黑色包装盒", attributes={"text": "RDK X5"}, confidence=0.8)
+    res = agent.run_tool("look", {"query": "rdk x5 开发板"})
+    assert [(o["id"], o["text"]) for o in res["objects"]] == [(t.id, "RDK X5")]
+
+
+def test_resolve_sends_the_namers_closeups_as_a_second_image(world, world_agent):
+    seen = []
+
+    class R:
+        def pick(self, rgb, dets, query, closeups=None):
+            seen.append((rgb.shape, closeups))
+            return []
+
+    agent = world_agent(Script(), resolver=R())
+    agent.run_tool("look", {"query": "不存在的东西"})
+    assert seen and seen[0][1] is not None and seen[0][1].shape[0] >= 192  # tiles of 192 px, not the 640x360 view

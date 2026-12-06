@@ -703,7 +703,7 @@ def test_wrist_mode_user_axes_are_the_overhead_calibration_axes_and_a_turned_vie
     seen = {}
 
     class Resolver:
-        def pick(self, rgb, dets, q):
+        def pick(self, rgb, dets, q, closeups=None):
             seen.update(rgb=rgb, bbox=dets[0].bbox)
             return [(0, "左边那个")]
 
