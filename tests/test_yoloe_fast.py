@@ -141,3 +141,11 @@ def test_wrist_camera_as_the_global_view(layer):
         assert all(t.located.top_z < 0.1 for t in fp.world.objects())  # the gripper's fingers in view are not objects
     finally:
         rig.close()
+
+
+def test_keep_an_object_under_a_hovering_gripper():
+    """Real 12-06: the look pose's TCP is 0.1496 m up (under HELD_Z + 5 cm); a charger 3 cm tall, 3.7 cm off the TCP's xy,
+    was dropped as the gripper on every call from there. The gripper is only what stands up near the TCP."""
+    look = _fp(tcp=(0.25, 0.0, 0.1496), R=DOWN)
+    assert look.keep(_seg(0.234, -0.033, 0.03)) and look.keep(_seg(0.25, 0.01, 0.06))
+    assert not look.keep(_seg(0.25, 0.01, 0.12))  # up at the fingers: the gripper (or what it holds)

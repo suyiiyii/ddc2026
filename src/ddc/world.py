@@ -644,8 +644,10 @@ class YoloeFastPerception(FastPerception):
             near[-1] = (near[-1][0], min(float(flange[2, 3]), float(tcp[2])))
             dist, z = min(near)
             return not (dist <= self.ARM_M + 0.03 and s.located.top_z >= z - self.HELD_DROP_M)
-        # Low: only a gripper down at the table can look like an object.
-        return not (tcp[2] < HELD_Z + 0.05 and np.linalg.norm(p[:2] - tcp[:2]) < self.ARM_M)
+        # Low: only a gripper down at the table can look like an object, and only up where the gripper is: an object under
+        # a gripper hovering over it stands well below the TCP (real 12-06: the look pose's TCP is at 0.1496 m, and a
+        # charger 3 cm tall 3.7 cm off its xy was dropped as the gripper, every call from that pose).
+        return not (tcp[2] < HELD_Z + 0.05 and np.linalg.norm(p[:2] - tcp[:2]) < self.ARM_M and s.located.top_z >= tcp[2] - self.HELD_DROP_M)
 
 
 def _nearest_on(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> tuple[float, float]:

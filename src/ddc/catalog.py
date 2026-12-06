@@ -30,6 +30,7 @@ import cv2
 import numpy as np
 from scipy.ndimage import label
 
+from . import robot
 from .geomperception import GeometryFastPerception
 from .interfaces import RGBDFrame
 from .occupancy import CELL_M, X_RANGE, Y_RANGE, arm_line, base_xyz
@@ -352,6 +353,10 @@ class CatalogFastPerception(GeometryFastPerception):
                     return
                 self._dedupe()
                 assign, keep = self._assign(segs, ents)
+                for n, a, k in zip(self.notes, assign, keep):
+                    if not k:
+                        log.info("catalog %s: dropped at assign (no room under its count%s)", n, ", the one in the hand" if a else "")
+                notes = [n for n, k in zip(self.notes, keep) if k]
                 segs, cells, ents, assign = ([x for x, k in zip(v, keep) if k] for v in (segs, cells, ents, assign))
                 before = {k: (t.name, t.category, t.attributes) for k, t in self.world.tracks.items() if t.category}
                 self.merge(frame, T, segs, cells, [False] * len(segs), assign)
@@ -364,6 +369,8 @@ class CatalogFastPerception(GeometryFastPerception):
                             t.category = e.id
                             t.attributes = {**t.attributes, "aliases": list(e.aliases), "graspable": e.graspable,
                                             **({"fixture": True} if e.fixture else {}), **({"container": True} if e.container else {})}
+                for n, k, a in zip(notes, self.ids, assign):
+                    log.info("catalog %s: kept -> %s%s", n, k, " (assigned by entry)" if a else "")
                 self._unregistered(cells)
         except VLMError:
             log.exception("catalog call failed")
@@ -417,8 +424,11 @@ class CatalogFastPerception(GeometryFastPerception):
                     self.world._emit("gone", t, source="catalog:duplicate")
 
     def instances_of(self, frame, T, found) -> tuple[list[Segment], list[np.ndarray], list[Entry]]:
-        """The catalog call's boxes as segments (named, sized from the catalog), their height-map cells and entries."""
+        """The catalog call's boxes as segments (named, sized from the catalog), their height-map cells and entries.
+        A box dropped here is logged with its stage and numbers; ``self.notes`` (one per segment) is how each kept one was
+        placed, for ``_run``'s line."""
         H, W = frame.depth_m.shape
+        self.notes: list[str] = []
         xyz = base_xyz(frame, T)
         yolo = self.masks(frame.rgb) if self.detector is not None else []
         segs, cells, ents = [], [], []
@@ -430,14 +440,19 @@ class CatalogFastPerception(GeometryFastPerception):
             fit = max((x for x in inside if x[1] >= 0.8 * x[2] and x[1] >= 0.3 * area), key=lambda x: x[1], default=None)
             fg = pixels(frame, box, None if fit is None else fit[0])
             s = segment_of(frame, T, fg, bbox=box, name=e.name, confidence=CONFIDENCE) if fg is not None else None
+            how = f"px {0 if fg is None else int(fg.sum())} {'depth' if s is not None else 'ray'}"
             if s is None:
                 if (loc := lift(frame, T, box, e)) is None:
+                    log.info("catalog %s %s: dropped at lift (%s: no depth layer, the box's ray misses the table)", k, box, how)
                     continue
                 region = box_mask((H, W), box)
                 s = Segment(loc, tuple(box), None, appearance(frame.rgb, region), crop(frame.rgb, region, box), e.name, CONFIDENCE,
                             e.size_m[0] * e.size_m[1])
-            if not self.keep(s):
-                continue  # in the hand, the arm, off the bench
+            if not self.keep(s):  # in the hand, the arm, off the bench
+                tcp = (self.arm.flange_pose() @ robot.T_FLANGE_TCP)[:3, 3]
+                log.info("catalog %s %s: dropped at keep (%s, at %s top %.3f; tcp %s, in hand %s)", k, box, how,
+                         np.round(s.located.position, 3).tolist(), s.located.top_z, np.round(tcp, 3).tolist(), self.in_hand(s))
+                continue
             top = max(s.located.top_z, e.size_m[2])  # depth reads thin rims low (a tape: 0.6 of 1.8 cm on black cloth)
             s.located = replace(s.located, position=np.array([*s.located.position[:2], top]), top_z=top,
                                 length=e.size_m[0], width=e.size_m[1])
@@ -445,6 +460,7 @@ class CatalogFastPerception(GeometryFastPerception):
             segs.append(s)
             cells.append(np.unique(c[c >= 0]))
             ents.append(e)
+            self.notes.append(f"{k} {box} ({how}, at {np.round(s.located.position, 3).tolist()})")
         return segs, cells, ents
 
     def _unregistered(self, cells: list[np.ndarray]) -> None:

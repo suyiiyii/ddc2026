@@ -333,3 +333,30 @@ def test_real_two_views_no_duplicate_objects():
     by = {e.id: e for e in entries}
     assert all(cats.count(c) <= by[c].count for c in set(cats)), cats
     assert len(world.tracks) <= n0 + 1  # at most the second red tape
+
+
+def test_real_look_pose_keeps_what_lies_under_the_gripper(caplog):
+    """Real 2026-12-06 run 20261206-201921: from the console's look pose (TCP 0.1496 m up, under the "gripper down at the
+    table" height) the charger and the keycap strip, found by every call, were dropped as the gripper: within 5 cm of the
+    TCP's xy. Replayed on a read-only capture from that pose: the open white box under the gripper (6 cm, TCP 3.7 cm off)."""
+    import logging
+
+    from ddc.interfaces import CameraIntrinsics
+    from ddc.ros_backend import fk
+
+    d = Path(__file__).parent / "data" / "real-wrist-look-1206"
+    meta = json.loads((d / "meta.json").read_text())
+    k = meta["K"]
+    rgb = cv2.imread(str(d / "rgb.jpg"))[..., ::-1].copy()
+    depth = cv2.imread(str(d / "depth.png"), cv2.IMREAD_UNCHANGED).astype(np.float32) / 1000
+    frame = RGBDFrame(rgb, depth, CameraIntrinsics(int(k[0]), int(k[1]), *k[2:]), 0.0)
+    F = np.array(meta["T_base_flange"])
+    arm = SimpleNamespace(joint_angles=lambda: np.array(meta["joints"]), fk=fk, flange_pose=lambda: F)
+    T = F @ np.array(meta["T_flange_wrist"])
+    box = catalog.Entry("white_box", "白盒子", "white box", "open white box", (0.15, 0.1, 0.06), graspable=False, container=True)
+    fl = catalog.CatalogFastPerception(WorldModel(), None, None, T, arm, Workspace(), entries=[box])
+    with caplog.at_level(logging.INFO, logger="ddc.catalog"):
+        segs, _, _ = fl.instances_of(frame, T, [("white_box", tuple(meta["white_box"]))])
+    assert len(segs) == 1, caplog.text
+    assert np.linalg.norm(segs[0].located.position[:2] - [0.28, 0.02]) < 0.03
+    assert fl.notes[0].startswith("white_box") and "depth" in fl.notes[0]
