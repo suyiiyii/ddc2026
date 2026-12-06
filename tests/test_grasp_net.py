@@ -183,9 +183,9 @@ def test_fallback_keeps_a_rings_middle_first(feas):
         r = np.hypot(x - 0.30, y)
         return (r >= 0.019) & (r <= 0.033)
 
-    from test_planning import flat
-
-    pts = flat(ring, z=0.02)
+    g = np.mgrid[0.26:0.34:0.002, -0.04:0.04:0.002].reshape(2, -1).T
+    g = g[ring(g[:, 0], g[:, 1])]
+    pts = np.column_stack([g, np.full(len(g), 0.02)])
     geo = plan_grasp(pts, {}, feas, 1, source=False)
     h = _fake_hint([(np.array([0.30, 0.026]), np.pi / 2)], grid=True, quality=np.ones((gn.N, gn.N), np.float32))
     h.first = 1

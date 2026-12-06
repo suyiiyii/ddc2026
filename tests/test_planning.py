@@ -94,6 +94,9 @@ def test_tape_is_gripped_across_its_middle_with_a_clean_hole(feas):
         def score(self, p, yaw, score):
             return score
 
+        def order(self, cands):
+            return cands
+
     plan = plan_grasp(pts, {}, feas, source=lambda p, o: OffMiddle())
     assert isinstance(plan, list) and np.linalg.norm(plan[0].point[:2] - [0.25, -0.10]) < 0.003, plan
 
