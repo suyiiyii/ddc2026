@@ -61,6 +61,8 @@ IDLE_FAST_S = float(os.environ.get("DDC_CONSOLE_IDLE_FAST_S", "5"))  # idle: fas
 MAX_PTT_S = 30.0  # a press longer than this lost its release (tab closed, network gone): end it, do not act on it
 HEAR_S, HEAR_N = 180.0, 40  # listening: the conversation a woken round gets, at most this old / this many sentences
 HEARD_HEAD = "以下是刚才桌边的对话，最后一句叫了你："
+PRIME = object()  # inbox marker: the name heard mid-sentence; look at the table while the sentence goes on (12-06 latency)
+WAKE_ACK = os.environ.get("DDC_WAKE_ACK", "嗯，")  # spoken the moment a woken sentence ends, while the model thinks ("" = off)
 BANNERS = {"sim": ("仿真 · MBA", "sim"), "ros-readonly": ("真机 · S100P · 只读", "real"), "real": ("真机 · S100P", "real live"), "ros": ("真机 · S100P · ROS 可动", "real live")}  # backend -> (text, css class)
 
 
@@ -76,6 +78,7 @@ class Console:
         self.listener: voice.Listener | None = None  # listening (旁听) on
         self.heard: collections.deque = collections.deque(maxlen=HEAR_N)  # [time, who, text, handed to the agent]
         self._hear_lock = threading.Lock()
+        self._primed = False  # PRIME sent for the sentence being spoken
         self._ptt_lock = threading.Lock()
         self.inbox: queue.Queue[str] = queue.Queue()
         self.events: list[dict] = []
@@ -194,11 +197,22 @@ class Console:
         self._grab(force=True)
         self._annotate()
         self._active = time.monotonic()
+        if WAKE_ACK and self.tts and self.speaker:
+            threading.Thread(target=self._warm_ack, daemon=True).start()
         self.ready.set()
         while True:
             try:
                 text = self.inbox.get(timeout=FRAME_PERIOD)
             except queue.Empty:
+                text = None
+            if text is PRIME:  # not busy: the sentence that called us is still being spoken
+                if (prime := getattr(agent, "prime", None)) is not None:
+                    try:
+                        prime()
+                    except Exception:  # noqa: BLE001 - a failed early look: the utterance looks as before
+                        log.exception("prime failed")
+                continue
+            if text is None:
                 if self._watched():
                     self._grab(force=True)  # a page is watching: keep the views current
                 now = time.monotonic()
@@ -217,6 +231,8 @@ class Console:
             self._watched()  # resubscribe before the agent looks
             if self.speaker:
                 self.speaker.clear()  # a new utterance: the last one's unspoken segments are stale
+            if WAKE_ACK and isinstance(text, str) and text.startswith(HEARD_HEAD):
+                self.on_speech_chunk(WAKE_ACK)  # heard at once; the model's first words follow
             self.emit("user", text=text)
             t0 = time.monotonic()
             failed = False
@@ -232,6 +248,12 @@ class Console:
             self._grab(force=True)
             if not sdk or failed:
                 self.on_speech_chunk(spoken(reply))  # after the preface, never over it: one queue
+
+    def _warm_ack(self) -> None:
+        try:
+            list(voice.synthesize(WAKE_ACK))  # cached: the ack plays without a TTS round trip
+        except Exception:  # noqa: BLE001 - no network yet: the first ack pays the round trip
+            log.warning("wake ack not cached", exc_info=True)
 
     def on_speech_chunk(self, text: str) -> None:
         """Queue one segment to be spoken (in order, never overlapping); text only while the page toggle is off."""
@@ -290,11 +312,16 @@ class Console:
         """Running transcript of the press: a stop word while the arm works halts it at once."""
         if self.busy and self.agent is not None and not self.agent.skills.arm.halted and any(w in text for w in STOP_WORDS):
             self.estop()
+        if not self.busy and not self._primed and voice.woke(text):  # once per sentence: the partials repeat it
+            self._primed = True
+            self.emit("waking", text=text)
+            self.inbox.put(PRIME)
 
     def hear(self, text: str, who: str = "") -> dict:
         """A sentence heard at the table (the listener's, or /api/hear's): into the buffer; a stop word e-stops; one that
         calls the arm hands it the conversation since its last round (new round when idle, else joins the running one)."""
         text = text.strip()
+        self._primed = False  # the sentence is over: the next one may prime again
         if not text:
             return {"ok": False, "error": "empty"}
         if self.speaking:  # our own voice (the mic hears silence then); a script line waits and retries

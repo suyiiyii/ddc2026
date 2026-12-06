@@ -631,3 +631,26 @@ def test_resume_carries_the_manipulators_reason():
     console.agent.skills.arm.stuck = True
     r = req(base + "/api/resume", {})
     assert r == {"ok": False, "reason": console.agent.m.resume_reason}
+
+
+def test_the_name_mid_sentence_primes_a_look_and_the_woken_sentence_gets_an_ack(monkeypatch):
+    """12-06 latency: "小臂" in a partial transcript makes the agent look while the sentence goes on (once per
+    sentence), and the woken sentence is acknowledged at once, before the model's first words."""
+    primed = []
+
+    class Priming(FakeAgent):
+        def prime(self):
+            primed.append(time.monotonic())
+
+    console, base = serve(build=Priming)
+    said = []
+    console.speaker = SimpleNamespace(clear=lambda: None, say=said.append)
+    console.tts = True
+    console._heard("小臂，帮")
+    console._heard("小臂，帮我把")  # the same sentence's next partial: no second look
+    assert wait_for(lambda: len(primed) == 1) and any(e["kind"] == "waking" for e in console.events)
+    req(base + "/api/hear", {"text": "小臂，帮我把剪刀拿过来"})
+    assert wait_for(lambda: any(e["kind"] == "reply" for e in console.events))
+    assert said and said[0] == console_mod.WAKE_ACK
+    console._heard("小臂再来")  # a new sentence primes again
+    assert wait_for(lambda: len(primed) == 2)

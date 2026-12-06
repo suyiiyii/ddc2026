@@ -35,6 +35,7 @@ from .geometry import invert, make_transform, transform_points
 from .occupancy import CELL_M, ELEVATED_M, X_RANGE, Y_RANGE, HeightMap, arm_line, base_xyz, fit_plane, height
 from .world import FastPerception, mosaic, Segment, Track, WorldModel, _alike, appearance, box_mask, memory_on, metric_area, segment_of, bbox_of
 
+PRIME_S = 10.0  # a look made while the user said the arm's name stands for the utterance this long
 log = logging.getLogger(__name__)
 
 def _env_confident() -> float:
@@ -385,6 +386,7 @@ def _not_graspable(t: Track) -> str | None:
 
 @dataclass
 
+
 class Agent:
     skills: Skills
     llm: LLM
@@ -543,8 +545,21 @@ class Agent:
         # then the look waits for the first tool call (the model took it as meant for us).
         self._look_due = bool(self.scan_pose and self.overhear)
         if not self._look_due:
-            # the preface does not wait for the height map; a snapshot always looks (a console idle step is not this utterance's)
-            self._perceive("utterance", fresh=bool(self.scan_pose) or self._snapping, wait=False, snapshot=True)
+            primed = time.monotonic() - getattr(self, "_primed_at", -PRIME_S) < PRIME_S
+            if primed:  # looked while the user was still saying it (prime)
+                self.runlog.event("perceive_primed", ago_s=round(time.monotonic() - self._primed_at, 2))
+            else:  # the preface does not wait for the height map; a snapshot always looks (a console idle step is not this utterance's)
+                self._perceive("utterance", fresh=bool(self.scan_pose) or self._snapping, wait=False, snapshot=True)
+        self._primed_at = -PRIME_S
+
+    def prime(self) -> None:
+        """The console heard the arm's name mid-sentence: look now, while the sentence goes on, so the utterance need not
+        (12-06: the look at the start of an utterance took up to 3.6 s on the board). Never with a scan pose: that
+        would move the arm before anyone asked."""
+        if self.scan_pose or self.fast is None:
+            return
+        self._perceive("prime", wait=False, snapshot=True)
+        self._primed_at = time.monotonic()
 
     def _prompt(self) -> tuple[str, list, bool]:
         """(system prompt, the TOOLS entries offered, whether each round sees the newest overhead view)."""
