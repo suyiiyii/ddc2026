@@ -466,7 +466,7 @@ def test_ground_answers_only_for_catalog_targets():
                ' "absent": ["scissors"]}'
 
     vlm, rgb = SimpleNamespace(_ask=ask), np.zeros((530, 848, 3), np.uint8)
-    got = catalog.ground(vlm, rgb, "那个焊锡丝", entries)
+    got = catalog.ground(vlm, rgb, "把那个焊锡丝", entries)
     assert [(d.label, d.bbox) for d in got] == [("焊锡丝", (424, 212, 467, 239))] and "absent" in calls[0]
     assert catalog.ground(vlm, rgb, "剪刀", entries) == []  # on the list, not on the desk: not found, no guess
     n = len(calls)

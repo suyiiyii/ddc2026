@@ -167,7 +167,7 @@ def find(vlm, rgb: np.ndarray, entries: list[Entry], max_width: int = 848, think
 
 
 # Wrappers a spoken target comes in (「把那个焊锡丝拿过来」 -> 那个焊锡丝): stripped before the whole-name match.
-_WRAP = re.compile(r"^(?:把|那个|这个|那|这)|(?:一下)$")
+_WRAP = re.compile(r"^(?:把|那个|这个|那|这)+|(?:一下)$")
 
 
 def named(query: str, entries: list[Entry]) -> set[str]:
