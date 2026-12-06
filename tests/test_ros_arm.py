@@ -576,3 +576,12 @@ def test_ros_backend_needs_confirmation_and_a_sane_speed(monkeypatch):
     rig = backend.open_rig("ros", confirm_motion=True)
     assert rig.backend == "ros" and built["speed_scale"] == 0.05 and built["grip_force"] == (0.5, 1.5)
     assert built["zone"] == "calib/zone.json" and list(built["camera"]) == [0, 0, 0]
+
+
+def test_fingertip_floor_uses_the_extended_tip(monkeypatch):
+    """A finger sleeve (DDC_FINGER_EXT_M) lengthens robot.FINGERTIP_Z: the box floor is checked at the new tips."""
+    arm, state, ros = make()
+    q = down(0.25, 0.0, 0.03)  # stock fingertips 3 cm over the table
+    assert arm._why_outside(q, arm._opening()) is None
+    monkeypatch.setattr(robot, "FINGERTIP_Z", robot.FINGERTIP_Z + 0.05)  # same joints, tips 5 cm longer: 2 cm into the table
+    assert "fingertip" in arm._why_outside(q, arm._opening())

@@ -15,6 +15,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
+from .. import robot
 from ..drawers import DrawerBox
 from .dimensions import cabinet_m
 
@@ -572,6 +573,8 @@ def build_spec(cfg: SceneConfig) -> mujoco.MjSpec:
             size = list(obj.size) + [0.0] * (3 - len(obj.size))
             body.add_geom(name=obj.name, type=gtype, size=size, rgba=list(obj.rgba), mass=obj.mass, friction=[1.2, 0.01, 0.001], condim=4)
 
+    if robot.FINGER_EXT_M > 0:
+        _add_finger_ext(spec, robot.FINGER_EXT_M)
     if cfg.board is not None:
         _add_board(spec, cfg)
     if cfg.drawer_box is not None:
@@ -584,13 +587,13 @@ def build_spec(cfg: SceneConfig) -> mujoco.MjSpec:
         # stiffer ones (0.004 s = 2 timesteps) keep it to millimetres.
         names = {"gripper_link1", "gripper_link2"} | {o.name for o in cfg.objects}
         for g in spec.geoms:
-            if g.name in names or (g.name == "" and g.parent.name in names):
+            if g.name in names or ((g.name == "" or g.name.endswith("_ext")) and g.parent.name in names):
                 g.solref = [0.004, 1.0]
 
     # Wrist camera rides on link6 (flange frame). MuJoCo cameras look along their -z.
     link6 = spec.body("link6")
     off = np.asarray(cfg.wrist_offset)
-    target = np.array([0.0, 0.0, 0.1425 + cfg.wrist_look_ahead])
+    target = np.array([0.0, 0.0, robot.FINGERTIP_Z_STOCK + cfg.wrist_look_ahead])
     link6.add_camera(
         name=GEMINI_305.name,
         pos=list(off),
@@ -696,6 +699,17 @@ def _add_drawer_box(spec: mujoco.MjSpec, b: DrawerBox, r1c1_handle_box: DrawerBo
             body.add_geom(name=f"{did}_tab_fin", size=[.007, .0015, .010], pos=[-.043, y, .021 + z], **tab)
 
 
+def _add_finger_ext(spec: mujoco.MjSpec, ext: float, width: float = 0.018, thick: float = 0.006) -> None:
+    """The printed finger sleeve: a box on each finger link carrying its tip ``ext`` further along flange +z, inner
+    face coplanar with the pad (flange x = the finger's travel, the link origin on the pad plane at the stock tip)."""
+    # Both finger links (vendor model): link x = across the finger, y = flange +z (towards the tip), z = the slide
+    # axis pointing away from the other finger; origin on the pad plane at the stock tip. (MjSpec keeps their
+    # orientation in ``alt``, so it is not read here; tests check the box in the flange frame.)
+    for name in ("gripper_link1", "gripper_link2"):
+        spec.body(name).add_geom(name=f"{name}_ext", type=mujoco.mjtGeom.mjGEOM_BOX, pos=[0.0, ext / 2, thick / 2],
+                                 size=[width / 2, ext / 2, thick / 2], rgba=[0.9, 0.9, 0.9, 1], friction=[1.2, 0.01, 0.001], mass=0.005)
+
+
 def _add_board(spec: mujoco.MjSpec, cfg: SceneConfig) -> None:
     from ..calib import BOARD  # local import: calib pulls in cv2.aruco only when a board is used
 
@@ -714,7 +728,7 @@ def _add_board(spec: mujoco.MjSpec, cfg: SceneConfig) -> None:
         rot = np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0]], float)  # columns: board x,y,z in flange frame
         quat = np.empty(4)
         mujoco.mju_mat2Quat(quat, rot.flatten())
-        spec.body("link6").add_geom(name="board", pos=[0, 0, 0.1425 - 0.01 + h / 2], quat=quat, **kw)
+        spec.body("link6").add_geom(name="board", pos=[0, 0, robot.FINGERTIP_Z - 0.01 + h / 2], quat=quat, **kw)
     elif cfg.board == "table":
         spec.worldbody.add_geom(name="board", pos=[cfg.board_xy[0], cfg.board_xy[1], thick / 2], **kw)
     else:

@@ -29,7 +29,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import calib
+from . import calib, robot
 from .interfaces import Arm, Camera
 
 log = logging.getLogger(__name__)
@@ -192,7 +192,8 @@ def open_rig(backend: str, board: str | None = None, drawers: bool = False, scen
         from .skills import Workspace
 
         ws = Workspace()
-        log.info("reach: DDC_REACH_M=%.3f DDC_TRANSIT_Z=%.3f DDC_MAX_RADIUS=%.3f DDC_USER_ZONE_X=%.3f", ws.r_max, ws.transit_z, MAX_RADIUS, ws.user_zone_x)
+        log.info("reach: DDC_REACH_M=%.3f DDC_TRANSIT_Z=%.3f DDC_MAX_RADIUS=%.3f DDC_USER_ZONE_X=%.3f DDC_FINGER_EXT_M=%.3f (fingertips %.4f, TCP %.4f past the flange)",
+                 ws.r_max, ws.transit_z, MAX_RADIUS, ws.user_zone_x, robot.FINGER_EXT_M, robot.FINGERTIP_Z, robot.T_FLANGE_TCP[2, 3])
 
         if backend == "ros" and not confirm_motion:
             raise ValueError("backend 'ros' moves the real arm: confirm someone is at the e-stop (--i-am-at-estop)")

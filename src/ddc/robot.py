@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
 from .geometry import make_transform
@@ -18,11 +20,26 @@ JOINT_LIMITS = np.array(
     ]
 )
 
-# Fingertips sit 0.1425 m along flange +z (agx_arm_ros docs/tcp_offset; matches the URDF meshes).
+
+
+def env_m(name: str, default: float, lo: float, hi: float = float("inf")) -> float:
+    """Metres from environment variable ``name`` (``default`` when unset); outside [lo, hi] is an error at startup."""
+    v = float(os.environ.get(name, default))
+    if not lo <= v <= hi:
+        raise ValueError(f"{name} must be in [{lo}, {hi}] m, got {v}")
+    return v
+
+
+# Stock fingertips sit 0.1425 m along flange +z (agx_arm_ros docs/tcp_offset; matches the URDF meshes); the wrist
+# camera is aimed relative to these and does not move with a sleeve.
+FINGERTIP_Z_STOCK = 0.1425
+# Printed sleeve over each fingertip (team 12-06: ~+5 cm), inner face coplanar with the pad so the opening is unchanged.
+FINGER_EXT_M = env_m("DDC_FINGER_EXT_M", 0.0, 0.0, 0.08)
 # Fingers open along flange +-x; total opening 0..0.10 m.
-FINGERTIP_Z = 0.1425
+FINGERTIP_Z = FINGERTIP_Z_STOCK + FINGER_EXT_M
 GRIPPER_MAX_WIDTH = 0.098  # usable opening between the fingers, owner's ruler on the real gripper 2026-12-05 (~9.8 cm)
-# Grasp point: 2 cm back from the tips, the middle of the finger pads.
+# Grasp point: 2 cm back from the tips, the middle of the pads (with a sleeve: of the sleeve's last 4 cm, which is
+# what touches an object gripped 1.5 cm under its top), so every height rule built on the tips moves with them.
 T_FLANGE_TCP = make_transform(translation=(0.0, 0.0, FINGERTIP_Z - 0.02))
 
 # Gripper pointing straight down with the grasp point at (0.25, 0, 0.15) in the base frame.

@@ -202,7 +202,9 @@ HALF_OPEN_M = robot.GRIPPER_MAX_WIDTH / 2  # the floor checks the fingers fully 
 FOOT_MARGIN_M = 0.01  # footprint: past the fingers along the closing direction
 FOOT_ACROSS_M = 0.035  # ...and across it. shortcut: the housing's ~6 cm + margin by eye; measure the real gripper
 UNKNOWN_MAX = 0.1  # share of never-seen cells in a footprint above which it counts as unknown (refused); depth holes at edges
-HAND_REACH_M = 0.13  # _heights: the hand's own points lie within this of the TCP, seen from above (fingers 6 cm, camera mount ~8 cm)
+# _heights: the hand's own points lie within this of the TCP, seen from above (fingers 6 cm, camera mount ~8 cm); a
+# finger sleeve puts the housing that much farther up the tool axis, sin(MAX_TILT_DEG 30) of it sideways.
+HAND_REACH_M = 0.13 + robot.FINGER_EXT_M / 2
 SKIP_M = 0.015  # push: cells this close to the pushed object's points are its own (mask edges, the unseen sliver along its sides)
 MAP_STRIDE = 2  # pixels per height-map sample (3 mm cells: 1-2 mm pixels at the mounts)
 PROBE_R_M = 0.01  # height_at: highest point within this radius
@@ -226,8 +228,9 @@ GRID_CENTRE_X_M = 0.285  # table grid centre: (r_min 0.15 + r_max 0.42) / 2, pin
 # user-zone centre: Workspace.user_zone_x (DDC_USER_ZONE_X, default 0.365 = grid centre + 0.08 image-down)
 USER_ROW_M = 0.035  # row pitch inside the (shallow) user zone; columns keep GRID_STEP_M
 # 抓前近景复检: fingertips this high over the object's top put it mid-image ~19 cm under the wrist camera (its axis
-# crosses the tool axis ~12 cm past the fingertips); lower ones are fallbacks, as for inspect().
-CLOSE_UP_M = (0.12, 0.09, 0.06)
+# crosses the tool axis ~12 cm past the stock fingertips); lower ones are fallbacks, as for inspect(). The camera stays
+# put on a finger sleeve, so the tips go that much lower; heights leaving them under 4 cm over the top are dropped.
+CLOSE_UP_M = tuple(c - robot.FINGER_EXT_M for c in (0.12, 0.09, 0.06) if c - robot.FINGER_EXT_M >= 0.04 - 1e-9)
 CLOSE_SHARE = 0.6  # a close-up's background threshold (YOLOE masks over this share of the frame: the table)
 CLOSE_MATCH = 0.3  # share of the global view's points of the object that must project into a close-up mask
 # The close-up mask's area (m², so views compare) over the global view's: YOLOE close up sometimes masks one handle of
@@ -885,8 +888,7 @@ class Agent:
         if self.skills.wrist is None:
             return {"ok": False, "error": "没有腕部相机"}
         loc = seen.located
-        # The wrist camera's axis crosses the tool axis ~12 cm past the fingertips; lower is a fallback.
-        if not any(self.m.move_to(np.array([*loc.position[:2], loc.top_z + c])) for c in (0.12, 0.09, 0.06)):
+        if not any(self.m.move_to(np.array([*loc.position[:2], loc.top_z + c])) for c in CLOSE_UP_M):
             self._record("inspect", target, False, loc.position)
             return self._failed("没法凑近看")
         rgb = self.skills.wrist.read().rgb
@@ -990,7 +992,7 @@ class Agent:
             return done(False, why="没法凑近看，用远景结果")
         frame, T = self.skills.wrist.read(), self.skills.T_base_wrist()
         # Not the fast layer's keep(): it drops whatever lies right under a low gripper, i.e. the object itself here.
-        # The fingers in view are 6 cm or more above its top.
+        # The fingers in view are 4 cm or more above its top (CLOSE_UP_M).
         segs = [x for m in self.fast.masks(frame.rgb, CLOSE_SHARE) if m.sum() >= self.fast.min_area
                 and (x := segment_of(frame, T, m, with_crop=False)) is not None and x.located.top_z < loc.top_z + 0.03]
         # Only where its own points project: the nearest segment could be a look-alike neighbour (a second tape),

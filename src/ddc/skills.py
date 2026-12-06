@@ -15,6 +15,7 @@ from .geometry import invert, make_transform, matrix_to_pose6, top_down_rotation
 from .interfaces import Arm, Camera, RGBDFrame
 from .perception import SCAN_QUERY, Detection, Detector, Located, locate
 from .real.arm import ArmError
+from .robot import env_m  # noqa: F401 - re-exported (ros_backend, tests)
 
 FINGERTIP_BELOW_TCP = robot.FINGERTIP_Z - robot.T_FLANGE_TCP[2, 3]  # fingertips are this far below the TCP
 
@@ -44,14 +45,6 @@ def grasp_heights(top_z: float) -> tuple[float, float]:
 def release_height(top_z: float) -> float:
     """TCP z to let go at: as deep as for the grasp, plus 5 mm so the object drops, not pushes."""
     return grasp_heights(top_z)[0] + 0.005
-
-
-def env_m(name: str, default: float, lo: float, hi: float = float("inf")) -> float:
-    """Metres from environment variable ``name`` (``default`` when unset); outside [lo, hi] is an error at startup."""
-    v = float(os.environ.get(name, default))
-    if not lo <= v <= hi:
-        raise ValueError(f"{name} must be in [{lo}, {hi}] m, got {v}")
-    return v
 
 
 REACH_LIMIT_M = 0.60  # past Workspace.r_max only with override; top-down IK gives out about here anyway
