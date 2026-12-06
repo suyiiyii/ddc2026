@@ -436,7 +436,7 @@ def test_place_on_a_side_of_the_reference(make_agent):
 
 
 def test_place_lets_go_at_the_grip_height(make_agent):
-    """clutter-7: a banana leaning on something, gripped low, was let go at its top-centre's height and fell ~10 cm."""
+    """Let go as high as the fingers gripped it, not at the object's top-centre (the grip may sit lower)."""
     agent = make_agent(Script())
     agent.run_tool("look", {})
     agent._held_shape = (np.zeros((1, 2)), 0.0, 0.03, 0.012)

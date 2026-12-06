@@ -777,7 +777,9 @@ class Agent:
         k, origin = self.world.held, self.world.held_from
         self._asked_where = where
         target = self._where(where, k, origin)
-        if isinstance(target, dict):
+        if isinstance(target, dict):  # e.g. that side of it out of reach: the robot log says so too
+            self._failed_where.add(where)
+            self._record(f"place:{where}", k, False)
             return target
         note = None
         if isinstance(target, str):
@@ -822,9 +824,11 @@ class Agent:
         if self._held_shape is None:  # not picked by pick() (e.g. a lift that failed): its footprint at the grip
             pts = self._points(t) if t is not None else origin[None]
             self._held_shape = (planning.held_shape(pts, origin), self.m.state()["tcp_pose"][5], t.located.width if t else 0.05, float(origin[2]))
-        # Let go with the fingers as high over the table as they gripped it: the spot is clear of everything (the
-        # planner), so the table carries it there as it did where it was picked. Not the object's top-centre: a
-        # banana leaning on something, gripped at its low end, fell ~10 cm (clutter-7).
+        # Let go with the fingers as high over the table as they gripped it (what hangs below them is unchanged; the
+        # planner's spot is clear of everything, so the table carries it). Not the object's top-centre: on anything
+        # whose top is not flat the grip sits lower or higher than that.
+        # shortcut: takes the support where it was picked as the table too; picked off a pile, it drops by the pile's
+        # height (sim: the descent stops on touch-down; real: no touch sensing). Measure the support under it then.
         shape, shape_yaw, width, grip_z = self._held_shape
         st = self.m.state()
         width = st.get("gripper_width") or width  # L1 lets go at the fingers' width on it + 1 cm: the planner checks that
