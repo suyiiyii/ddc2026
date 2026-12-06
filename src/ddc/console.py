@@ -53,7 +53,7 @@ import cv2
 import numpy as np
 
 from . import voice
-from .agent import STOP_WORDS, _env_engine, spoken
+from .agent import PRIME_S, STOP_WORDS, _env_engine, spoken
 
 log = logging.getLogger(__name__)
 FRAME_PERIOD = 1 / float(os.environ.get("DDC_CONSOLE_FPS", "10"))  # preview refresh; set DDC_CONSOLE_FPS=0.3 on slow boards (a sim render costs ~1.1 s on the X5 CPU)
@@ -329,6 +329,30 @@ class Console:
         self.emit("resume_failed", reason=reason)
         return {"ok": False, "reason": reason}
 
+    def clear_context(self) -> dict:
+        """The page's 清空上下文 (owner 12-07): forget the conversation as a fresh start would — the model's history, the
+        arm's action log, overheard lines, the last look (the world snapshot, keeping what is in the hand). Refused while a
+        sentence runs or waits. The arm, take-over, drawers, alldayrec and the run log stay."""
+        a = self.agent
+        if a is None:
+            return {"ok": False, "error": "控制台还在初始化"}
+        if self.busy or not self.inbox.empty():
+            return {"ok": False, "error": "正在处理一句话，等它做完再清空（要立刻停就按急停）"}
+        n = len(a._history)
+        a._history, a._failed_where, a._primed_at = [], set(), -PRIME_S
+        a.log.clear()
+        self.heard.clear()
+        w = a.world
+        w.reset()
+        with w._lock:
+            w.names_before, w._reuse = None, []
+        if hasattr(a.fast, "forget"):
+            a.fast.forget()
+        self.frames.pop("detect", None)
+        a.runlog.event("context_cleared", history_messages=n)
+        self.emit("context_cleared")
+        return {"ok": True}
+
     def _heard(self, text: str) -> None:
         """Running transcript of the press: a stop word while the arm works halts it at once."""
         if self.busy and self.agent is not None and not self.agent.skills.arm.halted and any(w in text for w in STOP_WORDS):
@@ -565,6 +589,8 @@ def make_handler(console: Console, token: str | None, backend: str = "sim"):
             if path == "/api/estop":
                 console.estop()
                 return self._json({"ok": True})
+            if path == "/api/clear":
+                return self._json(console.clear_context())
             if path == "/api/resume":
                 return self._json(console.resume())
             if path == "/api/ptt/start":
@@ -619,7 +645,7 @@ PAGE = """<!doctype html>
 header{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--line)}
 h1{font-size:18px;margin:0;flex:1}#status{color:var(--mute);font-size:14px}
 button{font:inherit;border:0;border-radius:8px;padding:8px 14px;cursor:pointer}
-#estop{background:var(--bad);color:#fff;font-weight:700;padding:10px 22px}#resume,#ready{background:var(--line);color:var(--ink)}#resume.hot{background:var(--accent);color:#fff;font-weight:700;outline:3px solid var(--accent);outline-offset:2px}#ntnote{font-weight:700}
+#estop{background:var(--bad);color:#fff;font-weight:700;padding:10px 22px}#resume,#ready,#clear{background:var(--line);color:var(--ink)}#resume.hot{background:var(--accent);color:#fff;font-weight:700;outline:3px solid var(--accent);outline-offset:2px}#ntnote{font-weight:700}
 main{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:14px;padding:14px 16px}
 @media (max-width:820px){main{grid-template-columns:1fr}}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px}
@@ -643,7 +669,7 @@ main{flex:1;min-height:0;grid-template-rows:minmax(0,1fr)}main>.card{display:fle
 #objs{flex:none;max-height:4.5em;overflow:hidden}}
 </style></head><body>
 <p class="banner {{BANNER_CLASS}}">{{BANNER}}</p>
-<header><h1>有求臂应 · 控制台</h1><span id="status">连接中…</span><span id="ronote" class="bad" hidden>只读：本页不能停机械臂，真机急停请用硬件急停按钮或队友控制端</span><span id="ntnote" class="bad" hidden></span><button id="resume">恢复</button><button id="ready">回到 READY</button><button id="hush">别说了</button><button id="estop">急停</button></header>
+<header><h1>有求臂应 · 控制台</h1><span id="status">连接中…</span><span id="ronote" class="bad" hidden>只读：本页不能停机械臂，真机急停请用硬件急停按钮或队友控制端</span><span id="ntnote" class="bad" hidden></span><button id="resume">恢复</button><button id="ready">回到 READY</button><button id="clear">清空上下文</button><button id="hush">别说了</button><button id="estop">急停</button></header>
 <main>
 <section class="card"><div class="cams"><div><p id="overhead-label">俯拍</p><img id="overhead" alt="俯拍画面"><div id="subs" aria-live="polite"></div></div><div class="side"><div id="wristbox"><p>腕部</p><img id="wrist" alt="腕部画面"></div><div id="depthbox" hidden><p>深度（近红远蓝，黑 = 没读数）</p><img id="depth" alt="深度画面"></div><div id="lookbox" hidden><p>上次 look 的识别</p><img id="look" alt="上次识别结果"></div></div></div>
 <div class="det" hidden><p>世界模型（框上是编号和名字置信度，... = 命名中）</p><img id="detect" alt="识别结果"></div>
@@ -720,6 +746,8 @@ document.getElementById('listen').onchange=e=>fetch(q('/api/listen'),{method:'PO
 document.getElementById('tts').onchange=e=>fetch(q('/api/tts'),{method:'POST',headers:H,body:JSON.stringify({on:e.target.checked})});
 setInterval(async()=>{if(!pttP)return;try{const s=await (await fetch(q('/api/state'),{headers:H})).json();if(s.listening)heard.textContent='正在听：'+s.listening}catch(e){}},300);
 document.getElementById('estop').onclick=()=>fetch(q('/api/estop'),{method:'POST',headers:H});
+document.getElementById('clear').onclick=async()=>{if(!confirm('清空当前对话上下文？（对话记录、旁听内容、上次看到的桌面都会忘掉；机械臂状态不变）'))return;
+ const r=await (await fetch(q('/api/clear'),{method:'POST',headers:H})).json();if(r.ok){log.textContent='';line('think','（上下文已清空）')}else line('bad',r.error)};
 document.getElementById('hush').onclick=()=>fetch(q('/api/hush'),{method:'POST',headers:H});
 document.getElementById('resume').onclick=()=>fetch(q('/api/resume'),{method:'POST',headers:H});
 document.getElementById('ready').onclick=async()=>{const r=await (await fetch(q('/api/ready'),{method:'POST',headers:H})).json();if(!r.ok)line('bad',r.error||'没能回 READY')};

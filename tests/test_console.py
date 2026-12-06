@@ -685,3 +685,20 @@ def test_depth_jpeg_colours_near_far_and_marks_missing_black():
     img = cv2.imdecode(np.frombuffer(depth_jpeg(d), "uint8"), cv2.IMREAD_COLOR)
     assert img.shape[:2] == (40, 60) and img[20, 5].max() < 30  # no reading: black
     assert not np.array_equal(img[20, 30], img[20, 50])  # near and far differ
+
+
+def test_clear_context_forgets_the_conversation_but_not_the_arm():
+    """12-07 owner: 「网页上点个按钮，把当前的上下文都清理掉」."""
+    events = []
+    console, base = serve()
+    a = console.agent
+    a._history, a.log, a._failed_where, a._primed_at = [{"role": "user", "content": "x"}], ["e"], {"p"}, 1.0
+    a.fast, a.runlog = None, SimpleNamespace(event=lambda k, **kw: events.append(k))
+    console.heard.append([0, "我", "焊锡放左边", False])
+    console.frames["detect"] = b"jpg"
+    console.busy = True
+    assert req(base + "/api/clear", {})["ok"] is False and a._history  # refused mid-sentence
+    console.busy = False
+    assert req(base + "/api/clear", {}) == {"ok": True}
+    assert a._history == [] and a.log == [] and not console.heard and "detect" not in console.frames
+    assert a.world.names_before is None and events == ["context_cleared"] and not a.m.halted
