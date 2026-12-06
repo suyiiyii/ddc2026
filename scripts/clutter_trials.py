@@ -70,7 +70,7 @@ class Sol:
         ledger=self.out/'sol-calls.jsonl'; count=len(ledger.read_text().splitlines()) if ledger.exists() else 0
         if count>=195: raise RuntimeError('approaching 200-call budget; stop')
         url=os.environ['DDC_VLM_BASE_URL'].rstrip('/')+'/chat/completions'
-        if not url.startswith('https://sub.99.suyiiyii.top/'): raise ValueError('unexpected API origin')
+        if not url.startswith('https://'): raise ValueError('API must be https')
         headers={'Authorization':'Bearer '+os.environ['DDC_VLM_API_KEY'],'Content-Type':'application/json'}
         image_url='data:image/png;base64,'+base64.b64encode(image).decode()
         payload={'model':'gpt-6.2-sol','messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':image_url}},{'type':'text','text':vlm_prompt(target)}]}]}

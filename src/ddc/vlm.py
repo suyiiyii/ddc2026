@@ -2,7 +2,7 @@
 
 Configured from the environment (never hard-code keys)::
 
-    DDC_VLM_BASE_URL   e.g. https://sub.99.suyiiyii.top/v1
+    DDC_VLM_BASE_URL   e.g. https://<openai-compatible-gateway>/v1
     DDC_VLM_API_KEY
     DDC_VLM_MODEL      default gpt-6-luna (bbox IoU 0.80-0.91 vs. ground truth on sim frames, ~5 s)
 """
