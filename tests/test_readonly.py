@@ -131,3 +131,24 @@ def test_readonly_agent_never_tries_to_park(rig, monkeypatch):
     agent = Agent(skills, LLM("http://llm.invalid/v1", "k", "m"), readonly=True)
     assert agent.run_tool("look", {})["ok"] and agent.run_tool("look", {"query": "剪刀"})["ok"]
     assert rig.state.calls == []  # no motion, not even a joint read for the park check
+
+
+def test_overhead_joins_the_ros_rig_only_once_calibrated(monkeypatch, tmp_path, caplog):
+    """The 335 (/top) is added with T_base_overhead in calib/handeye.json; without it the rig keeps only the
+    wrist camera and says why."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ros_backend, "RosArmState", FakeState)
+    opened = []
+    monkeypatch.setattr(ros_backend, "RosCamera", lambda name, prefix: opened.append((name, prefix)) or FakeCamera())
+    calib.save(calib.DEFAULT_PATH, T_flange_wrist=T_FLANGE_WRIST)
+    r = backend.open_rig("ros-readonly")
+    assert sorted(r.cameras) == ["wrist"] and opened == [("wrist", "/wrist")] and "T_base_overhead" in caplog.text
+    r.close()
+    T = np.eye(4)
+    T[:3, 3] = 0.24, -0.22, 0.46
+    calib.save(calib.DEFAULT_PATH, T_base_overhead=T)
+    opened.clear()
+    r = backend.open_rig("ros-readonly")
+    assert sorted(r.cameras) == ["overhead", "wrist"] and ("overhead", "/top") in opened
+    np.testing.assert_array_equal(r.T_base_overhead(), T)
+    r.close()

@@ -14,10 +14,10 @@ E-stop while the arm moves: say "停" (with --voice), or Ctrl+C. Say or type "�
 
 --perception: world = 世界模型 (YOLOE fast layer + background naming); color / vlm / yoloe / hybrid = the
 detector looks on demand when the Agent asks.
---overview (env DDC_OVERVIEW): which camera the world model's global view comes from. wrist = the arm's wrist
-camera from the taught "scan" pose at the start of every utterance, the real rig's stopgap until the overhead
-335's mount arrives (default on the real / ros backends); overhead = the fixed overhead camera with the arm
-parked out of its view (default on sim). DDC_CLOSEUP=on|off (default on): the close-up look before each grasp.
+--overview (env DDC_OVERVIEW): which camera the world model's global view comes from. overhead = the fixed
+overhead camera with the arm parked out of its view (default whenever the rig has one: sim, real, and ros once
+calib/handeye.json has T_base_overhead); wrist = the arm's wrist camera from the taught "scan" pose at the start
+of every utterance (default on a rig without the overhead camera). DDC_CLOSEUP=on|off (default on): the close-up look before each grasp.
 Every run logs to runs/<time>/ (see ddc.runlog; replay with ``python -m ddc.trace runs/<time>``).
 
 Env: DDC_LLM_* / DDC_VLM_* (LLM + vision), DDC_NAMER_MODEL (slow-layer model, default qwen4-max),
@@ -165,11 +165,11 @@ class FallbackDetector:
 
 def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, runlog: RunLog | None = None,
                 overview: str | None = None) -> Agent:
-    """``perception``: one of PERCEPTIONS. ``overview``: one of OVERVIEWS (else env DDC_OVERVIEW, else overhead on
-    sim and wrist on the hardware backends: 主人 2026-12-06「我们还是会用 335 看全局，…现在是让臂上的摄像头去看一下」,
-    a stopgap for the real rig until the overhead mount arrives); wrist applies to the world model on an arm that
+    """``perception``: one of PERCEPTIONS. ``overview``: one of OVERVIEWS (else env DDC_OVERVIEW, else overhead when
+    the rig has that camera and wrist otherwise: 主人 2026-12-06「我们还是会用 335 看全局，…现在是让臂上的摄像头去看一下」,
+    the ros rigs get the 335 once it is calibrated); wrist applies to the world model on an arm that
     may move (not read-only, not drawer mode). Model calls go through ``runlog`` (llm.jsonl), tagged by purpose."""
-    overview = overview or os.environ.get("DDC_OVERVIEW") or ("overhead" if rig.backend == "sim" else "wrist")
+    overview = overview or os.environ.get("DDC_OVERVIEW") or ("overhead" if "overhead" in rig.cameras else "wrist")
     if overview not in OVERVIEWS:
         raise ValueError(f"overview must be one of {OVERVIEWS}, got {overview!r}")
     close_up = os.environ.get("DDC_CLOSEUP", "on")
@@ -261,7 +261,7 @@ def main(argv=None) -> int:
     ap.add_argument("--scene", choices=["default", "tools", "real", "clutter"], default="default", help="sim tabletop: default blocks, detailed 2026-11-27 tools, real-object meshes, or a messy desk of 26 real objects")
     ap.add_argument("--seed", type=int, help="--scene clutter layout (default fixed)")
     ap.add_argument("--table", choices=["wood", "black"], help="sim table colour; black = the venue desk (default for clutter)")
-    ap.add_argument("--overview", choices=OVERVIEWS, help="global view for --perception world (env DDC_OVERVIEW; default overhead on sim, wrist on hardware)")
+    ap.add_argument("--overview", choices=OVERVIEWS, help="global view for --perception world (env DDC_OVERVIEW; default overhead if the rig has it, else wrist)")
     ap.add_argument("-c", "--command", action="append", default=[], help="utterance to run (repeatable)")
     ap.add_argument("-w", "--wav", action="append", default=[], type=Path, help="16 kHz mono WAV to transcribe as a command")
     mode = ap.add_mutually_exclusive_group()

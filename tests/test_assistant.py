@@ -291,8 +291,8 @@ def test_listener_messages_partial_final_and_muted():
 
 @pytest.mark.skipif(not __import__("ddc.yoloe", fromlist=["ONNX_PATH"]).ONNX_PATH.exists(), reason="YOLOE ONNX not fetched")
 def test_overview_default_by_backend_and_close_up_switch(monkeypatch, tmp_path):
-    """DDC_OVERVIEW unset: overhead on sim, wrist (the scan pose) on the hardware backends, where the wrist camera
-    stands in until the overhead mount arrives; the env / argument always wins. DDC_CLOSEUP=off skips the close-up."""
+    """DDC_OVERVIEW unset: overhead whenever the rig has that camera (sim; ros once the 335 is calibrated), else wrist
+    (the scan pose); the env / argument always wins. DDC_CLOSEUP=off skips the close-up."""
     from ddc.backend import Rig, open_rig
 
     monkeypatch.chdir(tmp_path)
@@ -331,6 +331,10 @@ def test_overview_default_by_backend_and_close_up_switch(monkeypatch, tmp_path):
         ro = Rig("ros-readonly", rig.arm, {"wrist": rig.cameras["wrist"]}, rig.world)
         a = build(ro)
         assert a.scan_pose is None and a.skills.overhead is rig.cameras["wrist"] and a.skills.wrist is None  # read-only: never moves to scan
+        # A ros rig with the calibrated 335: overhead by default, no scan pose needed.
+        top = Rig("ros", rig.arm, {"wrist": rig.cameras["wrist"], "overhead": rig.cameras["overhead"]}, rig.world)
+        a = build(top)
+        assert a.scan_pose is None and a.skills.overhead is rig.cameras["overhead"] and a.skills.wrist is rig.cameras["wrist"]
     finally:
         for a in agents:
             a.namer.close()
