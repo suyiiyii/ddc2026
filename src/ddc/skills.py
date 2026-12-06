@@ -34,6 +34,9 @@ def tool_angles(R: np.ndarray) -> tuple[float, float, float]:
 
 MAX_GRASP_WIDTH = robot.GRIPPER_MAX_WIDTH - 0.01  # leave 1 cm for aiming error
 RELEASE_MARGIN_M = 0.01  # letting go opens to the fingers' width on the object + this, no wider (planning checks that sweep)
+HELD_W_M = 0.003  # closed fingers stopped this wide on something ...
+GRIP_FORCE_MIN_N = 0.3  # ... or pressing this hard: the real gripper reads -0.15 / 0.11 N closed on nothing (12-06), and a
+# 2 mm box wall stops it under HELD_W_M (real 12-06 run 20261206-201921: the box came up, judged "not held")
 
 
 def grasp_heights(top_z: float) -> tuple[float, float]:
@@ -282,10 +285,36 @@ class Skills:
         if not self._down(ap):
             return False
         self.arm.set_gripper(0.0, force)
+        # Judged before lifting: a miss opens down there, so the fingers never carry up (or retry with) whatever
+        # they closed on; the lift is judged again (it may slip out), and a miss then opens too.
+        if not self._gripping():
+            self.arm.set_gripper(open_w)
+            self.arm.move_j(ap.above)
+            return False
         lifted = self.arm.move_j(ap.above)
-        self._held_w = self.arm.gripper_width()  # fingers stopped on the object: its width between them
-        self.holding = self._held_w > 0.003
+        if not self._gripping():
+            self.arm.set_gripper(open_w)
         return lifted and self.holding
+
+    def _gripping(self) -> bool:
+        """Something between the closed fingers: they stopped ``HELD_W_M`` apart or press ``GRIP_FORCE_MIN_N``
+        (no force feedback: width only). Sets ``holding`` and ``_held_w`` (the object's width between them)."""
+        w, f = self.settled_grip()
+        w = self.arm.gripper_width() if w is None else w
+        self._held_w = w  # fingers stopped on the object: its width between them
+        self.holding = w > HELD_W_M or (f is not None and abs(f) >= GRIP_FORCE_MIN_N)
+        return self.holding
+
+    def settled_grip(self) -> tuple[float | None, float | None]:
+        """(width m, force N) once the fingers stop moving (two reads 50 ms apart within 0.3 mm, at most ~1 s):
+        RosArm's set_gripper returns within 4 mm of the target while still closing."""
+        st = self.arm.status()
+        for _ in range(20):
+            time.sleep(0.05)
+            prev, st = st.get("gripper_width"), self.arm.status()
+            if prev is None or st.get("gripper_width") is None or abs(st["gripper_width"] - prev) < 3e-4:
+                break
+        return st.get("gripper_width"), st.get("gripper_force")
 
     def release_at(self, target, yaw: float | None = None) -> bool:
         """Put the held object down with its top-centre at base-frame ``target`` and let go (``_open``), the

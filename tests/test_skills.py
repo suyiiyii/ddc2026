@@ -201,3 +201,41 @@ def test_grasp_gives_up_when_the_fingers_hit_something_above_the_slow_part(world
     monkeypatch.setattr(world.arm, "move_j", lambda q, **kw: (calls.append(q), len(calls) != 2 and move_j(q, **kw))[1])  # 2nd = to near
     assert not grasp(skills, loc)
     assert len(calls) == 2 and not skills.holding  # never pushed on down to the grip depth
+
+
+def _log_gripper_and_lifts(world, monkeypatch, status=None):
+    """Every set_gripper / move_j in order; ``status``: fake gripper readings once the fingers closed."""
+    log, arm = [], world.arm
+    set_gripper, move_j, real_status = arm.set_gripper, arm.move_j, arm.status
+    monkeypatch.setattr(arm, "set_gripper", lambda w, *a, **k: (log.append(("grip", w)), set_gripper(w, *a, **k))[1])
+    monkeypatch.setattr(arm, "move_j", lambda q, **k: (log.append(("move", arm.gripper_width())), move_j(q, **k))[1])
+    if status:
+        closed = lambda: [e for e in log if e[0] == "grip"][-1:] == [("grip", 0.0)]  # until the next gripper command
+        monkeypatch.setattr(arm, "status", lambda: {**real_status(), **(status if closed() else {})})
+    return log
+
+
+def test_empty_grasp_opens_before_it_lifts(world, skills, monkeypatch):
+    """Real 12-06 run 20261206-201921: the fingers closed on nothing they could hold and the arm rose and moved on
+    closed. A miss is judged down there: the gripper opens first, then rises, and is open at the end."""
+    log = _log_gripper_and_lifts(world, monkeypatch)
+    assert not skills.grasp((0.30, 0.18, 0.01), 0.03, 0.0)  # bare table
+    close = log.index(("grip", 0.0))
+    assert log[close + 1][0] == "grip" and log[close + 1][1] > 0.03  # opened right after closing, before any move
+    assert all(w > 0.03 for kind, w in log[close + 2:] if kind == "move")  # every move after it with open fingers
+    assert not skills.holding and world.arm.gripper_width() > 0.03
+
+
+def test_thin_wall_pressed_hard_is_held(world, skills, monkeypatch):
+    """A 2 mm box wall stops the fingers under the 3 mm width line: the gripper's force says it is clamped."""
+    log = _log_gripper_and_lifts(world, monkeypatch, status={"gripper_width": 0.002, "gripper_force": 1.0})
+    assert skills.grasp((0.30, 0.18, 0.01), 0.03, 0.0)
+    assert skills.holding and skills._held_w == pytest.approx(0.002)
+    assert log[log.index(("grip", 0.0)) + 1][0] == "move"  # lifted closed: holding it
+
+
+def test_closed_on_nothing_with_noise_force_is_empty(world, skills, monkeypatch):
+    """The real gripper reads -0.15 / 0.11 N closed on nothing: under the force line, not held."""
+    _log_gripper_and_lifts(world, monkeypatch, status={"gripper_width": 0.0005, "gripper_force": -0.15})
+    assert not skills.grasp((0.30, 0.18, 0.01), 0.03, 0.0)
+    assert not skills.holding

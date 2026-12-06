@@ -28,7 +28,7 @@ from .drawers import DrawerSkills
 from .manipulator import Manipulator
 from .perception import SCAN_QUERY, Detection
 from .runlog import MOTION_TOOLS, RunLog
-from .skills import FINGERTIP_BELOW_TCP, REACH_LIMIT_M, FindResult, Skills, tool_angles, tool_rotation
+from .skills import FINGERTIP_BELOW_TCP, GRIP_FORCE_MIN_N, REACH_LIMIT_M, FindResult, Skills, tool_angles, tool_rotation
 from .vlm import Transport, _http_post, numbered
 from .geometry import invert, make_transform, transform_points
 from .occupancy import CELL_M, ELEVATED_M, X_RANGE, Y_RANGE, HeightMap, arm_line, base_xyz, fit_plane, height
@@ -232,7 +232,6 @@ READONLY += "\n- 另外 get_state、height_at、grasp_options 也可用（只查
 MAX_STEP_M = 0.10  # move_tcp / nudge v1 (主人同意的安全约束): per call
 UNKNOWN_GRIP = "手里夹的不是 pick 拿起的物体（set_gripper 合上时夹住的）：place 只在原地张开夹爪"
 GRIP_SHORT_M = 0.003  # set_gripper closing that settles this much wider than asked stopped on something
-GRIP_FORCE_MIN_N = 0.3  # ... and pressing: the real gripper reads -0.15 / 0.11 N closed on nothing (12-06)
 LIFT_XY_M, LIFT_DEG = 0.002, 1.0  # move_tcp / nudge this close to straight up as it is = a lift, done exactly vertical
 MAX_TURN_DEG = 45.0
 TABLE_MIN_M = 0.005  # push / slide / pull: fingertips this far over the bare table at least (as a grasp)
@@ -421,6 +420,7 @@ class Agent:
     _pts_cache: dict = field(default_factory=dict)  # id -> (frame key, its 3D points): one deprojection per frame
     _pick_notes: dict = field(default_factory=dict)  # (id, world version, held) -> the planner's 能抓 / 不能抓 for the world note
     _close: dict = field(default_factory=dict)  # id -> (world frame_seq, its 3D points from the close-up look before the grasp)
+    _missed: dict = field(default_factory=dict)  # id -> time.time() a grasp at it missed: where it was is stale until seen again
     _heights_job: threading.Thread | None = None  # the utterance look's height-map update, run while the LLM thinks
     _note_job: threading.Thread | None = None  # after a reply: the planner's verdicts for the next world note, ahead of time
     sdk: object | None = None  # sdk_engine.SdkEngine when DDC_AGENT_ENGINE=sdk (built on the first handle); None: the loop below
@@ -1066,6 +1066,25 @@ class Agent:
         tried: list[planning.GraspCandidate] = []
         for attempt in range(1, 4):  # the planner's candidates, best first; a miss looks again and moves on
             self._close_up(seen)
+            relooks = 0
+            while self._stale(seen):  # never grasp blind where it may no longer be (real 12-06 run 20261206-201921)
+                if relooks == 2:  # the call in flight may predate the change: the one after it, then give up
+                    self._record("pick", target, False, seen.position)
+                    return {"ok": False, "reason": "moved", "error": f"{k} 好像被挪了，重新看了还没在新位置认出它",
+                            "suggestion": "look 看它现在在哪，再抓"}
+                relooks += 1
+                self.runlog.event("stale_target", id=k, position_m=[round(float(v), 3) for v in seen.position], relook=relooks)
+                if self.on_preface and relooks == 1:
+                    self.on_preface("它好像被挪了，我重新看一下")
+                self._perceive("stale")
+                if hasattr(self.fast, "settle"):
+                    self._await_catalog("挪了")
+                hit = self._target("pick", target)
+                if isinstance(hit, dict):
+                    return hit
+                k, seen = hit
+                loc = seen.located
+                self._close_up(seen)
             # First geometry's best feasible grip; the grasp network only after a miss, or when geometry has none
             # (it lists its grips first then): docs/grasp-net.md.
             plan = self._grasp_plan(seen, n=3 + len(tried), net=bool(tried))
@@ -1101,6 +1120,8 @@ class Agent:
             elif self.m.state()["arm_status"] not in ("NORMAL", "NO_SOLUTION"):
                 self._record("pick", target, False, loc.position)
                 return self._failed("没抓住")  # e-stop, collision...: never try again on our own
+            self._missed[k] = time.time()  # where it was is stale now: look again (close up, or a fresh catalog call)
+            self._close.pop(k, None)
             self._perceive("pick")
             if (seen := self.world.get(k)) is None:
                 break
@@ -1143,6 +1164,15 @@ class Agent:
         self.world.refine(t.id, best.located, source=f"close@{frame.timestamp:.2f}")
         self._close[t.id] = (self.world.frame_seq, pts)
         done(True, shift_m=round(shift, 4))
+
+    def _stale(self, t: Track) -> bool:
+        """The close-up did not confirm ``t`` and it was last seen before the bench last changed (the fast layer's
+        ``changed_at``) or before a grasp at it missed: where we think it is may be where it was."""
+        if self._close.get(t.id, (None,))[0] == self.world.frame_seq:
+            return False
+        # A miss only counts with a catalog call to wait for: no other fast layer re-sees an unchanged bench.
+        missed = self._missed.get(t.id, -np.inf) if hasattr(self.fast, "settle") else -np.inf
+        return t.last_seen < max(getattr(self.fast, "changed_at", -np.inf), missed)
 
     def _points(self, t: Track) -> np.ndarray:
         if (c := self._close.get(t.id)) is not None and c[0] == self.world.frame_seq:
@@ -1974,7 +2004,7 @@ class Agent:
             if (why := self._floor(T, T[:3, 3], T[:3, :3], strict=True)) is not None:
                 return {"ok": False, "error": "张开会碰到东西：" + why}
         ok = self.skills.arm.set_gripper(w, f)  # RosArm clamps the force to its grip_force range
-        now, force = self._settled_grip()
+        now, force = self.skills.settled_grip()
         out = {"width_cm": None if now is None else round(now * 100, 1)}
         if ok and now is not None and self.world.held is None:
             # Held = closing stopped short of the target (settled: RosArm returns within 4 mm of it while still closing,
@@ -1987,16 +2017,6 @@ class Agent:
         if not ok:
             return {**self._failed("夹爪没到位"), **out, **({"detail": d} if (d := getattr(self.skills.arm, "detail", "")) else {})}
         return {"ok": True, **out}
-
-    def _settled_grip(self) -> tuple[float | None, float | None]:
-        """(width m, force N) once the fingers stop moving (two reads 50 ms apart within 0.3 mm, at most ~1 s)."""
-        st = self.skills.arm.status()
-        for _ in range(20):
-            time.sleep(0.05)
-            prev, st = st.get("gripper_width"), self.skills.arm.status()
-            if prev is None or st.get("gripper_width") is None or abs(st["gripper_width"] - prev) < 3e-4:
-                break
-        return st.get("gripper_width"), st.get("gripper_force")
 
     def _t_go_pose(self, name: str, dry=False) -> dict:
         name = str(name).strip()

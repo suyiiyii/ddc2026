@@ -73,6 +73,7 @@ class GeometryFastPerception(YoloeFastPerception):
         self.ids: list[str] | None = None
         self.skipped = 0  # steps that ended at the change check
         self._full_at = -np.inf
+        self.changed_at = -np.inf  # time.time() the height map last changed
         self._claimed = np.zeros(0, int)  # cells of this frame's segments
         self.noise = 0.0  # the table's depth noise in the last frame (``table_noise``)
 
@@ -88,6 +89,8 @@ class GeometryFastPerception(YoloeFastPerception):
         ok = ~np.isnan(h)  # no reading or the arm: unknown, not a change
         changed = self.map.update(pts[ok, :2], h[ok], frame.depth_m[::st, ::st].ravel()[ok], frame.rgb[::st, ::st].reshape(-1, 3)[ok])
         changed = cv2.erode(changed.astype(np.uint8), np.ones((3, 3), np.uint8)).sum() >= MIN_CHANGED
+        if changed:
+            self.changed_at = time.time()  # Agent._stale: an object last seen before this may have moved
         full = t0 - self._full_at >= FULL_EVERY_S  # the catch-all for what neither height nor colour shows
         if full and self.ids is not None:
             flat = ok & (np.abs(np.nan_to_num(h, nan=1.0)) < 0.003)  # the plane from cells confirmed flat

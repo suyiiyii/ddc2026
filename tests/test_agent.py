@@ -1072,3 +1072,79 @@ def test_native_reply_keeps_the_detail_for_the_screen(world, make_agent):
     reply = make_agent(s).handle("红色方块在哪")
     speech, detail = split_reply(reply)
     assert speech.startswith("红色方块在桌子中间。") and detail == "A 红色方块 (0.31, 0.02) 米"
+
+
+class CatalogStub:
+    """Catalog fast layer stand-in: ``changed_at`` as the height map sets it; ``settle`` is one catalog call, which
+    sees the tracked object wherever ``at`` says (None: not seen)."""
+
+    seconds = 0.0
+
+    def __init__(self, world, k, at):
+        self.world, self.k, self.at, self.calls = world, k, at, 0
+        self.changed_at = -np.inf
+
+    def step(self):
+        return []
+
+    maybe_step = step
+
+    def settle(self, timeout=0.0):
+        import time
+
+        from ddc.perception import Located
+        from ddc.world import Segment
+
+        self.calls += 1
+        if self.at is not None:
+            m = np.zeros((10, 10), bool)
+            m[2:5, 2:5] = True
+            seg = Segment(Located(np.array(self.at, float), 0.04, 100, 0.045, 0.04), (2, 2, 5, 5), m, np.ones(14) / 14, area=1e-3)
+            self.world.observe([seg], "catalog", full=False, assign=[self.k])
+            self.world.tracks[self.k].last_seen = time.time()
+        return True
+
+
+def _moved_charger(agent, monkeypatch, seen_at):
+    """G 充电头 last seen at (0.35, -0.185), then the bench changed (the owner moved it); close-up confirms nothing."""
+    import time
+
+    from ddc.perception import Located
+    from ddc.planning import GraspCandidate
+    from ddc.world import Segment
+
+    m = np.zeros((10, 10), bool)
+    m[2:5, 2:5] = True
+    (k,) = agent.world.observe([Segment(Located(np.array([0.35, -0.185, 0.03]), 0.04, 100, 0.045, 0.04), (2, 2, 5, 5), m,
+                                        np.ones(14) / 14, area=1e-3)], "catalog", full=False)
+    t = agent.world.get(k)
+    t.name, t.name_confidence, t.pending, t.last_seen = "充电头", 0.95, False, time.time() - 1.0
+    agent.fast = CatalogStub(agent.world, k, seen_at)
+    agent.fast.changed_at = time.time()
+    monkeypatch.setattr(agent, "_close_up", lambda t: None)  # 近景只认出一部分: not confirmed
+    monkeypatch.setattr(agent, "_grasp_plan", lambda t, n=3, net=False: [GraspCandidate(t.position.copy(), 0.04, (n - 3) * 0.8, 0.0)])  # another yaw per try
+    tries, said = [], []
+    monkeypatch.setattr(agent.skills, "grasp", lambda p, w, yaw, *a, **kw: tries.append(np.array(p)) or False)
+    agent.on_preface = said.append
+    return k, tries, said
+
+
+def test_pick_relooks_at_a_target_moved_since_it_was_seen(make_agent, monkeypatch):
+    """Real 12-06 run 20261206-201921 u003: the owner moved the charger after we put it down; close-up could not
+    confirm it and the grasp went to where it had been, closing on the box wall. Now an unconfirmed target last
+    seen before the bench changed is looked at again (a blocking catalog call) and resolved anew before any grasp,
+    and a miss makes where it was stale, so every next try looks again too."""
+    agent = make_agent(Script())
+    k, tries, said = _moved_charger(agent, monkeypatch, seen_at=(0.37, 0.06, 0.03))
+    out = agent._t_pick(k)
+    assert out["reason"] == "grasp_missed" and len(tries) == 3
+    assert all(np.linalg.norm(p[:2] - (0.37, 0.06)) < 0.01 for p in tries)  # never at the old place
+    assert agent.fast.calls == 3  # one fresh look before each try: the change, then each miss
+    assert said == ["它好像被挪了，我重新看一下"] * 3
+
+
+def test_pick_never_grasps_blind_when_the_moved_target_is_not_seen_again(make_agent, monkeypatch):
+    agent = make_agent(Script())
+    k, tries, said = _moved_charger(agent, monkeypatch, seen_at=None)
+    out = agent._t_pick(k)
+    assert out["ok"] is False and out["reason"] == "moved" and tries == [] and agent.fast.calls == 2

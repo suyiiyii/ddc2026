@@ -363,6 +363,7 @@ class CatalogFastPerception(GeometryFastPerception):
                 with self.world.changed:
                     for k, e in zip(self.ids, ents):
                         t = self.world.tracks[k]
+                        t.last_seen = taken  # seen in this frame, not when the model answered: a change since then is newer (Agent._stale)
                         if k in before:  # named once: the object keeps its name and entry
                             t.name, t.category, t.attributes = before[k]
                         else:
