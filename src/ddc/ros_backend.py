@@ -30,6 +30,7 @@ from .geometry import pose6_to_matrix
 from .interfaces import CameraIntrinsics, RGBDFrame
 from .real.arm import ArmError
 from .real.camera import depth_to_metres
+from .skills import Workspace, env_m
 
 log = logging.getLogger(__name__)
 
@@ -370,7 +371,7 @@ TABLE_Z = -0.008  # table height in the base frame (teammate's grasp_anything, 2
 # Top 0.55: after a power cycle the arm rested with the wrist camera at z 0.457 (12-06), above the old 0.40.
 DEFAULT_BOX = (np.array([0.05, -0.42, TABLE_Z - 0.003]), np.array([0.40, 0.42, 0.55]))
 BODY_MARGIN = 0.023  # m flange and wrist camera stay above the box floor (table + 2 cm with the default box)
-MAX_RADIUS = 0.50  # m from the base axis, every checked point
+MAX_RADIUS = env_m("DDC_MAX_RADIUS", 0.50, Workspace().r_max)  # m from the base axis, every checked point; never inside the reach
 FINGER_PAD = 0.01  # m: a fingertip's outer face beyond half the opening
 MARK = "ddc_ros_arm"  # header.frame_id of our /control/move_j messages: anything else is someone else's command
 # Other nodes publishing here are driving the arm: palm following, grasp_anything, a teleop...

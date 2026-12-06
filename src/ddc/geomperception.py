@@ -117,7 +117,7 @@ class GeometryFastPerception(YoloeFastPerception):
         xyz = base_xyz(frame, T)
         hmap = height(xyz, self.plane, line)
         with np.errstate(invalid="ignore"):
-            off = (xyz[..., 0] < self.ws.min_x - 0.1) | (np.hypot(xyz[..., 0], xyz[..., 1]) > self.ws.r_max + self.REACH_MARGIN_M)
+            off = (xyz[..., 0] < self.ws.min_x - 0.1) | (np.hypot(xyz[..., 0], xyz[..., 1]) > self.BENCH_R_M)
         hole = frame.depth_m <= 0
         unknown = hole | (np.isnan(hmap) & ~off)  # no reading, or the arm
         hmap[off] = np.nan  # off the bench

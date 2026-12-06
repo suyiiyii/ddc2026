@@ -442,7 +442,7 @@ class YoloeFastPerception(FastPerception):
     ARM_M = 0.05  # xy half-width of the arm (and of a gripper down at the table)
     BASE_TOP_M = 0.10  # height of the arm's base housing
     HELD_DROP_M = 0.06  # a held object's top hangs this far below the arm line at most
-    REACH_MARGIN_M = 0.2  # objects this far beyond the reach ring still count (to say "too far")
+    BENCH_R_M = 0.62  # objects out to here still count (to say "too far"): old r_max 0.42 + 0.2, the bench, not the reach
 
     def __init__(self, world: WorldModel, camera, detector, T_base_cam, arm, workspace, **kw):
         self.camera, self.detector, self.arm, self.ws = camera, detector, arm, workspace
@@ -470,7 +470,7 @@ class YoloeFastPerception(FastPerception):
     def keep(self, s: Segment) -> bool:
         p = s.located.position
         r = float(np.hypot(p[0], p[1]))
-        if p[2] < -0.01 or p[0] < self.ws.min_x - 0.1 or r > self.ws.r_max + self.REACH_MARGIN_M:
+        if p[2] < -0.01 or p[0] < self.ws.min_x - 0.1 or r > self.BENCH_R_M:
             return False  # floor, behind the arm, off the bench
         if r < self.BASE_M:
             return False  # the arm's base (and the arm folded over it in the park pose)

@@ -16,6 +16,7 @@ Real-backend settings come from the environment so the same command lines work o
     DDC_SPEED_PERCENT=30
     DDC_ROS_SPEED_SCALE=0.15 (ros: joint speed x 3 rad/s, at most 0.3)  DDC_ROS_GRIP_FORCE_MAX=1.5 (N)
     DDC_ROS_ZONE=calib/zone.json   (ros: the owner's palm-follow zone, used if the file exists)
+    DDC_REACH_M=0.42 DDC_TRANSIT_Z=0.14 (m: Workspace)  DDC_MAX_RADIUS=0.50 (ros: m, at least the reach)
 """
 
 from __future__ import annotations
@@ -187,7 +188,11 @@ def open_rig(backend: str, board: str | None = None, drawers: bool = False, scen
         return rig
 
     if backend in ("ros-readonly", "ros"):
-        from .ros_backend import ZONE_PATH, ReadOnlyArm, RosArm, RosArmState, RosCamera
+        from .ros_backend import MAX_RADIUS, ZONE_PATH, ReadOnlyArm, RosArm, RosArmState, RosCamera
+        from .skills import Workspace
+
+        ws = Workspace()
+        log.info("reach: DDC_REACH_M=%.3f DDC_TRANSIT_Z=%.3f DDC_MAX_RADIUS=%.3f", ws.r_max, ws.transit_z, MAX_RADIUS)
 
         if backend == "ros" and not confirm_motion:
             raise ValueError("backend 'ros' moves the real arm: confirm someone is at the e-stop (--i-am-at-estop)")

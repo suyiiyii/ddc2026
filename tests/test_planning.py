@@ -351,3 +351,45 @@ def test_into_refusals(feas):
     tray = tray[~((tray[:, 1] < -0.045) & (tray[:, 2] > 0.01))]  # no wall on -y: the floor runs to the edge
     tray = np.vstack([tray, np.column_stack([np.arange(0.25, 0.35, 0.003), np.full(34, -0.05), np.full(34, 0.005)])])
     assert into(tray, feas).reason == "not_open"
+
+
+def test_reach_env_parsed_and_validated(monkeypatch):
+    """DDC_REACH_M / DDC_TRANSIT_Z set Workspace (owner 12-06: widen the safe area); out of range is an error."""
+    ws = Workspace()
+    assert (ws.r_max, ws.transit_z) == (0.42, 0.14)
+    monkeypatch.setenv("DDC_REACH_M", "0.50")
+    monkeypatch.setenv("DDC_TRANSIT_Z", "0.10")
+    ws = Workspace()
+    assert (ws.r_max, ws.transit_z) == (0.50, 0.10)
+    for name, bad in (("DDC_REACH_M", "0.29"), ("DDC_REACH_M", "0.61"), ("DDC_TRANSIT_Z", "0.05"), ("DDC_TRANSIT_Z", "0.26")):
+        monkeypatch.setenv(name, bad)
+        with pytest.raises(ValueError, match=name):
+            Workspace()
+        monkeypatch.setenv(name, "0.50" if name == "DDC_REACH_M" else "0.10")
+
+
+def test_max_radius_env_must_not_be_inside_the_reach():
+    import os
+    import subprocess
+    import sys
+
+    def run(**env):
+        return subprocess.run([sys.executable, "-c", "from ddc import ros_backend as r; print(r.MAX_RADIUS)"],
+                              env={**os.environ, **env}, capture_output=True, text=True)
+
+    assert run().stdout.strip() == "0.5"
+    assert run(DDC_REACH_M="0.50", DDC_MAX_RADIUS="0.58").stdout.strip() == "0.58"
+    bad = run(DDC_REACH_M="0.50", DDC_MAX_RADIUS="0.45")
+    assert bad.returncode != 0 and "DDC_MAX_RADIUS" in bad.stderr
+
+
+def test_place_at_047_plans_with_the_board_reach(world, monkeypatch):
+    """The board's widened envelope (DDC_REACH_M=0.50, DDC_TRANSIT_Z=0.10): a spot at r 0.47 is placeable; the
+    default 0.42 ring refuses it."""
+    shape = box(0, 0, 0.06, 0.03)[:, :2]
+    spot = np.array([[0.47, 0.0]])
+    assert isinstance(plan_place(spot, 0.02, 0.0, shape, 0.0, 0.03, {}, Feasibility(world.arm.fk, Workspace())), Failure)
+    monkeypatch.setenv("DDC_REACH_M", "0.50")
+    monkeypatch.setenv("DDC_TRANSIT_Z", "0.10")
+    res = plan_place(spot, 0.02, 0.0, shape, 0.0, 0.03, {}, Feasibility(world.arm.fk, Workspace()))
+    assert isinstance(res, tuple) and np.allclose(res[0], (0.47, 0.0)), res

@@ -590,6 +590,20 @@ def test_point_while_holding_still_puts_it_down(world, make_agent):
     assert not agent.skills.holding and "放到你面前的桌上" in reply
 
 
+def test_user_zone_does_not_move_with_a_longer_reach(make_agent, monkeypatch):
+    """DDC_REACH_M widens the reach, not the table: "near me" and the 3x3 grid stay where r_max 0.42 put them."""
+    from ddc.skills import Workspace
+
+    agent = make_agent(Script())
+    before = agent._grid((0, 0), user=True), agent._grid((1, -1))
+    monkeypatch.setenv("DDC_REACH_M", "0.50")
+    agent.skills.ws = Workspace()
+    assert agent.skills.ws.r_max == 0.50
+    for a, b in zip(before, (agent._grid((0, 0), user=True), agent._grid((1, -1)))):
+        np.testing.assert_allclose(a, b)
+    np.testing.assert_allclose(agent._grid((0, 0)), [(0.15 + 0.42) / 2, 0.0])
+
+
 def test_full_user_zone_says_where_it_went_instead(make_agent):
     from ddc.perception import Located
     from ddc.world import Segment
