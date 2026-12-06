@@ -259,3 +259,36 @@ def test_no_audio_wins_over_the_asr_error(monkeypatch):
     time.sleep(0.2)
     with pytest.raises(RuntimeError, match="no audio .*DDC_AUDIO_IN"):
         ptt.finish()
+
+
+def test_hush_cuts_the_segment_being_heard_and_drops_the_rest(monkeypatch):
+    """12-06: replies ran long and nothing could stop them; the page's 别说了 cuts playback now, then a short
+    silence (the Jieli mic stays muted when playback stops on sound)."""
+    import subprocess as sp
+    import time as _t
+
+    from ddc import voice
+
+    def slow(text):
+        for _ in range(50):
+            _t.sleep(0.05)
+            yield bytes(3200)
+
+    monkeypatch.setattr(voice, "synthesize", slow)
+    monkeypatch.setattr(voice, "_player", None)  # an earlier test's player
+    ran = []
+    monkeypatch.setattr(voice, "player_command", lambda: ["sh", "-c", "cat >/dev/null"])
+    real_run = sp.run
+    monkeypatch.setattr(voice.subprocess, "run", lambda cmd, **kw: (ran.append(kw.get("input")), real_run(cmd, **kw))[1])
+    busy = []
+    s = voice.Speaker(on_busy=busy.append)
+    s.say("很长的一句")
+    s.say("后面还有一句")
+    deadline = _t.time() + 3
+    while (voice._player is None or not s._playing) and _t.time() < deadline:
+        _t.sleep(0.02)
+    assert s.hush()
+    deadline = _t.time() + 3
+    while busy[-1:] != [False] and _t.time() < deadline:
+        _t.sleep(0.02)
+    assert busy[-1:] == [False] and ran and set(ran[0]) == {0}  # idle, the second sentence never played; silence after the cut

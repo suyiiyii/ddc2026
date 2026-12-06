@@ -549,6 +549,8 @@ def make_handler(console: Console, token: str | None, backend: str = "sim"):
                     return self._json({"ok": True, "listen": console.listen(bool(body.get("on")))})
                 r = console.hear(str(body.get("text") or ""), str(body.get("who") or ""))
                 return self._json(r, 200 if r["ok"] or r.get("speaking") else 400)
+            if path == "/api/hush":
+                return self._json({"ok": True, "cut": bool(console.speaker and console.speaker.hush())})
             if path == "/api/tts":
                 n = int(self.headers.get("Content-Length") or 0)
                 console.tts = bool(json.loads(self.rfile.read(n) or b"{}").get("on"))
@@ -601,7 +603,7 @@ form{display:flex;gap:8px;margin-top:10px}input{flex:1;font:inherit;padding:8px 
 .banner.live{padding:12px 16px;font-size:22px;background:repeating-linear-gradient(135deg,#c0392b 0 24px,#a52a1f 24px 48px)}
 </style></head><body>
 <p class="banner {{BANNER_CLASS}}">{{BANNER}}</p>
-<header><h1>有求臂应 · 控制台</h1><span id="status">连接中…</span><span id="ronote" class="bad" hidden>只读：本页不能停机械臂，真机急停请用硬件急停按钮或队友控制端</span><span id="ntnote" class="bad" hidden></span><button id="resume">恢复</button><button id="ready">回到 READY</button><button id="estop">急停</button></header>
+<header><h1>有求臂应 · 控制台</h1><span id="status">连接中…</span><span id="ronote" class="bad" hidden>只读：本页不能停机械臂，真机急停请用硬件急停按钮或队友控制端</span><span id="ntnote" class="bad" hidden></span><button id="resume">恢复</button><button id="ready">回到 READY</button><button id="hush">别说了</button><button id="estop">急停</button></header>
 <main>
 <section class="card"><div class="cams"><div><p id="overhead-label">俯拍</p><img id="overhead" alt="俯拍画面"><div id="subs" aria-live="polite"></div></div><div><p>腕部</p><img id="wrist" alt="腕部画面"></div></div>
 <div class="det" hidden><p>世界模型（框上是编号和名字置信度，... = 命名中）</p><img id="detect" alt="识别结果"></div>
@@ -673,6 +675,7 @@ document.getElementById('listen').onchange=e=>fetch(q('/api/listen'),{method:'PO
 document.getElementById('tts').onchange=e=>fetch(q('/api/tts'),{method:'POST',headers:H,body:JSON.stringify({on:e.target.checked})});
 setInterval(async()=>{if(!pttP)return;try{const s=await (await fetch(q('/api/state'),{headers:H})).json();if(s.listening)heard.textContent='正在听：'+s.listening}catch(e){}},300);
 document.getElementById('estop').onclick=()=>fetch(q('/api/estop'),{method:'POST',headers:H});
+document.getElementById('hush').onclick=()=>fetch(q('/api/hush'),{method:'POST',headers:H});
 document.getElementById('resume').onclick=()=>fetch(q('/api/resume'),{method:'POST',headers:H});
 document.getElementById('ready').onclick=async()=>{const r=await (await fetch(q('/api/ready'),{method:'POST',headers:H})).json();if(!r.ok)line('bad',r.error||'没能回 READY')};
 </script></body></html>

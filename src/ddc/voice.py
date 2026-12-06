@@ -126,6 +126,9 @@ def player_command() -> list[str]:
     return ["aplay", "-q", *(["-D", dev] if dev else []), "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-t", "raw"]
 
 
+_player = None  # the player process of the segment being heard (Speaker.hush stops it)
+
+
 def play(pieces) -> None:
     """Pipe PCM pieces to the player as they come; the player starts with the first piece.
 
@@ -136,7 +139,8 @@ def play(pieces) -> None:
     try:
         for pcm in pieces:
             if p is None:
-                p = subprocess.Popen(player_command(), stdin=subprocess.PIPE)
+                global _player
+                p = _player = subprocess.Popen(player_command(), stdin=subprocess.PIPE)
             p.stdin.write(pcm)
     finally:
         if p is not None:
@@ -200,6 +204,19 @@ class Speaker:
         with self._cv:
             self._texts.clear()
             self._gen += 1
+
+    def hush(self) -> bool:
+        """Stop talking now (the page's 别说了): drop what is queued and cut the segment being heard. The Jieli
+        speakerphone keeps its mic muted when playback stops on sound (12-06), so a short silence follows the cut."""
+        self.clear()
+        global _player
+        p, _player = _player, None
+        if not self._playing or p is None or p.poll() is not None:
+            return False
+        p.kill()
+        with contextlib.suppress(Exception):
+            subprocess.run(player_command(), input=bytes(int(RATE * 0.06) * 2), timeout=5, check=False)
+        return True
 
     def _next(self) -> tuple[int, str]:
         with self._cv:
