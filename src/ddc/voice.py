@@ -272,8 +272,12 @@ class Mic:
         with self._lock:
             self._taps.remove(fn)
             if not self._taps and self._p is not None:
-                self._p.terminate()
-                self._p = None
+                p, self._p = self._p, None
+                p.terminate()
+                try:
+                    p.wait(timeout=1)  # the card is free when we return: a quick re-press must not hit EBUSY
+                except subprocess.TimeoutExpired:
+                    p.kill()
 
     def _spawn(self) -> None:
         self._recent.clear()
