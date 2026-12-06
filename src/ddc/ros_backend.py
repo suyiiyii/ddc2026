@@ -15,7 +15,9 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -505,6 +507,7 @@ class RosArm(ReadOnlyArm):
         self._refused: str | None = None
         self.detail = ""  # why the last command was refused, for logs
         self._taken = self._gate = False
+        self._child: subprocess.Popen | None = None  # lend(): the program the arm is lent to
         self._lock = threading.Lock()  # stop() vs a streaming publish
         self._ctrl_at = -np.inf  # last /control/joint_states (arm_controller) or foreign /control/move_j
         self._ros = ros or _SubscriberNode("ddc_ros_arm")
@@ -539,6 +542,8 @@ class RosArm(ReadOnlyArm):
         reports a fault; enable the drives (always: the driver drops commands while its own enable flag is
         false), open the control gate, send the measured joints 5 times (su-palm hold.py: leaving teach mode
         otherwise jumps to the last CAN target) and wait for ctrl_mode 1. Raises ``ArmError`` with the reason."""
+        if self._child is not None:
+            raise ArmBusy("arm lent to another program (lend)")
         if busy := self._graph_owners():
             raise ArmBusy("arm in use: " + "; ".join(busy))
         if time.monotonic() - self.state.joints_at > self.stale:
@@ -591,6 +596,8 @@ class RosArm(ReadOnlyArm):
         """(reason, detail) why no command may go out now, else None."""
         if self.halted:
             return "EMERGENCY_STOP", "stopped: resume() (take_over) first"
+        if self._child is not None:
+            return "ARM_LENT", "another program drives the arm (lend)"
         if not self._taken:
             return "NOT_TAKEN_OVER", "take_over() (console: 恢复) first"
         return self._abort(None)
@@ -797,11 +804,58 @@ class RosArm(ReadOnlyArm):
             last = w
         return self._refuse("TIMEOUT", f"gripper at {w:.4f} m, target {target:.4f} m after {timeout} s")
 
+    def lend(self, cmd: list[str], timeout: float, on_line=None, settle: float = 1.0, retake: float = 5.0) -> int | None:
+        """Lend the arm to another program that drives it itself (the teammate's task.sh): send nothing while
+        ``cmd`` runs (its output lines to ``on_line``), then wait ``settle`` s and ``take_over()`` again (retried
+        for ``retake`` s while its controller is still seen). Returns its exit code; None when it ran past
+        ``timeout`` and was killed. ``stop()`` kills it too (and then nothing is taken over: resume() is the
+        person's). A failed take-over after it leaves the arm NOT_TAKEN_OVER, why in ``detail``."""
+        with self._lock:
+            if self.halted:
+                raise ArmError("stopped: resume() (take_over) first")
+            self._taken = False
+            self._child = child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                                   errors="replace", start_new_session=True)
+        late = threading.Event()
+        timer = threading.Timer(timeout, lambda: (late.set(), _kill(child)))
+        timer.daemon = True
+        timer.start()
+        try:
+            for line in child.stdout:
+                if on_line:
+                    on_line(line.rstrip("\n"))
+            code = child.wait()
+        finally:
+            timer.cancel()
+            with self._lock:
+                self._child = None
+        if self.halted:
+            return None if late.is_set() else code
+        time.sleep(settle)  # its controller's last /control/joint_states must age past ``stale``
+        deadline = time.monotonic() + retake
+        while True:
+            try:
+                self.take_over()
+                break
+            except ArmBusy as e:
+                if time.monotonic() <= deadline:
+                    time.sleep(0.5)
+                    continue
+                self.detail = f"take-over after lend: {e}"
+            except ArmError as e:
+                self.detail = f"take-over after lend: {e}"
+            log.warning(self.detail)  # status() says NOT_TAKEN_OVER: the console's 恢复
+            break
+        return None if late.is_set() else code
+
     def stop(self) -> None:
         """Halt (any thread): no further point is streamed, the driver holds the current position
-        (its /emergency_stop), and moves are refused until resume() takes over again."""
+        (its /emergency_stop), and moves are refused until resume() takes over again. A program the arm
+        is lent to (``lend``) is killed too."""
         with self._lock:
             self.halted, self._taken = True, False
+            if self._child is not None:
+                _kill(self._child)
         try:
             self._ros.call(self._Empty, "/emergency_stop", self._Empty.Request(), 1.0)
         except Exception:  # the service did not answer: hold with our own command
@@ -824,3 +878,20 @@ class RosArm(ReadOnlyArm):
 
 class ArmBusy(ArmError):
     pass
+
+
+def _kill(child: subprocess.Popen, grace: float = 3.0) -> None:
+    """SIGINT to its process group (its ``finally`` releases arm_controller and closes the gate, or our take-over
+    would see the controller forever), SIGKILL after ``grace`` s; returns at once."""
+    def go():
+        for sig in (signal.SIGINT, signal.SIGKILL):
+            try:
+                os.killpg(child.pid, sig)
+            except ProcessLookupError:
+                return
+            try:
+                child.wait(grace)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+    threading.Thread(target=go, name="lend-kill", daemon=True).start()

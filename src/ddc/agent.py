@@ -23,7 +23,7 @@ import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 
-from . import kinematics, planning, poses, robot
+from . import kinematics, planning, poses, robot, teammate
 from .drawers import DrawerSkills
 from .manipulator import Manipulator
 from .perception import SCAN_QUERY, Detection
@@ -159,6 +159,8 @@ DRAWER_TOOLS = [
     ("close_drawer", "重放当前抽屉的关合示教。手里拿着东西时先递出去。完成轨迹不等于传感器确认位置。", {"drawer": "当前抽屉编号，如 r1c2"}),
 ]
 DRAWER_TOOL_NAMES = frozenset({"pick", "place", "recall"})
+REPLAY_DRAWER = frozenset({"open_drawer", "close_drawer"})  # hidden on the real arm: the teammate's put_into_drawer
+TEAMMATE_TOOLS = frozenset({"pick_into_box", "put_into_drawer"})  # teammate.tools(), real arm only
 # Read-only backend (the teammate's stack drives the arm): look, never move.
 READONLY_TOOL_NAMES = frozenset({"look", "recall", "view", "history"})
 READONLY = f"""
@@ -421,6 +423,11 @@ class Agent:
     def m(self) -> Manipulator:
         return self.manip or self.skills
 
+    @property
+    def _lendable(self) -> bool:
+        """The teammate's flows can run: the real arm (``RosArm.lend``), not read-only."""
+        return not self.readonly and hasattr(self.skills.arm, "lend")
+
     def handle(self, utterance: str) -> str:
         """Reply to speak; "" when overhearing and the utterance was not for us."""
         self._turn += 1
@@ -520,6 +527,9 @@ class Agent:
         if self.drawers:
             tools = [tool for tool in TOOLS if tool[0] in DRAWER_TOOL_NAMES] + DRAWER_TOOLS
             system += "\n- 当前是抽屉模式：先查清单，按请求开抽屉；取物时按开、取、递（place where=user）、关的顺序。不要把轨迹执行完说成实物已确认。"
+        if self._lendable:  # the real arm: the teammate's flows, and his drawer flow instead of our replayed ones
+            tools = [tool for tool in tools if tool[0] not in REPLAY_DRAWER] + teammate.tools()
+            system += teammate.PROMPT
         if self.readonly:
             tools = [tool for tool in tools if tool[0] in READONLY_TOOL_NAMES]
             system += READONLY
@@ -768,7 +778,11 @@ class Agent:
             return {"ok": False, "error": "只读模式：机械臂不能动"}
         if self.skills.arm.halted and name not in ("recall", "view", "history"):
             return {"ok": False, "error": "机械臂已急停，需要先恢复"}
-        if self.drawers:
+        if name in TEAMMATE_TOOLS and not self._lendable:
+            return {"ok": False, "error": "这个工具只在真机上可用"}
+        if name in REPLAY_DRAWER and self._lendable:
+            return {"ok": False, "error": "真机上用 put_into_drawer"}
+        if self.drawers and name not in TEAMMATE_TOOLS:
             if name not in DRAWER_TOOL_NAMES and all(name != tool[0] for tool in DRAWER_TOOLS):
                 return {"ok": False, "error": "抽屉模式只允许示教过的抽屉动作"}
             if self.drawers.faulted and name not in ("recall", "drawer_lookup"):
@@ -1452,6 +1466,43 @@ class Agent:
         ok, why = self.drawers.close(drawer or None)
         self._record(f"close_drawer:{target}", drawer, ok)
         return {"ok": True, "note": why or "关合轨迹完成；未读取抽屉位置"} if ok else {"ok": False, "error": why}
+
+    def _t_pick_into_box(self, object: str, box: str) -> dict:
+        return self._lend("pick_into_box", teammate.pick_cmd(object, box), teammate.pick_result, object, box)
+
+    def _t_put_into_drawer(self, object: str, drawer: str) -> dict:
+        return self._lend("put_into_drawer", teammate.put_cmd(object, drawer), teammate.put_result, object, drawer)
+
+    def _lend(self, name: str, cmd: list[str], judge, obj: str, where: str) -> dict:
+        """Run one of the teammate's flows with the arm lent to it (``RosArm.lend``), judge its result, then look again."""
+        if self.m.state()["holding"]:
+            return {"ok": False, "error": "手里还拿着东西，先用 place 放下再用这个工具"}
+        if (why := teammate.finger_mismatch()) is not None:
+            return {"ok": False, "error": why}
+        arm, since, t0 = self.skills.arm, time.time() - 1.0, time.monotonic()  # 1 s: file mtime vs clock granularity
+        tail: list[str] = []
+
+        def line(text: str) -> None:
+            log.info("%s| %s", name, text)  # run.log
+            tail[:] = (tail + [text])[-15:]
+
+        code = arm.lend(cmd, teammate.TIMEOUT_S, on_line=line)
+        dt = round(time.monotonic() - t0, 1)
+        self.runlog.event("lend", name=name, cmd=cmd, code=code, seconds=dt, tail=tail)
+        if arm.halted:
+            self._record(f"{name}:{where}", obj, False)
+            return {"ok": False, "error": "已急停，队友的流程已中止，需要先恢复", "stop": True}
+        result = judge(code, since)
+        if not result["ok"]:
+            result["log_tail"] = tail[-5:]
+        if (st := arm.status()["arm_status"]) == "NOT_TAKEN_OVER":
+            result["retake"] = f"流程结束后没能重新接管机械臂（{arm.detail}），需要按恢复"
+        self._record(f"{name}:{where}", obj, result["ok"])
+        if st != "NOT_TAKEN_OVER":  # things moved: look again; catalog mode: its background call on the new view
+            self._perceive(name, wait=False)
+        if hasattr(self.fast, "refresh") and not self.fast.refreshing and self.world.frame is not None:
+            self.fast.refresh(self.world.frame, self.world.frame_T)
+        return result
 
     def _t_recall(self, question: str, keywords: list[str] | None = None) -> dict:
         out: dict = {"ok": True, "robot_log": [e.describe() for e in self.log[-20:]], "slots": self._slots()}
