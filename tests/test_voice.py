@@ -28,6 +28,7 @@ def test_record_command_per_platform(monkeypatch):
 
 
 def test_missing_key_is_clear(monkeypatch):
+    monkeypatch.delenv("VOLCENGINE_TTS_API_KEY", raising=False)
     monkeypatch.delenv("DDC_TTS_API_KEY", raising=False)
     monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
     with pytest.raises(RuntimeError, match="DDC_TTS_API_KEY"):
@@ -292,3 +293,63 @@ def test_hush_cuts_the_segment_being_heard_and_drops_the_rest(monkeypatch):
     while busy[-1:] != [False] and _t.time() < deadline:
         _t.sleep(0.02)
     assert busy[-1:] == [False] and ran and set(ran[0]) == {0}  # idle, the second sentence never played; silence after the cut
+
+
+def _server_frame(mtype: int, event: int, payload: bytes, sid: str = "s") -> bytes:
+    import struct
+    return bytes([0x11, (mtype << 4) | 0x4, 0x10, 0]) + struct.pack(">iI", event, len(sid)) + sid.encode() + struct.pack(">I", len(payload)) + payload
+
+
+def test_volc_frames_round_trip():
+    f = voice._volc_frame(200, {"text": "你好"}, "abc")
+    assert f[:4] == bytes([0x11, 0x14, 0x10, 0]) and voice._volc_parse(f) == (1, 200, '{"text": "你好"}'.encode())
+    assert voice._volc_parse(_server_frame(0xB, 352, b"\x01\x02")) == (0xB, 352, b"\x01\x02")
+    import struct
+    assert voice._volc_parse(bytes([0x11, 0xF0, 0x10, 0]) + struct.pack(">II", 45000001, 3) + b"bad") == (0xF, 45000001, b"bad")
+
+
+class _FakeVolc:
+    """Answers StartConnection / StartSession, then two audio pieces and SessionFinished after FinishSession."""
+
+    def __init__(self, dead=False):
+        self.dead, self.sent, self.out, self.closed = dead, [], [], False
+
+    def send(self, b):
+        if self.dead:
+            raise ConnectionError("closed by peer")
+        ev = int.from_bytes(b[4:8], "big")
+        self.sent.append(ev)
+        self.out += {1: [_server_frame(9, 50, b"{}")], 100: [_server_frame(9, 150, b"{}")],
+                     102: [_server_frame(0xB, 352, b"ab"), _server_frame(0xB, 352, b"cd"), _server_frame(9, 152, b"{}")]}.get(ev, [])
+
+    def recv(self, timeout=None):
+        return self.out.pop(0)
+
+    def close(self):
+        self.closed = True
+
+
+def test_volc_keeps_one_connection_and_reconnects_once(monkeypatch):
+    monkeypatch.setenv("VOLCENGINE_TTS_API_KEY", "k")
+    monkeypatch.setenv("VOLCENGINE_TTS_SPEAKER_ID", "S_x")
+    conns = []
+
+    def connect():
+        ws = _FakeVolc()
+        ws.send(voice._volc_frame(1, {}))
+        ws.recv()
+        conns.append(ws)
+        return ws
+
+    monkeypatch.setattr(voice, "_volc_connect", connect)
+    monkeypatch.setattr(voice, "_volc_ws", None)
+    voice._cache.clear()
+    assert list(voice.synthesize("一")) == [b"ab", b"cd"]
+    assert list(voice.synthesize("二")) == [b"ab", b"cd"] and len(conns) == 1  # kept open: one connection, two sessions
+    assert conns[0].sent == [1, 100, 200, 102, 100, 200, 102]
+    conns[0].dead = True  # the server dropped the idle connection
+    assert list(voice.synthesize("三")) == [b"ab", b"cd"] and len(conns) == 2 and conns[0].closed
+    g = voice.synthesize("四")
+    assert next(g) == b"ab"
+    g.close()  # abandoned mid-session: its leftover frames must not reach the next session
+    assert conns[1].closed and voice._volc_ws is None

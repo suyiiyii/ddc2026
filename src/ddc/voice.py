@@ -6,6 +6,9 @@ player as it streams in (~0.8 s to the first sound); ``Speaker`` queues segments
 while one plays. ``Listener`` streams the mic continuously (the server splits sentences); push-to-talk is the
 fallback for a noisy hall: Enter to start, Enter to stop.
 
+With VOLCENGINE_TTS_API_KEY / _SPEAKER_ID / _RESOURCE_ID set, TTS is Doubao's bidirectional streaming TTS
+(the team's cloned voice) on one kept-open WebSocket instead.
+
 Env: DASHSCOPE_API_KEY (ASR), DDC_TTS_API_KEY (falls back to DASHSCOPE_API_KEY),
 DDC_AUDIO_IN / DDC_AUDIO_OUT (ALSA device, e.g. plughw:1,0 for the USB card; `arecord -l`).
 """
@@ -21,6 +24,7 @@ import os
 import platform
 import queue
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -92,10 +96,98 @@ def transcribe(pcm: bytes, rate: int = RATE) -> str:
 _cache: dict[str, bytes] = {}  # acks like "好，我找一下" repeat: synthesize once (the 32 newest)
 
 
+VOLC_URL = "wss://openspeech.bytedance.com/api/v3/tts/bidirection"
+_volc_lock = threading.Lock()
+_volc_ws = None  # one connection kept open (connect ~0.2 s); a session per text
+
+
+def _volc_frame(event: int, payload: dict, session: str | None = None) -> bytes:
+    """A v3 client frame: full request with an event number, JSON, no compression."""
+    body = json.dumps(payload, ensure_ascii=False).encode()
+    sid = b"" if session is None else struct.pack(">I", len(session)) + session.encode()
+    return bytes([0x11, 0x14, 0x10, 0x00]) + struct.pack(">i", event) + sid + struct.pack(">I", len(body)) + body
+
+
+def _volc_parse(b: bytes) -> tuple[int, int | None, bytes]:
+    """A server frame -> (message type, event, payload); type 0xF is an error (event = its code)."""
+    p, mtype = (b[0] & 0x0F) * 4, b[1] >> 4
+    if mtype == 0xF:
+        code, n = struct.unpack(">II", b[p:p + 8])
+        return mtype, code, b[p + 8:p + 8 + n]
+    event = None
+    if b[1] & 0x4:
+        event, n = struct.unpack(">iI", b[p:p + 8])
+        p += 8 + n  # skip the session / connection id
+    (n,) = struct.unpack(">I", b[p:p + 4])
+    return mtype, event, b[p + 4:p + 4 + n]
+
+
+def _volc_connect():
+    from websockets.sync.client import connect
+    ws = connect(VOLC_URL, max_size=None, compression=None, additional_headers={
+        "X-Api-Key": _key("VOLCENGINE_TTS_API_KEY"), "X-Api-Resource-Id": os.environ.get("VOLCENGINE_TTS_RESOURCE_ID", "seed-icl-2.0"),
+        "X-Api-Connect-Id": str(uuid.uuid4())})
+    ws.send(_volc_frame(1, {}))
+    t, ev, msg = _volc_parse(ws.recv(timeout=10))
+    if ev != 50:
+        ws.close()
+        raise RuntimeError(f"tts connection: {ev}: {msg.decode(errors='replace')}")
+    return ws
+
+
+def _volc_synthesize(text: str):
+    """Doubao bidirectional TTS (cloned voice): first audio ~0.3 s after the text on a warm connection."""
+    global _volc_ws
+    with _volc_lock:
+        params = {"speaker": _key("VOLCENGINE_TTS_SPEAKER_ID"), "audio_params": {"format": "pcm", "sample_rate": RATE}}
+        for attempt in (0, 1):
+            fresh, done, got = _volc_ws is None, False, False
+            try:
+                if fresh:
+                    _volc_ws = _volc_connect()
+                ws, sid = _volc_ws, uuid.uuid4().hex
+                ws.send(_volc_frame(100, {"user": {"uid": "ddc"}, "event": 100, "namespace": "BidirectionalTTS", "req_params": params}, sid))
+                t, ev, msg = _volc_parse(ws.recv(timeout=10))
+                if ev != 150:
+                    raise RuntimeError(f"tts session: {ev}: {msg.decode(errors='replace')}")
+                ws.send(_volc_frame(200, {"event": 200, "namespace": "BidirectionalTTS", "req_params": {**params, "text": text}}, sid))
+                ws.send(_volc_frame(102, {}, sid))
+                while True:
+                    t, ev, msg = _volc_parse(ws.recv(timeout=20))
+                    if t == 0xB and msg:
+                        got = True
+                        yield msg
+                    elif ev == 152:
+                        done = True
+                        return
+                    elif t == 0xF or ev in (151, 153):
+                        raise RuntimeError(f"tts: {ev}: {msg.decode(errors='replace')}")
+            except Exception as e:  # noqa: BLE001 - a stale kept-open connection: reconnect once
+                if fresh or got or attempt or isinstance(e, RuntimeError):
+                    raise
+                log.info("tts: kept-open connection failed (%s), reconnecting", e)
+            finally:
+                if not done and _volc_ws is not None:  # an abandoned or failed session leaves frames behind
+                    with contextlib.suppress(Exception):
+                        _volc_ws.close()
+                    _volc_ws = None
+
+
 def synthesize(text: str):
-    """Text -> 16 kHz s16le mono PCM pieces, yielded as the server streams them (SSE; the first ~0.7 s after the call)."""
+    """Text -> 16 kHz s16le mono PCM pieces, yielded as the server streams them: Doubao (VOLCENGINE_TTS_API_KEY set,
+    ~0.3 s to the first piece) or Bailian (SSE; ~0.4 s)."""
     if text in _cache:
         yield _cache[text]
+        return
+    if os.environ.get("VOLCENGINE_TTS_API_KEY"):
+        pieces = []
+        for pcm in _volc_synthesize(text):
+            pieces.append(pcm)
+            yield pcm
+        if pieces:
+            if len(_cache) >= 32:
+                del _cache[next(iter(_cache))]
+            _cache[text] = b"".join(pieces)
         return
     body = {"model": TTS_MODEL, "input": {"text": text, "voice": TTS_VOICE, "format": "pcm", "sample_rate": RATE}}
     req = urllib.request.Request(TTS_URL, data=json.dumps(body).encode(), headers={
