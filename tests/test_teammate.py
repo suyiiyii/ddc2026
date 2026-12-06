@@ -866,6 +866,56 @@ def test_xsl_table_flows_start_from_our_scan_pose_and_a_torque_trip_is_said_plai
     assert moves == ["scan"]
 
 
+def test_xsl_pick_and_put_aim_the_scan_pose_at_the_object(make_agent, fake, monkeypatch):
+    """Real arm 12-07 06:10 r1: 斜口钳 and 镊子 were cut by the left edge of the fixed scan view, bad grasps. With the last
+    look's position joint 1 faces the object (clamped) for our move, our frames and his flow (--scan-deg); else as before."""
+    agent = make_agent(Script(), xsl=True)
+    scan = np.radians([-1.4, 40, -46, 61.7, 0, 2.6])
+    monkeypatch.setattr(agent.skills, "poses", {**(agent.skills.poses or {}), "scan": scan}, raising=False)
+    agent.fast = SimpleNamespace()
+    objs = {"A": SimpleNamespace(id="A", position=np.array([0.30, 0.15, 0.02]), last_seen=time.time() - 5, source="catalog")}
+    names = {"斜口钳": ["A"]}
+    monkeypatch.setattr(agent, "_named", lambda q: names.get(q, []))
+    monkeypatch.setattr(agent.world, "get", objs.get)
+    q, cmds, moves, js, events = {"now": np.radians([0, 30, -30, 0, 0, 0])}, [], [], [], []
+    monkeypatch.setattr(agent.skills.arm, "joint_angles", lambda: q["now"], raising=False)
+    monkeypatch.setattr(agent.m, "move_to", lambda t: moves.append(t) or q.update(now=scan) or True)
+    monkeypatch.setattr(agent.skills.arm, "move_j", lambda j: js.append(np.degrees(j)) or q.update(now=j) or True)
+    monkeypatch.setattr(agent.skills.arm, "lend", lambda cmd, timeout, on_line=None: cmds.append(cmd) or 1, raising=False)
+    monkeypatch.setattr(agent.runlog, "event", lambda kind, **kw: events.append((kind, kw)))
+    monkeypatch.setattr(teammate, "prefetch", lambda q, rgb: None)
+    agent.run_tool("pick_into_box", {"object": " 斜口钳 ", "box": "工作区"})
+    az = np.degrees(np.arctan2(0.15, 0.30))  # 26.6
+    assert moves == ["scan"] and len(js) == 1 and js[0][0] == pytest.approx(az) and np.allclose(js[0][1:], np.degrees(scan[1:]))
+    assert cmds[-1][2] == "斜口钳" and cmds[-1][-1] == f"--scan-deg={az:.2f},40.00,-46.00,61.70,0.00,2.60"
+    aim = next(kw for k, kw in events if k == "aim")
+    assert aim["azimuth_deg"] == round(az, 1) and aim["source"] == "catalog" and aim["age_s"] >= 5
+    # _scan_frame takes the aimed pose: at it, a frame; the fixed scan pose is then not "there"
+    monkeypatch.setattr(agent.skills, "T_base_wrist", lambda: np.eye(4))
+    assert agent._scan_frame() is not None and np.allclose(agent._aimed, q["now"])
+    q["now"] = scan
+    assert agent._scan_frame() is None
+    agent._aimed = None
+    assert agent._scan_frame() is not None
+    # put_into_drawer: his --table-scan-deg; far to the side: clamped at 35 deg
+    objs["A"].position = np.array([0.10, -0.30, 0.02])
+    agent.run_tool("put_into_drawer", {"object": "斜口钳", "drawer": "右上"})
+    assert cmds[-1][-1].startswith("--table-scan-deg=-35.00,40.00,") and js[-1][0] == pytest.approx(-35)
+    # no position: a stale look (not this sentence), an unknown name, or two of them: the fixed pose, no flag
+    n = len(js)
+    objs["A"].last_seen = time.time() - 120
+    agent.run_tool("pick_into_box", {"object": "斜口钳", "box": "工作区"})
+    objs["A"].last_seen = time.time()
+    agent.run_tool("pick_into_box", {"object": "镊子", "box": "工作区"})
+    names["斜口钳"] = ["A", "A"]
+    agent.run_tool("pick_into_box", {"object": "斜口钳", "box": "工作区"})
+    assert len(js) == n and all(not c[-1].startswith("--") for c in cmds[-3:]) and moves[-1] == "scan" and agent._aimed is None
+    # the turn blocked (a stop word): the fixed pose, no flag
+    names["斜口钳"], agent._utterance = ["A"], "停"
+    agent.run_tool("pick_into_box", {"object": "斜口钳", "box": "工作区"})
+    assert len(js) == n and not cmds[-1][-1].startswith("--") and ("aim_skipped", {"name": "pick_into_box", "why": "停"}) in events
+
+
 def test_xsl_tonight_leaves_drawers_and_boxes_alone(make_agent, fake, monkeypatch):
     """主人 12-07 05:5x: no drawer or box tonight; only the work zone. DDC_XSL_NO_CONTAINERS=0 brings them back."""
     monkeypatch.setenv("DDC_XSL_NO_CONTAINERS", "1")
@@ -930,6 +980,12 @@ def test_board_ground_uses_the_prefetch_only_for_this_query_and_view(board, caps
     assert cg.prefetched(rgb, "焊锡丝") is None and "for '斜口钳'" in capsys.readouterr().out
     _prefetch_file(cg, rgb, age=31)
     assert cg.prefetched(rgb, "焊锡丝") is None and "31 s old" in capsys.readouterr().out
+    _prefetch_file(cg, rgb, boxes=[["斜口钳", [0, 169, 99, 333], 0.9]])  # real arm 12-07 06:1x: cut by the view edge
+    assert cg.prefetched(rgb, "焊锡丝") is None and "image border" in capsys.readouterr().out
+    _prefetch_file(cg, rgb, boxes=[["焊锡丝", [400, 200, 843, 260], 0.9]])
+    assert cg.prefetched(rgb, "焊锡丝") is None
+    _prefetch_file(cg, rgb, boxes=[["焊锡丝", [6, 6, 842, 524], 0.9]])  # 6 px in: kept
+    assert cg.prefetched(rgb, "焊锡丝") is not None
     _prefetch_file(cg, rgb, boxes=None)  # the call failed or no catalog item: his detector calls
     assert cg.prefetched(rgb, "焊锡丝") is None
     _prefetch_file(cg, rgb, error="OSError()")

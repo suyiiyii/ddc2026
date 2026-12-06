@@ -189,6 +189,10 @@ DRAWER_TOOLS = [
 ]
 DRAWER_TOOL_NAMES = frozenset({"pick", "place", "recall"})
 TABLE_FLOWS = frozenset({"pick_into_box", "put_into_drawer", "tidy_desk"})  # his flows that start at the table scan pose
+# Real arm 12-07 06:10 r1: 斜口钳 and 镊子 sat at the left edge of the fixed scan view, cut boxes, bad grasps. pick / put
+# turn joint 1 of the scan pose to face the object when the last look placed it: at most this far (the multi-view look turns 24)
+AIM_MAX_DEG = 35.0
+AIM_FRESH_S = 60.0  # a look older than this (and not this sentence's) does not aim
 TEAMMATE_TOOLS = frozenset({"pick_into_box", "put_into_drawer", "tidy_desk"})  # teammate.tools(), real arm only
 # On the real arm these names run the teammate's drawer flow / read his memory (teammate.tools()), not our replay
 TEAMMATE_DRAWER = frozenset({"open_drawer", "close_drawer", "drawer_lookup"})
@@ -472,6 +476,7 @@ class Agent:
     _utterance: str = ""  # the one being handled (a stop word in it: the arm never moves to look)
     _seen: str | None = None  # xsl: what this sentence's look saw since the last flow (None, "one", "full")
     _prefetch_child: object | None = None  # xsl: teammate.prefetch's process (the board's catalog call ahead of his detector)
+    _aimed: np.ndarray | None = None  # xsl: this flow's scan pose turned to the object (_aim), else None: the fixed one
     _look_due: bool = False  # scan mode, overhearing: the utterance's look waits until a tool shows it was for us
     runlog: RunLog = field(default_factory=RunLog)
     summary: dict = field(default_factory=dict)  # last handle(): RunLog timing summary
@@ -1818,21 +1823,56 @@ class Agent:
         return self._lend("tidy_desk", teammate.tidy_cmd(layout, max_items), lambda code, since: teammate.tidy_result(code, since, timeout=t),
                           "桌面", layout or "line", timeout=t)
 
+    def _aim(self, obj: str) -> np.ndarray | None:
+        """The scan pose with joint 1 at the azimuth of ``obj`` (atan2(y, x) of its base-frame position, within
+        ±AIM_MAX_DEG), when the last look (this sentence's, or under AIM_FRESH_S old) has exactly one object of that name
+        (or alias); else None: the fixed scan pose, as before."""
+        q0 = self.skills.poses.get(self.scan_pose or "scan")
+        if q0 is None or self.fast is None:
+            return None
+        now = time.time()
+        hits = [t for k in self._named(obj) if (t := self.world.get(k)) is not None and (self._seen or now - t.last_seen <= AIM_FRESH_S)]
+        if len(hits) != 1:
+            return None
+        t = hits[0]
+        az = float(np.clip(np.degrees(np.arctan2(t.position[1], t.position[0])), -AIM_MAX_DEG, AIM_MAX_DEG))
+        self.runlog.event("aim", object=obj, id=t.id, azimuth_deg=round(az, 1), source=t.source, this_sentence=bool(self._seen),
+                          age_s=round(now - t.last_seen, 1), position_m=[round(float(v), 3) for v in t.position])
+        q = np.array(q0, float)
+        q[0] = np.radians(az)
+        return q
+
     def _to_scan_first(self, name: str) -> dict | None:
         """12-07 05:36 / 04:00: his move from the drawer front pose (left by close_drawer) to the table scan pose tripped his
         joint2 22 Nm watchdog. Table flows start from our scan pose (his first move is then a no-op); we move at our
-        speed scale. None when there (within 3 deg) or moved; an error dict when the move failed."""
+        speed scale. Then, with ``_aimed``, joint 1 alone turns there (``arm.move_j``: its limits, speed scale, stop checks,
+        as the multi-view look's side moves); a turn that cannot happen drops the aim. None when there (within 3 deg) or
+        moved; an error dict when the move to the scan pose failed."""
         q0 = self.skills.poses.get(self.scan_pose or "scan")
         if q0 is None:
+            self._aimed = None
             return None
+        near = lambda q: np.max(np.abs(np.asarray(self.skills.arm.joint_angles()) - q)) <= np.radians(3.0)
         try:
-            if np.max(np.abs(np.asarray(self.skills.arm.joint_angles()) - q0)) <= np.radians(3.0):
+            if near(q0 if self._aimed is None else self._aimed):
                 return None
+            here = near(q0)
         except Exception:  # noqa: BLE001 - no joint reading: let his flow do its own move, as before
+            self._aimed = None
             return None
-        self.runlog.event("scan_first", name=name)
-        if not self.m.move_to(self.scan_pose or "scan"):
-            return {"ok": False, "error": "先回扫描位没成功，没有开始队友的流程"}
+        if not here:
+            self.runlog.event("scan_first", name=name)
+            if not self.m.move_to(self.scan_pose or "scan"):
+                self._aimed = None
+                return {"ok": False, "error": "先回扫描位没成功，没有开始队友的流程"}
+        if self._aimed is not None:
+            try:
+                why = self._scan_blocked() or (None if self.skills.arm.move_j(self._aimed) else "没能转过去")
+            except Exception as e:  # noqa: BLE001 - e.g. ArmError: the fixed scan pose, as before
+                why = f"{type(e).__name__}: {e}"
+            if why:
+                self.runlog.event("aim_skipped", name=name, why=why)
+                self._aimed = None
         return None
 
     def _lend(self, name: str, cmd: list[str], judge, obj: str, where: str, timeout: float = teammate.TIMEOUT_S) -> dict:
@@ -1841,8 +1881,11 @@ class Agent:
             return {"ok": False, "error": "手里还拿着东西，先用 place 放下再用这个工具"}
         if (why := teammate.finger_mismatch()) is not None:
             return {"ok": False, "error": why}
+        self._aimed = self._aim(cmd[2]) if self._xsl and name in ("pick_into_box", "put_into_drawer") else None
         if self._xsl and name in TABLE_FLOWS and (err := self._to_scan_first(name)):
             return err
+        if self._aimed is not None:  # his flow detects, closes up and returns at the same pose
+            cmd = [*cmd, teammate.scan_flag(name, self._aimed)]
         arm, since, t0 = self.skills.arm, time.time() - 1.0, time.monotonic()  # 1 s: file mtime vs clock granularity
         tail: list[str] = []
         said: list[str] = []  # every line: where the object was (放完复核)
@@ -1905,8 +1948,9 @@ class Agent:
             log.exception("catalog prefetch failed to start")
 
     def _scan_frame(self):
-        """(wrist RGBDFrame, T_base_cam) when the arm stands at the scan pose (his flows end there), else None."""
-        q0 = self.skills.poses.get(self.scan_pose or "scan")
+        """(wrist RGBDFrame, T_base_cam) when the arm stands at the scan pose, or this flow's aimed one (``_aimed``; his
+        flows end there), else None."""
+        q0 = self.skills.poses.get(self.scan_pose or "scan") if self._aimed is None else self._aimed
         if q0 is None or self.skills.wrist is None or self.skills.T_base_wrist is None:
             return None
         try:

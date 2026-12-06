@@ -9,6 +9,7 @@ the commands and judges the result. Design: ddc-ops records/2026-12-06-1805-agen
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -161,6 +162,13 @@ def put_cmd(obj: str, drawer: str) -> list[str]:
     rec = _state().get(drawer) or {}
     mem = rec.get("is_open") is False and bool(rec.get("p_handle_closed_m")) and bool(rec.get("pull_axis_xy"))
     return [str(ROOT / "drawer_pull/task.sh"), "put", obj, drawer, "--close", "--no-inspect"] + ["--use-memory"] * mem
+
+
+def scan_flag(name: str, q) -> str:
+    """His table scan pose as joint angles ``q`` (rad): rrt_grasp.py --scan-deg, put_in_drawer.py --table-scan-deg; his flow
+    looks, closes up and returns there. The '=' form: argparse takes a separate "-12.3,40,..." for a flag."""
+    deg = ",".join(f"{math.degrees(float(v)):.2f}" for v in q)
+    return f"--{'table-' if name == 'put_into_drawer' else ''}scan-deg={deg}"
 
 
 def pull_cmd(drawer: str) -> list[str]:

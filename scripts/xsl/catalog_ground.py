@@ -51,6 +51,7 @@ PREFETCH_AGE_S, PREFETCH_WAIT_S = 30.0, 6.0
 # moved 15-40 px or taken away 59-181 (pen, tape, pliers, card pasted on 05:47:36); the whole-frame mean misses those
 # (0.2-1.4 vs 0.8-2.0 unchanged).
 PREFETCH_MAX_DIFF = 30
+PREFETCH_EDGE_PX = 5  # a box this close to the image border is a miss
 
 
 def _items() -> list[dict] | None:
@@ -115,6 +116,10 @@ def prefetched(rgb: np.ndarray, query: str) -> list[Detection] | None:
         out = [Detection(str(label), tuple(int(v) for v in box), float(score), None) for label, box, score in boxes]
     except (TypeError, ValueError) as e:
         return _miss(query, f"bad boxes ({e!r})")
+    H, W = grey.shape
+    # real arm 12-07 06:1x: boxes cut by the view edge (斜口钳 x1=0, 镊子 x1=14) gave bad grasps; his own call decides
+    if cut := [d.bbox for d in out if min(d.bbox[0], d.bbox[1], W - d.bbox[2], H - d.bbox[3]) <= PREFETCH_EDGE_PX]:
+        return _miss(query, f"box at the image border {cut}")
     print(f"  [catalog] prefetch hit '{query}' ({age:.1f} s old, max diff {diff}) -> "
           f"{[(d.label, d.bbox) for d in out] or 'absent (not found)'}", flush=True)
     return out
