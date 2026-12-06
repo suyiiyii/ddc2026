@@ -610,7 +610,7 @@ main{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:14px;pad
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px}
 .cams{display:grid;grid-template-columns:2fr 1fr;gap:10px}.cams:has(>div[hidden]){grid-template-columns:1fr}.cams img{width:100%;border-radius:6px;background:#000;display:block}
 .cams p,.det p{margin:0 0 4px;font-size:13px;color:var(--mute)}.det{margin-top:10px}.det img{width:100%;border-radius:6px;display:block}
-#log{height:56vh;overflow-y:auto;font-size:14px}#log div{padding:5px 2px;border-bottom:1px dashed var(--line);overflow-wrap:anywhere}
+#log{flex:1;min-height:0;overflow-y:auto;font-size:14px}#log div{padding:5px 2px;border-bottom:1px dashed var(--line);overflow-wrap:anywhere}
 .user{font-weight:600}.reply{color:var(--accent)}.think{color:var(--mute);font-style:italic}.bad{color:var(--bad)}.okc{color:var(--ok)}
 form{display:flex;gap:8px;margin-top:10px}input{flex:1;font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);min-width:0}
 #send{background:var(--accent);color:#fff}#ptt{background:var(--ok);color:#fff;touch-action:none;user-select:none;-webkit-user-select:none}#ptt.on{background:var(--bad)}
@@ -619,6 +619,12 @@ form{display:flex;gap:8px;margin-top:10px}input{flex:1;font:inherit;padding:8px 
 #subs div{width:fit-content;max-width:100%;margin-top:4px;padding:2px 10px;border-radius:6px;background:rgba(0,0,0,.6)}#subs .who{opacity:.7;font-size:13px;margin-right:8px}#subs .woke{background:#2f6fd8;font-weight:700}
 .banner{margin:0;padding:6px 16px;text-align:center;font-weight:700;letter-spacing:2px;color:#fff}.banner.sim{background:#2f6fd8}.banner.real{background:#c0392b}
 .banner.live{padding:12px 16px;font-size:22px;background:repeating-linear-gradient(135deg,#c0392b 0 24px,#a52a1f 24px 48px)}
+/* one screen (12-07): the page fills the window, the left previews shrink to fit, only the log scrolls */
+@media (min-width:821px){body{height:100vh;height:100dvh;display:flex;flex-direction:column;overflow:hidden}
+main{flex:1;min-height:0;grid-template-rows:minmax(0,1fr)}main>.card{display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.cams{flex:1;min-height:0}.cams>div{display:flex;flex-direction:column;min-height:0}
+.cams img{flex:1;min-height:0;height:100%;object-fit:contain}.det img{max-height:28vh;object-fit:contain}
+#objs{flex:none;max-height:4.5em;overflow:hidden}}
 </style></head><body>
 <p class="banner {{BANNER_CLASS}}">{{BANNER}}</p>
 <header><h1>有求臂应 · 控制台</h1><span id="status">连接中…</span><span id="ronote" class="bad" hidden>只读：本页不能停机械臂，真机急停请用硬件急停按钮或队友控制端</span><span id="ntnote" class="bad" hidden></span><button id="resume">恢复</button><button id="ready">回到 READY</button><button id="hush">别说了</button><button id="estop">急停</button></header>
