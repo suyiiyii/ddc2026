@@ -671,3 +671,17 @@ def test_partials_from_another_mic_cut_our_speech_on_a_hush_word():
     assert req(base + "/api/partial", {"text": "小臂别说了"}) == {"ok": True, "hushed": True} and cut
     console.speaking = False
     assert req(base + "/api/partial", {"text": "别说了"}) == {"ok": True, "hushed": False}
+
+
+def test_depth_jpeg_colours_near_far_and_marks_missing_black():
+    """12-07: the page shows the wrist depth beside the colour frame."""
+    import cv2
+    import numpy as np
+
+    from ddc.console import depth_jpeg
+
+    d = np.zeros((40, 60), "float32")
+    d[:, 20:40], d[:, 40:] = 0.2, 0.7
+    img = cv2.imdecode(np.frombuffer(depth_jpeg(d), "uint8"), cv2.IMREAD_COLOR)
+    assert img.shape[:2] == (40, 60) and img[20, 5].max() < 30  # no reading: black
+    assert not np.array_equal(img[20, 30], img[20, 50])  # near and far differ

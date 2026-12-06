@@ -50,6 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import cv2
+import numpy as np
 
 from . import voice
 from .agent import STOP_WORDS, _env_engine, spoken
@@ -66,6 +67,15 @@ PRIME = object()  # inbox marker: the name heard mid-sentence; look at the table
 HUSH_WORDS = ("别说了", "等一下", "停")  # said over our speech (a separate mic, 12-07): stop talking at once
 WAKE_ACK = os.environ.get("DDC_WAKE_ACK", "嗯，")  # spoken the moment a woken sentence ends, while the model thinks ("" = off)
 BANNERS = {"sim": ("仿真 · MBA", "sim"), "ros-readonly": ("真机 · S100P · 只读", "real"), "real": ("真机 · S100P", "real live"), "ros": ("真机 · S100P · ROS 可动", "real live")}  # backend -> (text, css class)
+
+
+def depth_jpeg(depth_m, near: float = 0.15, far: float = 0.8) -> bytes:
+    """Depth (metres, 0 = no reading) as a colour JPEG: near warm, far cool, no reading black."""
+    d = np.nan_to_num(np.asarray(depth_m, dtype="float32"))
+    v = np.clip((far - d) / (far - near), 0, 1)
+    img = cv2.applyColorMap((v * 255).astype("uint8"), cv2.COLORMAP_TURBO)
+    img[d <= 0] = 0
+    return cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
 
 
 class Console:
@@ -121,9 +131,12 @@ class Console:
                 rgb = r.render()
             else:
                 try:
-                    rgb = cam.read().rgb
+                    frame = cam.read()
                 except TimeoutError:  # ROS camera restarting: keep the last frame, keep serving
                     continue
+                rgb = frame.rgb
+                if name == "wrist" and "depth" in self.views and getattr(frame, "depth_m", None) is not None:
+                    self.frames["depth"] = depth_jpeg(frame.depth_m)
             ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 70])
             if ok:
                 self.frames[name] = jpg.tobytes()
@@ -182,6 +195,8 @@ class Console:
     def run(self) -> None:
         self.agent = agent = self._build()
         self.views = {n for n in ("overhead", "wrist") if getattr(agent.skills, n) is not None}
+        if "wrist" in self.views and "wrist" not in self._preview:  # 12-07: the page shows the wrist depth beside the colour
+            self.views.add("depth")
         agent.on_think = lambda text: self.emit("think", text=text)
         agent.on_preface = self._preface
         sdk = _env_engine() == "sdk"  # that engine speaks every segment itself (on_speech_chunk), the reply included
@@ -609,7 +624,8 @@ main{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:14px;pad
 @media (max-width:820px){main{grid-template-columns:1fr}}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px}
 .cams{display:grid;grid-template-columns:2fr 1fr;gap:10px}.cams:has(>div[hidden]){grid-template-columns:1fr}.cams img{width:100%;border-radius:6px;background:#000;display:block}
-.cams p,.det p{margin:0 0 4px;font-size:13px;color:var(--mute)}.det{margin-top:10px}.det img{width:100%;border-radius:6px;display:block}
+.side{display:flex;flex-direction:column;gap:8px;min-height:0}.side>div{display:flex;flex-direction:column;min-height:0;flex:1}.side>div[hidden]{display:none}
+.cams p,.det p{margin:0 0 4px;font-size:13px;color:var(--mute)}.det{margin-top:10px}.det.off{display:none}.det img{width:100%;border-radius:6px;display:block}
 #log{flex:1;min-height:0;overflow-y:auto;font-size:14px}#log div{padding:5px 2px;border-bottom:1px dashed var(--line);overflow-wrap:anywhere}
 .user{font-weight:600}.reply{color:var(--accent)}.think{color:var(--mute);font-style:italic}.bad{color:var(--bad)}.okc{color:var(--ok)}
 form{display:flex;gap:8px;margin-top:10px}input{flex:1;font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);min-width:0}
@@ -629,7 +645,7 @@ main{flex:1;min-height:0;grid-template-rows:minmax(0,1fr)}main>.card{display:fle
 <p class="banner {{BANNER_CLASS}}">{{BANNER}}</p>
 <header><h1>有求臂应 · 控制台</h1><span id="status">连接中…</span><span id="ronote" class="bad" hidden>只读：本页不能停机械臂，真机急停请用硬件急停按钮或队友控制端</span><span id="ntnote" class="bad" hidden></span><button id="resume">恢复</button><button id="ready">回到 READY</button><button id="hush">别说了</button><button id="estop">急停</button></header>
 <main>
-<section class="card"><div class="cams"><div><p id="overhead-label">俯拍</p><img id="overhead" alt="俯拍画面"><div id="subs" aria-live="polite"></div></div><div><p>腕部</p><img id="wrist" alt="腕部画面"></div></div>
+<section class="card"><div class="cams"><div><p id="overhead-label">俯拍</p><img id="overhead" alt="俯拍画面"><div id="subs" aria-live="polite"></div></div><div class="side"><div id="wristbox"><p>腕部</p><img id="wrist" alt="腕部画面"></div><div id="depthbox" hidden><p>深度（近红远蓝，黑 = 没读数）</p><img id="depth" alt="深度画面"></div><div id="lookbox" hidden><p>上次 look 的识别</p><img id="look" alt="上次识别结果"></div></div></div>
 <div class="det" hidden><p>世界模型（框上是编号和名字置信度，... = 命名中）</p><img id="detect" alt="识别结果"></div>
 <div id="objs"></div></section>
 <section class="card"><div id="log" aria-live="polite"></div>
@@ -664,7 +680,10 @@ async function poll(){try{const ev=await (await fetch(q('/api/events?after='+aft
  document.getElementById('status').textContent=(s.readonly?'只读 · ':'')+(!s.ready?'启动中…':s.halted?'已急停':s.busy?'执行中…':'空闲'+(s.holding?' · 手里有东西':''))+(s.arm_status?' · 机械臂 '+s.arm_status:'');
  const nt={NOT_TAKEN_OVER:'机械臂未接管',NOT_CAN_CONTROL:'机械臂控制被切走了',NOT_ENABLED:'电机没使能'}[s.arm_status],nn=document.getElementById('ntnote');
  nn.hidden=!nt;nn.textContent=nt?nt+'，点「恢复」':'';document.getElementById('resume').classList.toggle('hot',!!nt);
- if(s.global_cam==='wrist'&&!s.readonly)document.getElementById('overhead-label').textContent='腕部相机（当全局相机用，每句话先到扫描位拍）';
+ const same=s.global_cam==='wrist';  // one camera: the side shows its depth and the last look instead of a second copy
+ if(same&&!s.readonly)document.getElementById('overhead-label').textContent='腕部相机（当全局相机用，每句话先到扫描位拍）';
+ document.getElementById('wristbox').hidden=same;document.getElementById('lookbox').hidden=!same;document.querySelector('.det').classList.toggle('off',same);
+ if(same&&!depthOn){depthOn=true;document.getElementById('depth').src=q('/api/stream/depth')}
  if(s.readonly){document.getElementById('overhead-label').textContent='腕部相机（实时，只读模式下当桌面相机用）';
   for(const id of ['estop','resume','ready'])document.getElementById(id).hidden=true;document.getElementById('ronote').hidden=false}
  if(s.tts!==null&&s.tts!==undefined){document.getElementById('ttsl').hidden=false;document.getElementById('tts').checked=s.tts}
@@ -672,9 +691,11 @@ async function poll(){try{const ev=await (await fetch(q('/api/events?after='+aft
  if(s.listen!==undefined&&document.activeElement.id!=='listen')document.getElementById('listen').checked=s.listen;
  if(s.listen)document.getElementById('status').textContent+=' · 旁听中';
  document.getElementById('objs').textContent=s.objects&&s.objects.length?'世界模型 v'+s.version+'：'+s.objects.map(o=>o.id+' '+o.name+' '+o.position_m.join(',')).join('　'):'';
- document.getElementById('detect').src=q('/api/frame/detect.jpg?'+Date.now());
+ const dj=q('/api/frame/detect.jpg?'+Date.now());document.getElementById('detect').src=dj;if(same)document.getElementById('look').src=dj;
 }catch(e){document.getElementById('status').textContent='连接断开'}}
-for(const n of ['overhead','wrist','detect']){const i=document.getElementById(n);i.onerror=()=>{i.parentElement.hidden=true};i.onload=()=>{i.parentElement.hidden=false}}
+let depthOn=false;
+for(const n of ['overhead','detect','depth']){const i=document.getElementById(n);i.onerror=()=>{i.parentElement.hidden=true};i.onload=()=>{i.parentElement.hidden=false}}
+{const l=document.getElementById('look');l.onerror=()=>{l.style.visibility='hidden'};l.onload=()=>{l.style.visibility=''}}
 setInterval(poll,700);poll();
 for(const n of ['overhead','wrist'])document.getElementById(n).src=q('/api/stream/'+n);  // MJPEG; the browser keeps the connection open
 document.getElementById('f').onsubmit=async ev=>{ev.preventDefault();const i=document.getElementById('t');const text=i.value.trim();if(!text)return;
