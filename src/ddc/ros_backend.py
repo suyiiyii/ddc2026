@@ -544,6 +544,27 @@ class RosArm(ReadOnlyArm):
             busy.append("someone else's command on /control/joint_states or /control/move_j (arm_controller, a teleop...)")
         return busy
 
+    def _release_arm_controller(self, why: str) -> bool:
+        """Deactivate ros2_control's ``arm_controller`` if it is active (a lent program killed mid-run could not release
+        it: 12-07 02:56 its context was gone, the controller kept streaming /control/joint_states and every take-over
+        was ARM_BUSY). Same as ``ros2 service call /controller_manager/switch_controller ... strictness: 1``.
+        True when it was active and is now deactivated; any failure is logged, never raised."""
+        try:
+            from controller_manager_msgs.srv import ListControllers, SwitchController
+
+            res = self._ros.call(ListControllers, "/controller_manager/list_controllers", ListControllers.Request(), 2.0)
+            if not any(c.name == "arm_controller" and c.state == "active" for c in res.controller):
+                return False
+            log.warning("%s: arm_controller still active, deactivating it", why)
+            res = self._ros.call(SwitchController, "/controller_manager/switch_controller",
+                                 SwitchController.Request(deactivate_controllers=["arm_controller"], strictness=1), 3.0)
+            if not res.ok:
+                log.warning("%s: switch_controller refused to deactivate arm_controller", why)
+            return bool(res.ok)
+        except Exception as e:  # noqa: BLE001 - no controller_manager (or its msgs): nothing to release
+            log.warning("%s: could not check arm_controller: %r", why, e)
+            return False
+
     def take_over(self, timeout: float = 3.0) -> None:
         """Explicit step, someone at the e-stop: refuse while someone else drives or drags the arm or it
         reports a fault; enable the drives (always: the driver drops commands while its own enable flag is
@@ -840,6 +861,8 @@ class RosArm(ReadOnlyArm):
             code = child.wait()
         finally:
             timer.cancel()
+            if child.poll() is not None:  # it is gone (normal, timeout, e-stop kill): it must not leave arm_controller active
+                self._release_arm_controller("lend")
             with self._lock:
                 self._child = None
         if self.halted:

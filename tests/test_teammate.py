@@ -107,8 +107,42 @@ def test_estop_kills_it_and_nothing_is_taken_over(fake):
     t0 = time.monotonic()
     code = arm.lend(teammate.pick_cmd("笔", "盒子"), 60, settle=0.01)
     assert time.monotonic() - t0 < 5 and code != 0
-    assert ros.calls[-1] == ("/emergency_stop", None) and arm.halted
+    assert ("/emergency_stop", None) in ros.calls and arm.halted
     assert arm.status()["arm_status"] == "EMERGENCY_STOP"
+
+
+@pytest.mark.parametrize("estop", [False, True])
+def test_lend_deactivates_arm_controller_its_program_left_active(fake, estop):
+    """12-07 02:56: SIGINT broke his release_arm_controller, arm_controller kept streaming and 恢复 failed ARM_BUSY."""
+    fake(sleep=30 if estop else 0)
+    arm, state, ros = make()
+    ros.arm_controller = True
+    done = threading.Event()
+
+    def stream():  # arm_controller's /control/joint_states while it is active
+        while not done.is_set():
+            if ros.arm_controller:
+                ros.subs["/control/joint_states"](teammate_msg())
+            time.sleep(0.02)
+
+    threading.Thread(target=stream, daemon=True).start()
+    if estop:
+        threading.Timer(0.3, arm.stop).start()
+    try:
+        arm.lend(teammate.pick_cmd("笔", "盒子"), 60, settle=0.01)
+    finally:
+        done.set()
+    assert ("/controller_manager/switch_controller", ["arm_controller"]) in ros.calls and ros.arm_controller is False
+    if estop:
+        time.sleep(arm.stale + 0.1)  # someone says 恢复 later: its last /control/joint_states has aged out
+        arm.take_over()  # the console's / the agent's 恢复 now works
+    assert arm.status()["arm_status"] == "NORMAL"
+
+
+def teammate_msg():
+    from .test_ros_arm import Msg
+
+    return Msg()
 
 
 # -- result verdicts -------------------------------------------------------------------------------

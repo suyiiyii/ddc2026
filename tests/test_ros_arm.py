@@ -30,7 +30,9 @@ class Srv:
 @pytest.fixture(autouse=True)
 def fake_ros_modules(monkeypatch):
     for name, attrs in {"sensor_msgs": {}, "sensor_msgs.msg": {"JointState": Msg, "Image": object, "CameraInfo": object},
-                        "std_srvs": {}, "std_srvs.srv": {"Empty": type("Empty", (Srv,), {}), "SetBool": type("SetBool", (Srv,), {})}}.items():
+                        "std_srvs": {}, "std_srvs.srv": {"Empty": type("Empty", (Srv,), {}), "SetBool": type("SetBool", (Srv,), {})},
+                        "controller_manager_msgs": {}, "controller_manager_msgs.srv": {
+                            "ListControllers": type("ListControllers", (Srv,), {}), "SwitchController": type("SwitchController", (Srv,), {})}}.items():
         mod = types.ModuleType(name)
         mod.__dict__.update(attrs)
         monkeypatch.setitem(sys.modules, name, mod)
@@ -75,6 +77,7 @@ class FakeRos:
         self.state, self.follow = state, follow
         self.sent, self.calls, self.publishers, self.subs = [], [], {}, {}
         self.streaming = False  # arm_controller publishing /control/joint_states
+        self.arm_controller = None  # None: no controller_manager; else whether arm_controller is active
         self.on_publish = None
         self.service_ok, self.closed = True, False
         self.times = []
@@ -104,6 +107,14 @@ class FakeRos:
             self.on_publish(len(self.sent))
 
     def call(self, srv_type, name, request, timeout=3.0):
+        if name.startswith("/controller_manager/"):
+            if self.arm_controller is None:
+                raise TimeoutError(f"service {name} not available")
+            self.calls.append((name, getattr(request, "deactivate_controllers", None)))
+            if name.endswith("/list_controllers"):
+                return NS(controller=[NS(name="arm_controller", state="active" if self.arm_controller else "inactive")])
+            self.arm_controller = self.streaming = False  # deactivated: stops publishing /control/joint_states
+            return NS(ok=True)
         self.calls.append((name, getattr(request, "data", None)))
         if not self.service_ok:
             raise TimeoutError(name)
