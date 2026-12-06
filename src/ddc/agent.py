@@ -131,6 +131,7 @@ USER_WORDS = ("user", "me", "我", "我的", "我这里", "我这边", "我面�
 # Why an L1 action failed: state()["arm_status"] (pyAgxArm names) in words the model can pass on.
 ARM_STATUS_ZH = {
     "EMERGENCY_STOP": "急停中",
+    "NOT_TAKEN_OVER": "机械臂还没接管，请先在控制台点「恢复」",
     "NO_SOLUTION": "够不着或这个朝向做不到",
     "SINGULARITY_POINT": "姿态接近奇异点，做不到",
     "TARGET_POS_EXCEEDS_LIMIT": "超出关节限位",

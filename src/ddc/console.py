@@ -424,7 +424,7 @@ PAGE = """<!doctype html>
 header{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--line)}
 h1{font-size:18px;margin:0;flex:1}#status{color:var(--mute);font-size:14px}
 button{font:inherit;border:0;border-radius:8px;padding:8px 14px;cursor:pointer}
-#estop{background:var(--bad);color:#fff;font-weight:700;padding:10px 22px}#resume{background:var(--line);color:var(--ink)}
+#estop{background:var(--bad);color:#fff;font-weight:700;padding:10px 22px}#resume{background:var(--line);color:var(--ink)}#resume.hot{background:var(--accent);color:#fff;font-weight:700;outline:3px solid var(--accent);outline-offset:2px}#ntnote{font-weight:700}
 main{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:14px;padding:14px 16px}
 @media (max-width:820px){main{grid-template-columns:1fr}}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px}
@@ -439,7 +439,7 @@ form{display:flex;gap:8px;margin-top:10px}input{flex:1;font:inherit;padding:8px 
 .banner.live{padding:12px 16px;font-size:22px;background:repeating-linear-gradient(135deg,#c0392b 0 24px,#a52a1f 24px 48px)}
 </style></head><body>
 <p class="banner {{BANNER_CLASS}}">{{BANNER}}</p>
-<header><h1>有求臂应 · 控制台</h1><span id="status">连接中…</span><span id="ronote" class="bad" hidden>只读：本页不能停机械臂，真机急停请用硬件急停按钮或队友控制端</span><button id="resume">恢复</button><button id="estop">急停</button></header>
+<header><h1>有求臂应 · 控制台</h1><span id="status">连接中…</span><span id="ronote" class="bad" hidden>只读：本页不能停机械臂，真机急停请用硬件急停按钮或队友控制端</span><span id="ntnote" class="bad" hidden>机械臂未接管，点「恢复」</span><button id="resume">恢复</button><button id="estop">急停</button></header>
 <main>
 <section class="card"><div class="cams"><div><p id="overhead-label">俯拍</p><img id="overhead" alt="俯拍画面"></div><div><p>腕部</p><img id="wrist" alt="腕部画面"></div></div>
 <div class="det" hidden><p>世界模型（框上是编号和名字置信度，... = 命名中）</p><img id="detect" alt="识别结果"></div>
@@ -468,6 +468,7 @@ async function poll(){try{const ev=await (await fetch(q('/api/events?after='+aft
  if(Array.isArray(ev))for(const e of ev){show(e);after=e.seq}
  const s=await (await fetch(q('/api/state'),{headers:H})).json();
  document.getElementById('status').textContent=(s.readonly?'只读 · ':'')+(!s.ready?'启动中…':s.halted?'已急停':s.busy?'执行中…':'空闲'+(s.holding?' · 手里有东西':''))+(s.arm_status?' · 机械臂 '+s.arm_status:'');
+ const nt=s.arm_status==='NOT_TAKEN_OVER';document.getElementById('ntnote').hidden=!nt;document.getElementById('resume').classList.toggle('hot',nt);
  if(s.global_cam==='wrist'&&!s.readonly)document.getElementById('overhead-label').textContent='腕部相机（当全局相机用，每句话先到扫描位拍）';
  if(s.readonly){document.getElementById('overhead-label').textContent='腕部相机（实时，只读模式下当桌面相机用）';
   for(const id of ['estop','resume'])document.getElementById(id).hidden=true;document.getElementById('ronote').hidden=false}

@@ -22,7 +22,7 @@ from collections import deque
 from pathlib import Path
 
 import numpy as np
-from scipy.spatial.transform import Rotation
+from scipy.spatial.transform import Rotation, Slerp
 
 from . import calib, kinematics, robot
 from .geometry import pose6_to_matrix
@@ -457,6 +457,8 @@ class RosArm(ReadOnlyArm):
     track_limit = 0.12  # rad between commanded and measured joints while streaming: blocked or collided
     gripper_tolerance = 0.004  # m
     stale = 0.5  # s without joint_states, or since someone else's command -> refuse
+    LINE_STEP_M, LINE_STEP_RAD = 0.03, 0.2  # move_l segment (a 10 cm line in one IK step was SEED_TOO_FAR, 12-06)
+    SEED_LIMIT = 0.5  # rad from the previous joints to a move_l segment's IK solution
 
     def __init__(self, state, ros=None, box=None, zone=ZONE_PATH, camera=None, speed_scale: float = 0.15,
                  grip_force=(0.5, 1.5), owners=process_owners, listen: float = 2.5):
@@ -553,6 +555,8 @@ class RosArm(ReadOnlyArm):
         st = self.state.status()
         if self.halted:
             st["arm_status"] = "EMERGENCY_STOP"
+        elif st["arm_status"] == "NORMAL" and not self._taken:  # whatever ctrl_mode someone else's script left
+            st["arm_status"] = "NOT_TAKEN_OVER"
         elif st["arm_status"] == "NORMAL" and self._refused:
             st["arm_status"] = self._refused
         return st
@@ -664,15 +668,30 @@ class RosArm(ReadOnlyArm):
         return self.move_j(q, timeout)
 
     def move_l(self, T_base_flange: np.ndarray, timeout: float = 10.0) -> bool:
-        """Joint-interpolated to the IK solution seeded only by the current joints (no branch jump):
-        refused if that solution is more than 0.5 rad from them."""
-        q0 = self.joint_angles()
-        q = kinematics.dls(fk, T_base_flange, q0)
-        if q is None:
-            return self._refuse("NO_SOLUTION", "no IK solution from the current joints")
-        if np.linalg.norm(q - q0) > 0.5:
-            return self._refuse("SEED_TOO_FAR", f"IK solution {np.linalg.norm(q - q0):.2f} rad from the current joints")
-        return self.move_j(q, timeout)
+        """Straight line in segments of at most ``LINE_STEP_M`` / ``LINE_STEP_RAD`` (position linear, rotation
+        slerped), each a ``move_j`` (safety region checked as always) to the IK solution seeded by the previous
+        segment's joints, refused if that is more than ``SEED_LIMIT`` from them (no branch jump). All segments are
+        solved before anything moves; one failing on the way stops there, the segment named in ``detail``."""
+        T1, q = np.asarray(T_base_flange, float), self.joint_angles()
+        T0 = fk(q)
+        turn = Rotation.from_matrix(T0[:3, :3].T @ T1[:3, :3]).magnitude()
+        n = max(1, math.ceil(np.linalg.norm(T1[:3, 3] - T0[:3, 3]) / self.LINE_STEP_M), math.ceil(turn / self.LINE_STEP_RAD))
+        rot = Slerp([0.0, 1.0], Rotation.from_matrix([T0[:3, :3], T1[:3, :3]]))
+        path = []
+        for i in range(1, n + 1):
+            T = np.eye(4)
+            T[:3, :3], T[:3, 3] = rot(i / n).as_matrix(), T0[:3, 3] + i / n * (T1[:3, 3] - T0[:3, 3])
+            qi = kinematics.dls(fk, T, q)
+            if qi is None:
+                return self._refuse("NO_SOLUTION", f"no IK solution for segment {i}/{n}")
+            if np.linalg.norm(qi - q) > self.SEED_LIMIT:
+                return self._refuse("SEED_TOO_FAR", f"segment {i}/{n}: IK solution {np.linalg.norm(qi - q):.2f} rad from the previous joints")
+            path.append(q := qi)
+        for i, qi in enumerate(path, 1):
+            if not self.move_j(qi, timeout):
+                self.detail = f"segment {i}/{n}: {self.detail}"
+                return False
+        return True
 
     def set_gripper(self, width_m: float, force: float = 1.0, timeout: float = 3.0) -> bool:
         """True once the fingers stop: at the target, or (closing) stalled on an object; the width they

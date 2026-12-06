@@ -140,6 +140,7 @@ def down(x, y, tip_z):
 def test_construction_touches_no_service_and_nothing_moves_before_take_over():
     arm, state, ros = make(take_over=False)
     assert ros.calls == [] and ros.sent == []
+    assert state.ctrl_mode == "1" and arm.status()["arm_status"] == "NOT_TAKEN_OVER"  # someone else's script left ctrl_mode 1
     assert arm.move_j(robot.READY_JOINTS + 0.05) is False and arm.set_gripper(0.02) is False
     assert arm.status()["arm_status"] == "NOT_TAKEN_OVER" and ros.sent == []
     arm.close()
@@ -367,14 +368,40 @@ def test_default_region_holds_the_usual_poses():
 
 # -- IK moves --------------------------------------------------------------------------------------
 
-def test_move_l_seeds_only_from_the_current_joints():
+def test_move_l_seeds_only_from_the_previous_joints():
     arm, state, ros = make()
     near = rb.fk(robot.READY_JOINTS + np.array([0.05, 0.05, -0.05, 0, 0, 0]))
     assert arm.move_l(near) is True
-    far = rb.fk(robot.READY_JOINTS + np.array([1.2, 0.0, 0.0, 0.0, 0.0, 0.0]))  # joint 1 swings 1.2 rad
+    arm.SEED_LIMIT = 0.01  # a segment whose IK solution jumps: refused before anything moves
     n = len(ros.sent)
-    assert arm.move_l(far) is False
-    assert arm.status()["arm_status"] == "SEED_TOO_FAR" and len(ros.sent) == n
+    assert arm.move_l(rb.fk(robot.READY_JOINTS)) is False
+    assert arm.status()["arm_status"] == "SEED_TOO_FAR" and "segment 1/" in arm.detail and len(ros.sent) == n
+
+
+def test_move_l_splits_a_long_line_and_checks_every_segment():
+    arm, state, ros = make()
+    calls, move_j, why = [], arm.move_j, arm._why_outside
+    arm.move_j = lambda q, timeout=10.0: calls.append("move_j") or move_j(q, timeout)
+    arm._why_outside = lambda q, w: calls.append("check") or why(q, w)
+    T = rb.fk(state.q)
+    T[0, 3] += 0.10  # 10 cm in one IK step was SEED_TOO_FAR on the S100P (12-06)
+    assert arm.move_l(T) is True
+    np.testing.assert_allclose(rb.fk(state.q)[:3, 3], T[:3, 3], atol=1e-3)
+    segments = "".join("|" if c == "move_j" else "c" for c in calls).split("|")[1:]
+    assert len(segments) == 4 and all(segments)  # 3 cm steps, each streamed path checked against the region
+
+
+def test_move_l_stops_at_the_segment_that_leaves_the_region():
+    lo, hi = rb.DEFAULT_BOX
+    start = rb.fk(robot.READY_JOINTS)
+    arm, state, ros = make(box=(lo, np.array([start[0, 3] + 0.11, hi[1], hi[2]])))  # open fingertips 5 cm ahead of the flange: ~6 cm to go
+    T = start.copy()
+    T[0, 3] += 0.10
+    assert arm.move_l(T) is False
+    assert arm.status()["arm_status"] == "OUTSIDE_SAFETY_BOX" and arm.detail.startswith("segment ")
+    k = int(arm.detail.split()[1].split("/")[0])
+    assert 1 < k <= 4  # the first segments went
+    np.testing.assert_allclose(rb.fk(state.q)[:3, 3], start[:3, 3] + [(k - 1) * 0.025, 0, 0], atol=1e-3)  # stopped where it got to
 
 
 def test_move_p_goes_through_ik_but_not_far():
