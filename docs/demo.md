@@ -63,6 +63,15 @@ python -m ddc.assistant --backend sim --scene tools --perception vlm --record re
 
 工具仍走 `Skills.pick` 的原有安全路径：从正上方夹短边，检测宽度超过 80 mm 直接拒绝；不为录像改工作区、宽度、速度或夹持判据。`scripts/tool_physics_check.py --json <path>` 可把视觉识别之外的几何／接触结果逐件导出。
 
+### 旁听 + 唤醒词「小B」（控制台）
+
+控制台勾「旁听」（或启动时 `DDC_LISTEN=on`）后一直收音，每句定稿进对话缓冲（最近 3 分钟 / 40 句），页面左下滚动显示字幕，叫到「小B」的句子高亮。只有叫到「小B」（ASR 常写成 小毕、小B、小臂，表在 `voice.WAKE_WORDS`）才开一轮，带上上一轮之后的对话；Agent 正在做时再叫一次就插话（`DDC_AGENT_ENGINE=sdk`：当前一步做完按新意思继续）。含「停」照旧急停。录屏不想现场说话时用台本：
+
+```bash
+DDC_AGENT_ENGINE=sdk python -m ddc.console --backend sim --scene real --port 8098
+python -m ddc.script docs/demo-script-solder.txt --url http://127.0.0.1:8098   # 焊板子 -> 改主意理线；POST /api/hear 同一路
+```
+
 ## 2. 每一步失败后的降级
 
 | 故障 | 现象 | 降级（按顺序试） |
@@ -114,6 +123,7 @@ python -m ddc.assistant --backend sim --scene tools --perception vlm --record re
 | `DDC_CAN_CHANNEL`、`DDC_FIRMWARE`、`DDC_SPEED_PERCENT` | 机械臂 | `can0`、`auto`、`30` |
 | `DDC_OVERHEAD_SERIAL`、`DDC_WRIST_SERIAL`、`DDC_OVERHEAD_MODE`、`DDC_WRIST_MODE` | 相机 | 不设序列号时按枚举顺序；模式 `1280x720@30`、`1280x800@30` |
 | `DDC_AUDIO_IN`、`DDC_AUDIO_OUT` | ALSA 录音、放音设备 | 系统默认设备 |
+| `DDC_LISTEN` | 控制台启动即开旁听（页面也能开关） | `off` |
 
 ## 5. 现场之前已验证的内容
 

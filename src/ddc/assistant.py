@@ -37,7 +37,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import poses
+from . import poses, voice
 from .agent import LLM, STOP_WORDS, Agent, spoken
 from .backend import open_rig
 from .drawers import ROUTINES_PATH, TAUGHT_ROUTINES_PATH, DrawerBox, DrawerSkills, Inventory, load_routines
@@ -51,8 +51,6 @@ OVERVIEWS = ["wrist", "overhead"]
 
 
 RESUME_WORDS = ("恢复", "继续")
-# shortcut: ASR hears "小臂" as these homophones (seen live: 小B); add a DashScope hotword list if it drifts
-WAKE_ALIASES = {"小臂": ("小臂", "小B", "小b", "小比", "小碧", "小必", "小贝", "小背")}
 MAX_AGE = 10.0  # s: a sentence that waited longer (the arm was busy) is stale, drop it
 
 
@@ -141,7 +139,7 @@ def listen_loop(listener, wake: str | None):
             log.info("太久之前的话，忽略: %s", text)
         elif len(text) < 2:
             continue  # "嗯", "啊"
-        elif wake and not any(w in text for w in (*WAKE_ALIASES.get(wake, (wake,)), *RESUME_WORDS)):
+        elif wake and not (voice.woke(text) if wake == "小臂" else wake in text) and not any(w in text for w in RESUME_WORDS):
             log.info("没叫“%s”，忽略: %s", wake, text)
         else:
             yield text

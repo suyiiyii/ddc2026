@@ -34,7 +34,15 @@ TTS_MODEL = "qwen-audio-3.1-tts-flash"
 TTS_URL = "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer"
 TTS_VOICE = os.environ.get("DDC_TTS_VOICE", "longanhuan_v3.1")
 RATE = 16000
+# What the ASR makes of "小臂" / "小 B" (seen live: 小B; matched after dropping spaces and lowercasing): the one table
+WAKE_WORDS = ("小臂", "小b", "小比", "小碧", "小必", "小贝", "小背", "小笔", "小毕", "晓b")
 log = logging.getLogger(__name__)
+
+
+def woke(text: str) -> bool:
+    """The sentence calls the arm by name."""
+    t = "".join(text.split()).lower()
+    return any(w in t for w in WAKE_WORDS)
 
 
 def _key(*names: str) -> str:
@@ -301,15 +309,20 @@ def listen_push_to_talk() -> str:
 class Listener:
     """Continuous mic -> streaming ASR, reconnecting on errors.
 
-    Finished sentences go to ``sentences`` as (monotonic time, text); ``on_partial(text)`` sees every
-    interim result too, so a shouted "停" acts before the sentence ends. While ``muted`` is set (we
-    are speaking) silence is streamed instead, so our own voice never becomes a command.
+    Finished sentences go to ``on_sentence(text)``, by default to ``sentences`` as (monotonic time, text);
+    ``on_partial(text)`` sees every interim result too, so a shouted "停" acts before the sentence ends. While
+    ``muted`` is set (we are speaking) silence is streamed instead, so our own voice never becomes a command.
+    With ``mic`` (a ``Mic``) it taps that recorder instead of starting its own, and shares its ``muted``.
     """
 
-    def __init__(self, on_partial=None, rate: int = RATE):
+    on_sentence = None
+
+    def __init__(self, on_partial=None, rate: int = RATE, mic: Mic | None = None, on_sentence=None):
         self.sentences: queue.Queue = queue.Queue()
         self.on_partial = on_partial
-        self.muted = threading.Event()
+        self.on_sentence = on_sentence
+        self.mic = mic
+        self.muted = mic.muted if mic else threading.Event()
         self.rate = rate
         self._closed = threading.Event()
         threading.Thread(target=self._run, daemon=True).start()
@@ -327,13 +340,28 @@ class Listener:
 
     def _session(self) -> None:
         cmd = record_command()
-        mic = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        ws, task = _asr_session(self.rate)
+        if self.mic is None:
+            rec = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            read, stop = (lambda: rec.stdout.read(3200)), rec.terminate
+        else:
+            chunks: queue.Queue = queue.Queue()
+            feed = chunks.put
+            self.mic.tap(feed)
+            read = chunks.get
+
+            def stop():
+                self.mic.untap(feed)
+                chunks.put(b"")  # ends the pump
+        try:
+            ws, task = _asr_session(self.rate)
+        except BaseException:
+            stop()
+            raise
         got_audio = threading.Event()
 
         def pump():
             try:
-                while not self._closed.is_set() and (chunk := mic.stdout.read(3200)):
+                while not self._closed.is_set() and (chunk := read()):
                     got_audio.set()
                     ws.send(bytes(len(chunk)) if self.muted.is_set() else chunk)
             finally:
@@ -345,7 +373,7 @@ class Listener:
             for raw in ws:
                 self.on_message(json.loads(raw))
         finally:
-            mic.terminate()
+            stop()
             th.join(timeout=2)
         if not got_audio.is_set():
             raise RuntimeError(f"no audio from {cmd[0]}: microphone present and permitted? DDC_AUDIO_IN? (`arecord -l`)")
@@ -361,7 +389,7 @@ class Listener:
         if self.on_partial:
             self.on_partial(text)
         if s.get("sentence_end"):
-            self.sentences.put((time.monotonic(), text))
+            self.on_sentence(text) if self.on_sentence else self.sentences.put((time.monotonic(), text))
 
 
 class Mic:

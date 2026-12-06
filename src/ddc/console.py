@@ -26,11 +26,18 @@ the speaker as it is synthesised; a new utterance or the e-stop drops the segmen
 silence while we speak. With
 ALLDAYREC_UPLOAD_URL and ALLDAYREC_UPLOAD_TOKEN set, the mic stays on and everything it hears (push-to-talk
 included, with ~0.3 s before the press) goes up to alldayrec as device DDC-S100P.
+
+Listening (旁听; page toggle, DDC_LISTEN=on to start with it on): the mic streams to the ASR all the time and every
+finished sentence joins a buffer of the table's conversation (HEAR_S / HEAR_N). Only a sentence that calls the arm
+(voice.woke: "小B", "小臂", ...) does anything: idle, it starts a round with the conversation since the last round;
+busy, it and the new lines join the running one (SDK engine; native: queued after it). A stop word e-stops as
+always. ``POST /api/hear {"text", "who"}`` (and ``python -m ddc.script``) feeds a sentence down the same path.
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import hmac
 import json
 import logging
@@ -52,6 +59,8 @@ FRAME_PERIOD = 1 / float(os.environ.get("DDC_CONSOLE_FPS", "10"))  # preview ref
 IDLE_S = float(os.environ.get("DDC_CONSOLE_IDLE_S", "10"))  # stop previews / unsubscribe pausable (ROS) cameras after this long with no viewer and no utterance
 IDLE_FAST_S = float(os.environ.get("DDC_CONSOLE_IDLE_FAST_S", "5"))  # idle: fast layer at most this often (utterances still step it at once)
 MAX_PTT_S = 30.0  # a press longer than this lost its release (tab closed, network gone): end it, do not act on it
+HEAR_S, HEAR_N = 180.0, 40  # listening: the conversation a woken round gets, at most this old / this many sentences
+HEARD_HEAD = "以下是刚才桌边的对话，最后一句叫了你："
 BANNERS = {"sim": ("仿真 · MBA", "sim"), "ros-readonly": ("真机 · S100P · 只读", "real"), "real": ("真机 · S100P", "real live"), "ros": ("真机 · S100P · ROS 可动", "real live")}  # backend -> (text, css class)
 
 
@@ -64,6 +73,9 @@ class Console:
         self.tts = tts  # page toggle
         self.speaking = False
         self.ptt: voice.PushToTalk | None = None  # the press in progress
+        self.listener: voice.Listener | None = None  # listening (旁听) on
+        self.heard: collections.deque = collections.deque(maxlen=HEAR_N)  # [time, who, text, handed to the agent]
+        self._hear_lock = threading.Lock()
         self._ptt_lock = threading.Lock()
         self.inbox: queue.Queue[str] = queue.Queue()
         self.events: list[dict] = []
@@ -273,6 +285,44 @@ class Console:
         if self.busy and self.agent is not None and not self.agent.skills.arm.halted and any(w in text for w in STOP_WORDS):
             self.estop()
 
+    def hear(self, text: str, who: str = "") -> dict:
+        """A sentence heard at the table (the listener's, or /api/hear's): into the buffer; a stop word e-stops; one that
+        calls the arm hands it the conversation since its last round (new round when idle, else joins the running one)."""
+        text = text.strip()
+        if not text:
+            return {"ok": False, "error": "empty"}
+        if self.speaking:  # our own voice (the mic hears silence then); a script line waits and retries
+            return {"ok": False, "speaking": True, "error": "正在播报"}
+        stop = any(w in text for w in STOP_WORDS)
+        if stop:
+            self._heard(text)
+        woke = voice.woke(text) and not stop
+        now = time.time()
+        with self._hear_lock:
+            self.heard.append([now, who, text, False])
+            self.emit("heard", text=text, who=who, woke=woke)
+            if not woke:
+                return {"ok": True, "woke": False}
+            lines = [h for h in self.heard if not h[3] and now - h[0] <= HEAR_S]
+            for h in lines:
+                h[3] = True
+        convo = "\n".join(time.strftime("%H:%M:%S", time.localtime(t)) + f" {w or '有人'}：{x}" for t, w, x, _ in lines)
+        if self.busy or not self.inbox.empty():
+            if self.interject("这段时间桌边又说了这些，最后一句叫了你：\n" + convo):
+                return {"ok": True, "woke": True, "joined": True}
+        self.inbox.put(HEARD_HEAD + "\n" + convo)  # native engine busy: the next round
+        return {"ok": True, "woke": True}
+
+    def listen(self, on: bool) -> bool:
+        """旁听 on / off: the mic (shared with push-to-talk) streams to the ASR, every sentence to ``hear``."""
+        with self._hear_lock:
+            if on and self.listener is None:
+                self.listener = voice.Listener(on_partial=self._heard, mic=self.mic, on_sentence=self.hear)
+            elif not on and self.listener is not None:
+                self.listener.close()
+                self.listener = None
+        return self.listener is not None
+
     def ptt_start(self) -> str | None:
         """Start recording; returns an error message, or None."""
         with self._ptt_lock:
@@ -352,7 +402,8 @@ class Console:
         return {"ready": True, "readonly": bool(getattr(a, "readonly", False)), "busy": self.busy, "halted": bool(a.skills.arm.halted),
                 "arm_status": a.skills.arm.status()["arm_status"], "holding": w.held is not None, "objects": objects, "version": w.version,
                 "cameras_paused": self._paused, "global_cam": getattr(a.skills.overhead, "name", "overhead"),
-                "tts": self.tts if self.speaker else None, "speaking": self.speaking, "listening": ptt.partial if (ptt := self.ptt) else None}
+                "tts": self.tts if self.speaker else None, "speaking": self.speaking, "listening": ptt.partial if (ptt := self.ptt) else None,
+                "listen": self.listener is not None}
 
     def events_after(self, after: int) -> list[dict]:
         with self._lock:
@@ -456,6 +507,13 @@ def make_handler(console: Console, token: str | None, backend: str = "sim"):
                 return self._json({"ok": not err, **({"error": err} if err else {})}, 409 if err else 200)
             if path == "/api/ptt/stop":
                 return self._json(console.ptt_stop())
+            if path in ("/api/hear", "/api/listen"):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n) or b"{}")
+                if path == "/api/listen":
+                    return self._json({"ok": True, "listen": console.listen(bool(body.get("on")))})
+                r = console.hear(str(body.get("text") or ""), str(body.get("who") or ""))
+                return self._json(r, 200 if r["ok"] or r.get("speaking") else 400)
             if path == "/api/tts":
                 n = int(self.headers.get("Content-Length") or 0)
                 console.tts = bool(json.loads(self.rfile.read(n) or b"{}").get("on"))
@@ -502,6 +560,7 @@ main{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:14px;pad
 form{display:flex;gap:8px;margin-top:10px}input{flex:1;font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);min-width:0}
 #send{background:var(--accent);color:#fff}#ptt{background:var(--ok);color:#fff;touch-action:none;user-select:none;-webkit-user-select:none}#ptt.on{background:var(--bad)}
 #voice{display:flex;gap:10px;align-items:center;margin-top:8px;font-size:13px;color:var(--mute)}#heard{flex:1;min-width:0;overflow-wrap:anywhere}#objs{font-size:13px;color:var(--mute);margin-top:8px}
+#log div{white-space:pre-wrap}#subs{margin-top:10px;font-size:17px;line-height:1.6}#subs:empty{display:none}#subs div{padding:2px 6px;border-radius:6px}#subs .who{color:var(--mute);font-size:13px;margin-right:6px}#subs .woke{background:var(--accent);color:#fff;font-weight:700}#subs .woke .who{color:#fff}
 .banner{margin:0;padding:6px 16px;text-align:center;font-weight:700;letter-spacing:2px;color:#fff}.banner.sim{background:#2f6fd8}.banner.real{background:#c0392b}
 .banner.live{padding:12px 16px;font-size:22px;background:repeating-linear-gradient(135deg,#c0392b 0 24px,#a52a1f 24px 48px)}
 </style></head><body>
@@ -510,10 +569,10 @@ form{display:flex;gap:8px;margin-top:10px}input{flex:1;font:inherit;padding:8px 
 <main>
 <section class="card"><div class="cams"><div><p id="overhead-label">俯拍</p><img id="overhead" alt="俯拍画面"></div><div><p>腕部</p><img id="wrist" alt="腕部画面"></div></div>
 <div class="det" hidden><p>世界模型（框上是编号和名字置信度，... = 命名中）</p><img id="detect" alt="识别结果"></div>
-<div id="objs"></div></section>
+<div id="objs"></div><div id="subs" aria-live="polite"></div></section>
 <section class="card"><div id="log" aria-live="polite"></div>
 <form id="f"><input id="t" placeholder="对机械臂说点什么，例如：桌上有什么？把红色方块递给我" autocomplete="off"><button id="send">发送</button><button type="button" id="ptt" title="按住说话，松开发送（也可按住空格键）。动作中说“停”会急停，但这只是补充，急停请用急停按钮或硬件急停">按住说话</button></form>
-<div id="voice"><span id="heard">按住按钮或空格键说话，录音用控制台所在机器的麦克风</span><label id="ttsl" hidden><input type="checkbox" id="tts"> 朗读回复</label></div></section>
+<div id="voice"><span id="heard">按住按钮或空格键说话，录音用控制台所在机器的麦克风</span><label title="一直听桌边的对话，说到“小B”才动手，带上最近的对话"><input type="checkbox" id="listen"> 旁听</label><label id="ttsl" hidden><input type="checkbox" id="tts"> 朗读回复</label></div></section>
 </main>
 <script>
 const token=new URLSearchParams(location.search).get('token')||'';
@@ -522,8 +581,12 @@ const q=s=>token?s+(s.includes('?')?'&':'?')+'token='+encodeURIComponent(token):
 let after=-1;const log=document.getElementById('log');
 function line(cls,text){const d=document.createElement('div');d.className=cls;d.textContent=text;log.appendChild(d);log.scrollTop=log.scrollHeight}
 const fmt=o=>JSON.stringify(o);
+const subs=document.getElementById('subs');
+function sub(e,t){const d=document.createElement('div');d.className=e.woke?'woke':'';const w=document.createElement('span');w.className='who';w.textContent=t+' '+(e.who||'');
+ d.append(w,e.text);subs.appendChild(d);while(subs.children.length>8)subs.firstChild.remove()}
 function show(e){const t=new Date(e.t*1000).toLocaleTimeString();
- if(e.kind==='user')line('user',t+' 你：'+e.text);
+ if(e.kind==='heard')sub(e,t);
+ else if(e.kind==='user')line('user',t+' 你：'+e.text);
  else if(e.kind==='think')line('think','想法：'+e.text);
  else if(e.kind==='tool_start')line('','→ 调用 '+e.name+' '+fmt(e.args));
  else if(e.kind==='tool')line(e.result&&e.result.ok?'okc':'bad','← '+e.name+' '+fmt(e.result));
@@ -544,6 +607,8 @@ async function poll(){try{const ev=await (await fetch(q('/api/events?after='+aft
   for(const id of ['estop','resume','ready'])document.getElementById(id).hidden=true;document.getElementById('ronote').hidden=false}
  if(s.tts!==null&&s.tts!==undefined){document.getElementById('ttsl').hidden=false;document.getElementById('tts').checked=s.tts}
  if(s.speaking)document.getElementById('status').textContent+=' · 播报中';
+ if(s.listen!==undefined&&document.activeElement.id!=='listen')document.getElementById('listen').checked=s.listen;
+ if(s.listen)document.getElementById('status').textContent+=' · 旁听中';
  document.getElementById('objs').textContent=s.objects&&s.objects.length?'世界模型 v'+s.version+'：'+s.objects.map(o=>o.id+' '+o.name+' '+o.position_m.join(',')).join('　'):'';
  document.getElementById('detect').src=q('/api/frame/detect.jpg?'+Date.now());
 }catch(e){document.getElementById('status').textContent='连接断开'}}
@@ -568,6 +633,7 @@ addEventListener('pagehide',()=>{if(pttP)navigator.sendBeacon(q('/api/ptt/stop')
 const typing=()=>document.activeElement&&document.activeElement.tagName==='INPUT'&&document.activeElement.type==='text';
 addEventListener('keydown',e=>{if(e.code==='Space'&&!typing()){e.preventDefault();if(!e.repeat)pttStart()}});
 addEventListener('keyup',e=>{if(e.code==='Space'&&!typing()){e.preventDefault();pttStop()}});
+document.getElementById('listen').onchange=e=>fetch(q('/api/listen'),{method:'POST',headers:H,body:JSON.stringify({on:e.target.checked})});
 document.getElementById('tts').onchange=e=>fetch(q('/api/tts'),{method:'POST',headers:H,body:JSON.stringify({on:e.target.checked})});
 setInterval(async()=>{if(!pttP)return;try{const s=await (await fetch(q('/api/state'),{headers:H})).json();if(s.listening)heard.textContent='正在听：'+s.listening}catch(e){}},300);
 document.getElementById('estop').onclick=()=>fetch(q('/api/estop'),{method:'POST',headers:H});
@@ -605,6 +671,9 @@ def main(argv=None) -> int:
         return build_agent(open_rig(args.backend, scene=args.scene, seed=args.seed, table=args.table, confirm_motion=args.i_am_at_estop), args.perception, runlog=RunLog.create())
 
     console = Console(build, tts=True)
+    if os.environ.get("DDC_LISTEN", "off") == "on":
+        console.listen(True)
+        log.info("listening (旁听) on: sentences that call 小B start a round")
     if platform.system() == "Linux" and not os.environ.get("DDC_AUDIO_IN"):
         log.warning("DDC_AUDIO_IN unset: arecord records from the default card (card 0), not the USB card; set e.g. plughw:1,0 (`arecord -l`)")
     log.info("voice: capture %s, playback %s", " ".join(voice.record_command()), os.environ.get("DDC_AUDIO_OUT") or "default device")

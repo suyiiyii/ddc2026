@@ -502,3 +502,111 @@ def test_the_native_reply_is_spoken_without_its_detail_or_numbers(monkeypatch):
     console.inbox.put("剪刀在哪")
     assert wait_for(lambda: said == ["剪刀在你右手边。"])
     assert [e["text"] for e in console.events if e["kind"] == "reply"] == ["剪刀 B 在你右手边，位置 (0.31, 0.12) 米。\n详情：B 剪刀 (0.31, 0.12) 米"]
+
+
+def test_wake_word_spellings():
+    from ddc import voice
+
+    for text in ["小B，帮我们准备一下", "小 b 过来", "小臂，拿镊子", "小比你好", "晓B帮个忙", "那个小笔"]:
+        assert voice.woke(text), text
+    for text in ["明天要把这块板子焊好", "B 端口接好了", "小心烫"]:
+        assert not voice.woke(text), text
+
+
+def test_heard_sentences_wait_for_the_wake_word_then_go_with_the_conversation():
+    console, base = serve()
+    assert req(base + "/api/hear", {"text": "明天要把这块板子焊好", "who": "A"}) == {"ok": True, "woke": False}
+    req(base + "/api/hear", {"text": "排针还没焊", "who": "B"})
+    time.sleep(0.2)
+    assert not any(e["kind"] == "user" for e in console.events)  # chatter alone runs nothing
+    assert req(base + "/api/hear", {"text": "小B，帮我们准备一下", "who": "B"})["woke"]
+    assert wait_for(lambda: any(e["kind"] == "reply" for e in console.events))
+    said = next(e["text"] for e in console.events if e["kind"] == "user")
+    assert said.startswith(console_mod.HEARD_HEAD) and said.index("板子焊好") < said.index("排针") < said.index("小B")
+    req(base + "/api/hear", {"text": "小臂，再看一眼"})
+    assert wait_for(lambda: sum(e["kind"] == "reply" for e in console.events) == 2)
+    said = [e["text"] for e in console.events if e["kind"] == "user"][1]
+    assert "小臂，再看一眼" in said and "板子" not in said  # the next round gets only what is new
+    assert [e["woke"] for e in console.events if e["kind"] == "heard"] == [False, False, True, True]
+
+
+def test_heard_while_busy_joins_the_run_a_stop_word_halts_and_our_own_voice_is_not_heard(monkeypatch):
+    monkeypatch.setenv("DDC_AGENT_ENGINE", "sdk")
+    go, calls = threading.Event(), []
+
+    class Sdk:
+        def interject(self, text):
+            calls.append(text)
+            return True
+
+        def halt(self):
+            calls.append("halt")
+
+    class SdkAgent(FakeAgent):
+        sdk = Sdk()
+
+        def handle(self, text):
+            go.wait(5)
+            return "好了"
+
+    console, base = serve(build=SdkAgent)
+    req(base + "/api/hear", {"text": "小B，准备焊板子"})
+    assert wait_for(lambda: console.busy)
+    req(base + "/api/hear", {"text": "焊接明天再说吧"})
+    assert req(base + "/api/hear", {"text": "小B，不对，先理线"})["joined"]
+    assert "焊接明天再说吧" in calls[0] and "先理线" in calls[0] and "准备焊板子" not in calls[0]
+    console.speaking = True
+    assert req(base + "/api/hear", {"text": "小B，这是我自己说的"})["speaking"]
+    console.speaking = False
+    assert req(base + "/api/hear", {"text": "停一下"}) == {"ok": True, "woke": False}
+    assert console.agent.m.halted and calls[-1] == "halt"
+    go.set()
+    assert "这是我自己说的" not in json.dumps(list(console.heard), ensure_ascii=False)
+
+
+class ListeningASR:
+    """Continuous ASR stand-in: on the first audio of a session, hears each of ``sentences`` as a finished sentence."""
+
+    def __init__(self, sentences):
+        self.sentences, self.sessions = sentences, 0
+
+    def __call__(self, rate):
+        self.sessions += 1
+        self.out, self.started = __import__("queue").Queue(), False
+        return self, "task"
+
+    def send(self, data):
+        if isinstance(data, bytes) and not self.started:
+            self.started = True
+            for s in self.sentences:
+                self.out.put(json.dumps({"header": {"event": "result-generated"}, "payload": {"output": {"sentence": {"text": s, "sentence_end": True}}}}))
+
+    def close(self):
+        self.out.put(None)
+
+    def __iter__(self):
+        return iter(self.out.get, None)
+
+
+def test_listening_feeds_the_mic_s_sentences_down_the_same_path(monkeypatch):
+    fake_voice(monkeypatch, "")  # the recorder
+    from ddc import voice
+
+    monkeypatch.setattr(voice, "_asr_session", ListeningASR(["明天焊板子", "小B，准备一下"]))
+    console, base = serve()
+    assert req(base + "/api/listen", {"on": True})["listen"] and req(base + "/api/state")["listen"]
+    assert wait_for(lambda: any(e["kind"] == "reply" for e in console.events))
+    said = next(e["text"] for e in console.events if e["kind"] == "user")
+    assert "有人：明天焊板子" in said and said.endswith("有人：小B，准备一下")
+    assert req(base + "/api/listen", {"on": False})["listen"] is False
+    assert wait_for(lambda: console.mic._p is None)  # the recorder stops with the listener's tap
+
+
+def test_script_lines_and_the_demo_script_parse():
+    from pathlib import Path
+
+    from ddc import script
+
+    assert script.parse("# 注释\n0 A：明天焊板子\n\n2.5 B: 小B，帮个忙  # 叫它\n3 没人说是谁") == [
+        (0.0, "A", "明天焊板子"), (2.5, "B", "小B，帮个忙"), (3.0, "", "没人说是谁")]
+    assert sum(1 for *_, text in script.parse(Path("docs/demo-script-solder.txt").read_text(encoding="utf-8")) if text.startswith("小B")) == 2
