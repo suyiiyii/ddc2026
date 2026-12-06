@@ -199,6 +199,15 @@ def test_carried_object_turns_to_fit_a_gap_along_its_fingers(feas):
     assert np.linalg.norm(f[:, None] - W[None], axis=2).min() >= 0.01
 
 
+def test_a_preferred_spot_that_needs_a_turn_beats_a_later_one_that_does_not(feas):
+    """The order of the spots is the caller's preference (the user zone, next to X): turning is tried at a spot
+    before moving on, not only once every spot has failed as carried."""
+    shape = box(0, 0, 0.03, 0.03)[:, :2]
+    xy, ap, spot = plan_place(np.array([[0.30, 0.0], [0.30, 0.15]]), 0.02, 0.0, shape, 0.0, 0.03, walls(0.026), feas, j6=0.0)
+    np.testing.assert_allclose(spot, (0.30, 0.0))
+    assert abs(wrap(ap.yaw)) >= np.radians(60)
+
+
 def test_turning_never_eats_the_unturned_search(feas):
     """Review 2026-12-06: 13 headings per spot spent the 40-check budget on 3 spots at the rim (no IK for a 15 cm
     top) and missed a plain spot further down the list. Every spot is tried as carried first."""

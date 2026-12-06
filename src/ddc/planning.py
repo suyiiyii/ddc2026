@@ -43,7 +43,7 @@ MAX_TAPER = 1.0  # width change per metre sideways across the finger pad: more =
 MAX_CHECKS = 12  # feasibility checks per plan (an infeasible one costs ~0.2 s)
 REGRASP_MARGIN = 0.01  # a placed object must stay re-graspable (inside the ring too) this far off its spot, radially
 PLACE_CLEAR_M = 0.01  # a placed object (and the fingers around it) keeps this far from everything else
-CARRY_TURNS = np.radians([15, -15, 30, -30, 45, -45, 60, -60, 75, -75, 90, -90])  # carrying, when the yaw as carried fits nowhere (never by pi)
+CARRY_TURNS = np.radians([15, -15, 30, -30, 45, -45, 60, -60, 75, -75, 90, -90])  # carrying, where the yaw as carried does not fit (never by pi)
 OPEN_MARGINS_M = (0.03, 0.02, 0.01)  # the gripper opens to the object's width + the widest of these its fingers have room for
 
 
@@ -339,7 +339,7 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
     gripper's yaw now; ``shape``: the held object's outline relative to the grip point when the gripper's
     yaw was ``shape_yaw``; ``width``: the fingers' width on it (gripper feedback): L1 lets go opening to it +
     ``RELEASE_MARGIN_M``, the sweep checked here; ``others``: the points of everything else on the table; ``j6``:
-    joint 6 now (carrying: ``yaw`` only, and where no spot takes that, ``yaw`` turned by up to 90 deg; L1 releases
+    joint 6 now (carrying: ``yaw``, turned by up to 90 deg at a spot where it does not fit as carried; L1 releases
     at ``ap.yaw``)."""
     ws = feas.ws
     O = np.concatenate(list(others.values())) if others else np.zeros((0, 3))
@@ -371,45 +371,38 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
 
     c = shape.mean(0) if len(shape) else np.zeros(2)  # the object's middle, from the grip point, at shape_yaw
 
-    def search(turned: bool):
-        """Every spot at the carried yaw (or θ / θ+π when not carrying); ``turned``: at the carried yaw turned by
-        15..90 deg, least joint-6 travel first (top-down, j6 = azimuth - yaw - pi/2; past its limit it is no IK)."""
-        checked, last = 0, None
-        for spot in spots[ok]:
-            if turned:
-                az = np.arctan2(spot[1], spot[0])
-                yaws = sorted((wrap(yaw + d) for d in CARRY_TURNS), key=lambda t: abs(wrap(az - t - np.pi / 2) - j6))
-            else:
-                yaws = feas.yaws(spot, yaw, j6)
-            for t in yaws:  # the object turns with the gripper: its middle on the spot either way
-                if checked >= max_checks:
-                    return None, last
-                turn = t - shape_yaw
-                xy = spot - np.array([[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]]) @ c  # where the grip goes
-                if not ws.contains_xy(xy) or not clear(xy, t):
-                    continue
-                checked += 1
-                ap = feas.top_down(xy, release_z, t, j6=j6)
-                if isinstance(ap, Infeasible):
-                    last = ap
-                    continue
-                if abs(wrap(ap.yaw - t)) > 1e-6:
-                    continue  # L1 would turn it the other way round here
-                u = xy / np.hypot(*xy)
-                again = [feas.top_down(xy + s * REGRASP_MARGIN * u, grip_z, ap.yaw) for s in (0, -1, 1)]
-                if bad := next((x for x in again if isinstance(x, Infeasible)), None):
-                    last = bad
-                    continue
-                return (xy, ap, spot), last
-        return None, last
-
-    # Carrying, turn only where no spot takes the object as it is (a hand turns to slide its fingers into a slot;
-    # the wrist lock only had to stop a turn by pi). Each pass has its own check budget.
-    res, last = search(False)
-    if res is None and j6 is not None:
-        res, last2 = search(True)
-        last = last2 or last
-    return res if res is not None else Failure("no_spot", {"why": last.reason} if last else {})
+    checked, last = 0, None
+    for spot in spots[ok]:
+        yaws = feas.yaws(spot, yaw, j6)
+        for t in yaws:  # the object turns with the gripper: its middle on the spot either way
+            if checked >= max_checks:
+                break
+            turn = t - shape_yaw
+            xy = spot - np.array([[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]]) @ c  # where the grip goes
+            if not ws.contains_xy(xy):
+                continue
+            if not clear(xy, t):
+                # Carrying, and it does not fit here as carried: turn it, up to 90 deg (a hand turns to slide its fingers
+                # into a slot; the wrist lock only had to stop a turn by pi), least joint-6 travel first (top-down,
+                # j6 = azimuth - yaw - pi/2; past its limit it is no IK). Not for reach or IK: turning rarely fixes those.
+                if j6 is not None and len(yaws) == 1:
+                    az = np.arctan2(spot[1], spot[0])
+                    yaws += sorted((wrap(yaw + d) for d in CARRY_TURNS), key=lambda t: abs(wrap(az - t - np.pi / 2) - j6))
+                continue
+            checked += 1
+            ap = feas.top_down(xy, release_z, t, j6=j6)
+            if isinstance(ap, Infeasible):
+                last = ap
+                continue
+            if abs(wrap(ap.yaw - t)) > 1e-6:
+                continue  # L1 would turn it the other way round here
+            u = xy / np.hypot(*xy)
+            again = [feas.top_down(xy + s * REGRASP_MARGIN * u, grip_z, ap.yaw) for s in (0, -1, 1)]
+            if bad := next((x for x in again if isinstance(x, Infeasible)), None):
+                last = bad
+                continue
+            return xy, ap, spot
+    return Failure("no_spot", {"why": last.reason} if last else {})
 
 
 from . import grasp_net  # noqa: E402
