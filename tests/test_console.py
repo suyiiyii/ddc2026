@@ -226,3 +226,87 @@ def test_idle_renders_only_for_a_viewer_and_slows_the_fast_layer(monkeypatch):
     with urllib.request.urlopen(base + "/api/stream/overhead", timeout=5) as resp:
         assert wait_for(lambda: cam.reads > reads + 2, timeout=1.0)  # a viewer gets fresh frames at once
         assert resp.read(9) == b"--frame\r\n"
+
+
+class FakeASR:
+    """Streaming ASR stand-in for ``voice._asr_session``: hears ``words`` as a partial on the first audio
+    chunk and as the final sentence on finish-task."""
+
+    def __init__(self, words):
+        self.words, self.out, self.audio = words, __import__("queue").Queue(), 0
+
+    def __call__(self, rate):
+        return self, "task"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.out.put(None)
+
+    def _say(self, end):
+        self.out.put(json.dumps({"header": {"event": "result-generated"}, "payload": {"output": {"sentence": {"text": self.words, "sentence_end": end}}}}))
+
+    def send(self, data):
+        if isinstance(data, bytes):
+            if not self.audio:
+                self._say(False)
+            self.audio += len(data)
+        else:  # finish-task
+            self._say(True)
+            self.out.put(json.dumps({"header": {"event": "task-finished"}}))
+
+    def __iter__(self):
+        return iter(self.out.get, None)
+
+
+def fake_voice(monkeypatch, words):
+    import sys
+
+    from ddc import voice
+
+    asr = FakeASR(words)
+    monkeypatch.setattr(voice, "_asr_session", asr)
+    monkeypatch.setattr(voice, "record_command", lambda: [sys.executable, "-c", "import sys,time\nwhile 1: sys.stdout.buffer.write(bytes(3200)); sys.stdout.flush(); time.sleep(0.05)"])
+    monkeypatch.setattr(voice.PushToTalk, "TAIL_S", 0)
+    return asr
+
+
+def test_push_to_talk_goes_to_the_agent_and_the_reply_is_spoken(monkeypatch):
+    asr = fake_voice(monkeypatch, "桌上有什么")
+    spoken = []
+    console = Console(FakeAgent, speak=spoken.append)
+    threading.Thread(target=console.run, daemon=True).start()
+    console.ready.wait(5)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(console, None))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    assert req(base + "/api/state")["tts"] is True
+    assert req(base + "/api/ptt/start", {})["ok"]
+    assert wait_for(lambda: req(base + "/api/state")["listening"] == "桌上有什么")  # the page shows the running transcript
+    assert req(base + "/api/ptt/stop", {}) == {"ok": True, "text": "桌上有什么"}
+    assert asr.audio > 0 and console.mic._p is None  # the recorder stops with the last tap
+    assert wait_for(lambda: spoken == ["收到：桌上有什么"])
+    assert [e["text"] for e in console.events if e["kind"] == "user"] == ["桌上有什么"]
+    assert req(base + "/api/tts", {"on": False})["tts"] is False  # page toggle: typed text now gets no voice
+    req(base + "/api/say", {"text": "再说一次"})
+    assert wait_for(lambda: sum(e["kind"] == "reply" for e in console.events) == 2) and spoken == ["收到：桌上有什么"]
+
+
+def test_stop_word_halts_the_arm_while_the_button_is_held(monkeypatch):
+    fake_voice(monkeypatch, "停停停")
+    go = threading.Event()
+
+    class SlowAgent(FakeAgent):
+        def handle(self, text):
+            go.wait(5)
+            return "好了"
+
+    console, base = serve(build=SlowAgent)
+    req(base + "/api/say", {"text": "把红色胶带拿给我"})
+    assert wait_for(lambda: console.busy)
+    req(base + "/api/ptt/start", {})
+    assert wait_for(lambda: console.agent.m.halted)  # before the release
+    assert req(base + "/api/ptt/stop", {}) == {"ok": True, "text": "停停停"}
+    assert [e["kind"] for e in console.events].count("estop") == 1 and console.inbox.empty()
+    go.set()

@@ -1,4 +1,4 @@
-"""Web console for the workbench assistant: camera views, the agent's every step, text input, e-stop.
+"""Web console for the workbench assistant: camera views, the agent's every step, text or voice input, e-stop.
 
     python -m ddc.console --backend sim                           # http://127.0.0.1:8080/ (--perception world)
     python -m ddc.console --backend sim --perception vlm          # old: whole-frame VLM per question
@@ -15,6 +15,11 @@ update) runs at most every DDC_CONSOLE_IDLE_FAST_S (5) seconds instead of every 
 One worker thread owns the rig (MuJoCo's GL contexts are bound to the thread that made them) and
 runs one utterance at a time; HTTP threads only queue text, read cached JPEGs and events, and call
 the manipulator's ``stop()`` / ``resume()``, which are thread-safe. Standard library only.
+
+Voice: the page's hold-to-talk button (or the space bar) records on the machine the console runs on
+(DDC_AUDIO_IN, e.g. the S100P's USB card), not in the browser; the recognised sentence goes to the agent
+like typed text, and "停" heard while the arm works e-stops it before the button is released. Replies are
+spoken through DDC_AUDIO_OUT (page toggle, on by default); the mic hears silence while we speak.
 """
 
 from __future__ import annotations
@@ -32,6 +37,9 @@ from urllib.parse import parse_qs, urlparse
 
 import cv2
 
+from . import voice
+from .agent import STOP_WORDS
+
 log = logging.getLogger(__name__)
 FRAME_PERIOD = 1 / float(os.environ.get("DDC_CONSOLE_FPS", "10"))  # preview refresh; set DDC_CONSOLE_FPS=0.3 on slow boards (a sim render costs ~1.1 s on the X5 CPU)
 IDLE_S = float(os.environ.get("DDC_CONSOLE_IDLE_S", "10"))  # stop previews / unsubscribe pausable (ROS) cameras after this long with no viewer and no utterance
@@ -40,9 +48,15 @@ BANNERS = {"sim": ("仿真 · MBA", "sim"), "ros-readonly": ("真机 · S100P ·
 
 
 class Console:
-    def __init__(self, build):
-        """``build()`` -> Agent, called inside the worker thread."""
+    def __init__(self, build, speak=None):
+        """``build()`` -> Agent, called inside the worker thread; ``speak(text)`` voices replies (None: no TTS)."""
         self._build = build
+        self.speak = speak
+        self.tts = speak is not None  # page toggle
+        self.speaking = False
+        self.mic = voice.Mic()
+        self.ptt: voice.PushToTalk | None = None  # the press in progress
+        self._ptt_lock = threading.Lock()
         self.inbox: queue.Queue[str] = queue.Queue()
         self.events: list[dict] = []
         self.frames: dict[str, bytes] = {}
@@ -181,6 +195,14 @@ class Console:
                 self.emit("summary", text=agent.summary["text"])
             self.busy = False
             self._grab(force=True)
+            if self.tts and self.speak:
+                self.speaking = True
+                self.mic.muted.set()
+                try:
+                    self.speak(reply)
+                finally:
+                    self.mic.muted.clear()
+                    self.speaking = False
 
     # -- called from HTTP threads ------------------------------------------------------------------
     def estop(self) -> None:
@@ -197,6 +219,39 @@ class Console:
         self.emit("resume_failed")
         return False
 
+    def _heard(self, text: str) -> None:
+        """Running transcript of the press: a stop word while the arm works halts it at once."""
+        if self.busy and self.agent is not None and not self.agent.skills.arm.halted and any(w in text for w in STOP_WORDS):
+            self.estop()
+
+    def ptt_start(self) -> str | None:
+        """Start recording; returns an error message, or None."""
+        with self._ptt_lock:
+            if self.ptt is not None:
+                return "已经在听了"
+            self.ptt = voice.PushToTalk(self.mic, self._heard)
+        return None
+
+    def ptt_stop(self) -> dict:
+        """Stop recording, recognise, and queue the sentence for the agent like typed text."""
+        with self._ptt_lock:
+            ptt, self.ptt = self.ptt, None
+        if ptt is None:
+            return {"ok": False, "error": "没有在录音"}
+        try:
+            text = ptt.finish()
+        except Exception as e:  # noqa: BLE001 - mic or ASR failure: show it, keep serving
+            log.exception("push-to-talk failed")
+            return {"ok": False, "error": f"语音识别失败：{e}"}
+        if not text:
+            return {"ok": False, "error": "没听清，请再说一次"}
+        if self.busy or not self.inbox.empty():
+            if any(w in text for w in STOP_WORDS):
+                return {"ok": True, "text": text}  # _heard has stopped the arm
+            return {"ok": False, "text": text, "error": f"听到“{text}”，但机械臂正忙，等这一句做完"}
+        self.inbox.put(text)
+        return {"ok": True, "text": text}
+
     def state(self) -> dict:
         a = self.agent
         if a is None:
@@ -206,7 +261,8 @@ class Console:
         # Not a.m.state(): its tcp_pose read can block on a ROS arm, and this runs on every poll; status() never blocks.
         return {"ready": True, "readonly": bool(getattr(a, "readonly", False)), "busy": self.busy, "halted": bool(a.skills.arm.halted),
                 "arm_status": a.skills.arm.status()["arm_status"], "holding": w.held is not None, "objects": objects, "version": w.version,
-                "cameras_paused": self._paused, "global_cam": getattr(a.skills.overhead, "name", "overhead")}
+                "cameras_paused": self._paused, "global_cam": getattr(a.skills.overhead, "name", "overhead"),
+                "tts": self.tts if self.speak else None, "speaking": self.speaking, "listening": (self.ptt.partial if self.ptt else None)}
 
     def events_after(self, after: int) -> list[dict]:
         with self._lock:
@@ -305,6 +361,15 @@ def make_handler(console: Console, token: str | None, backend: str = "sim"):
                 return self._json({"ok": True})
             if path == "/api/resume":
                 return self._json({"ok": console.resume()})
+            if path == "/api/ptt/start":
+                err = console.ptt_start()
+                return self._json({"ok": not err, **({"error": err} if err else {})}, 409 if err else 200)
+            if path == "/api/ptt/stop":
+                return self._json(console.ptt_stop())
+            if path == "/api/tts":
+                n = int(self.headers.get("Content-Length") or 0)
+                console.tts = bool(json.loads(self.rfile.read(n) or b"{}").get("on"))
+                return self._json({"ok": True, "tts": console.tts})
             if path == "/api/say":
                 n = int(self.headers.get("Content-Length") or 0)
                 text = (json.loads(self.rfile.read(n) or b"{}").get("text") or "").strip()
@@ -339,7 +404,8 @@ main{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:14px;pad
 #log{height:56vh;overflow-y:auto;font-size:14px}#log div{padding:5px 2px;border-bottom:1px dashed var(--line);overflow-wrap:anywhere}
 .user{font-weight:600}.reply{color:var(--accent)}.think{color:var(--mute);font-style:italic}.bad{color:var(--bad)}.okc{color:var(--ok)}
 form{display:flex;gap:8px;margin-top:10px}input{flex:1;font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);min-width:0}
-#send{background:var(--accent);color:#fff}#objs{font-size:13px;color:var(--mute);margin-top:8px}
+#send{background:var(--accent);color:#fff}#ptt{background:var(--ok);color:#fff;touch-action:none;user-select:none;-webkit-user-select:none}#ptt.on{background:var(--bad)}
+#voice{display:flex;gap:10px;align-items:center;margin-top:8px;font-size:13px;color:var(--mute)}#heard{flex:1;min-width:0;overflow-wrap:anywhere}#objs{font-size:13px;color:var(--mute);margin-top:8px}
 .banner{margin:0;padding:6px 16px;text-align:center;font-weight:700;letter-spacing:2px;color:#fff}.banner.sim{background:#2f6fd8}.banner.real{background:#c0392b}
 .banner.live{padding:12px 16px;font-size:22px;background:repeating-linear-gradient(135deg,#c0392b 0 24px,#a52a1f 24px 48px)}
 </style></head><body>
@@ -350,7 +416,8 @@ form{display:flex;gap:8px;margin-top:10px}input{flex:1;font:inherit;padding:8px 
 <div class="det" hidden><p>世界模型（框上是编号和名字置信度，... = 命名中）</p><img id="detect" alt="识别结果"></div>
 <div id="objs"></div></section>
 <section class="card"><div id="log" aria-live="polite"></div>
-<form id="f"><input id="t" placeholder="对机械臂说点什么，例如：桌上有什么？把红色方块递给我" autocomplete="off"><button id="send">发送</button></form></section>
+<form id="f"><input id="t" placeholder="对机械臂说点什么，例如：桌上有什么？把红色方块递给我" autocomplete="off"><button id="send">发送</button><button type="button" id="ptt" title="按住说话，松开发送（也可按住空格键）">按住说话</button></form>
+<div id="voice"><span id="heard">按住按钮或空格键说话，录音用控制台所在机器的麦克风</span><label id="ttsl" hidden><input type="checkbox" id="tts"> 朗读回复</label></div></section>
 </main>
 <script>
 const token=new URLSearchParams(location.search).get('token')||'';
@@ -374,6 +441,8 @@ async function poll(){try{const ev=await (await fetch(q('/api/events?after='+aft
  if(s.global_cam==='wrist'&&!s.readonly)document.getElementById('overhead-label').textContent='腕部相机（当全局相机用，每句话先到扫描位拍）';
  if(s.readonly){document.getElementById('overhead-label').textContent='腕部相机（实时，只读模式下当桌面相机用）';
   for(const id of ['estop','resume'])document.getElementById(id).hidden=true;document.getElementById('ronote').hidden=false}
+ if(s.tts!==null&&s.tts!==undefined){document.getElementById('ttsl').hidden=false;document.getElementById('tts').checked=s.tts}
+ if(s.speaking)document.getElementById('status').textContent+=' · 播报中';
  document.getElementById('objs').textContent=s.objects&&s.objects.length?'世界模型 v'+s.version+'：'+s.objects.map(o=>o.id+' '+o.name+' '+o.position_m.join(',')).join('　'):'';
  document.getElementById('detect').src=q('/api/frame/detect.jpg?'+Date.now());
 }catch(e){document.getElementById('status').textContent='连接断开'}}
@@ -382,6 +451,20 @@ setInterval(poll,700);poll();
 for(const n of ['overhead','wrist'])document.getElementById(n).src=q('/api/stream/'+n);  // MJPEG; the browser keeps the connection open
 document.getElementById('f').onsubmit=async ev=>{ev.preventDefault();const i=document.getElementById('t');const text=i.value.trim();if(!text)return;
  const r=await (await fetch(q('/api/say'),{method:'POST',headers:H,body:JSON.stringify({text})})).json();if(r.ok)i.value='';else line('bad',r.error)};
+const ptt=document.getElementById('ptt'),heard=document.getElementById('heard');let pttP=null;
+async function pttStart(){if(pttP)return;ptt.classList.add('on');ptt.textContent='松开发送';heard.textContent='正在听…';
+ pttP=fetch(q('/api/ptt/start'),{method:'POST',headers:H}).then(r=>r.json()).catch(()=>({ok:false,error:'连接断开'}))}
+async function pttStop(){if(!pttP)return;const p=pttP;ptt.classList.remove('on');ptt.textContent='按住说话';
+ const s=await p;pttP=null;if(!s.ok){heard.textContent=s.error;return}heard.textContent='识别中…';
+ try{const r=await (await fetch(q('/api/ptt/stop'),{method:'POST',headers:H})).json();heard.textContent=r.text?'听到：'+r.text:'';if(!r.ok)line('bad',r.error)}
+ catch(e){heard.textContent='连接断开'}}
+ptt.onpointerdown=e=>{e.preventDefault();ptt.setPointerCapture(e.pointerId);pttStart()};
+ptt.onpointerup=ptt.onpointercancel=pttStop;ptt.oncontextmenu=e=>e.preventDefault();
+const typing=()=>document.activeElement&&document.activeElement.tagName==='INPUT'&&document.activeElement.type==='text';
+addEventListener('keydown',e=>{if(e.code==='Space'&&!typing()){e.preventDefault();if(!e.repeat)pttStart()}});
+addEventListener('keyup',e=>{if(e.code==='Space'&&!typing()){e.preventDefault();pttStop()}});
+document.getElementById('tts').onchange=e=>fetch(q('/api/tts'),{method:'POST',headers:H,body:JSON.stringify({on:e.target.checked})});
+setInterval(async()=>{if(!pttP)return;try{const s=await (await fetch(q('/api/state'),{headers:H})).json();if(s.listening)heard.textContent='正在听：'+s.listening}catch(e){}},300);
 document.getElementById('estop').onclick=()=>fetch(q('/api/estop'),{method:'POST',headers:H});
 document.getElementById('resume').onclick=()=>fetch(q('/api/resume'),{method:'POST',headers:H});
 </script></body></html>
@@ -415,7 +498,7 @@ def main(argv=None) -> int:
 
         return build_agent(open_rig(args.backend, scene=args.scene, seed=args.seed, table=args.table, confirm_motion=args.i_am_at_estop), args.perception, runlog=RunLog.create())
 
-    console = Console(build)
+    console = Console(build, speak=voice.speak)
     threading.Thread(target=console.run, name="rig", daemon=True).start()
     server = ThreadingHTTPServer((args.host, args.port), make_handler(console, token, args.backend))
     log.info("console: http://%s:%s/%s", args.host, args.port, "?token=<token>" if token else "")

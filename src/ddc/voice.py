@@ -235,3 +235,107 @@ class Listener:
             self.on_partial(text)
         if s.get("sentence_end"):
             self.sentences.put((time.monotonic(), text))
+
+
+class Mic:
+    """The one reader of DDC_AUDIO_IN: every consumer taps its 100 ms PCM chunks, so the push-to-talk ASR and a
+    later always-on upload share one recorder (ALSA lets only one process open the USB card). The recorder runs
+    only while someone taps. While ``muted`` is set (we are speaking) taps get silence: the Jieli card hears the
+    speaker, and our own voice must never become a command.
+    """
+
+    def __init__(self):
+        self.muted = threading.Event()
+        self._taps: list = []
+        self._lock = threading.Lock()
+        self._p: subprocess.Popen | None = None
+
+    def tap(self, fn) -> None:
+        with self._lock:
+            self._taps.append(fn)
+            if self._p is None:
+                self._p = subprocess.Popen(record_command(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                threading.Thread(target=self._pump, args=(self._p,), daemon=True).start()
+
+    def untap(self, fn) -> None:
+        with self._lock:
+            self._taps.remove(fn)
+            if not self._taps and self._p is not None:
+                self._p.terminate()
+                self._p = None
+
+    def _pump(self, p: subprocess.Popen) -> None:
+        while (chunk := p.stdout.read(3200)) and p is self._p:
+            if self.muted.is_set():
+                chunk = bytes(len(chunk))
+            for fn in list(self._taps):
+                fn(chunk)
+        p.wait()
+
+
+class PushToTalk:
+    """One press of the talk button: taps ``mic`` into a streaming ASR session from construction until
+    ``finish()``, which returns the recognised text. ``on_partial(text)`` sees the running transcript, so a
+    "停" acts before the button is released. Audio that arrives while the session connects is queued, not lost.
+    """
+
+    TAIL_S = 0.2  # people let go on their last syllable
+
+    def __init__(self, mic: Mic, on_partial=None):
+        self.partial = ""
+        self._mic, self._on_partial = mic, on_partial
+        self._q: queue.Queue = queue.Queue()
+        self._feed = self._q.put
+        self._texts: list[str] = []
+        self._bytes = 0
+        self._error: Exception | None = None
+        self._th = threading.Thread(target=self._run, daemon=True)
+        self._th.start()
+        mic.tap(self._feed)
+
+    def _run(self) -> None:
+        try:
+            ws, task = _asr_session(RATE)
+            with ws:
+                rx = threading.Thread(target=self._receive, args=(ws,), daemon=True)
+                rx.start()
+                while (chunk := self._q.get()) is not None:
+                    self._bytes += len(chunk)
+                    ws.send(chunk)
+                ws.send(json.dumps({"header": {"action": "finish-task", "task_id": task, "streaming": "duplex"}, "payload": {"input": {}}}))
+                rx.join(timeout=10)
+        except Exception as e:  # noqa: BLE001 - reported by finish()
+            self._error = e
+
+    def _receive(self, ws) -> None:
+        try:
+            for raw in ws:
+                m = json.loads(raw)
+                ev = m["header"]["event"]
+                if ev == "task-failed":
+                    raise RuntimeError(f"asr: {m['header'].get('error_message')}")
+                if ev == "task-finished":
+                    return
+                s = m.get("payload", {}).get("output", {}).get("sentence") or {}
+                text = (s.get("text") or "").strip()
+                if s.get("sentence_end") and text:
+                    self._texts.append(text)
+                    text = ""
+                self.partial = "".join(self._texts) + text
+                if self._on_partial and self.partial:
+                    self._on_partial(self.partial)
+        except Exception as e:  # noqa: BLE001 - reported by finish()
+            self._error = e
+
+    def finish(self, timeout: float = 10) -> str:
+        time.sleep(self.TAIL_S)
+        self._mic.untap(self._feed)
+        self._q.put(None)
+        self._th.join(timeout)
+        if self._error:
+            raise self._error
+        if self._th.is_alive():
+            raise RuntimeError("asr: no final result in time")
+        if not self._bytes:
+            raise RuntimeError(f"no audio from {record_command()[0]}: microphone present and permitted? DDC_AUDIO_IN? (`arecord -l`)")
+        return "".join(self._texts).strip()
