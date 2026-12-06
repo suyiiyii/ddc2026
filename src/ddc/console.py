@@ -18,7 +18,9 @@ the manipulator's ``stop()`` / ``resume()``, which are thread-safe. Standard lib
 
 Voice: the page's hold-to-talk button (or the space bar) records on the machine the console runs on
 (DDC_AUDIO_IN, e.g. the S100P's USB card), not in the browser; the recognised sentence goes to the agent
-like typed text, and "停" heard while the arm works e-stops it before the button is released. Replies are
+like typed text, and "停" heard while the arm works e-stops it before the button is released (only a supplement:
+it needs the button held, the network and the ASR; the page's e-stop button and the hardware e-stop are the
+e-stops). Replies are
 spoken through DDC_AUDIO_OUT (page toggle, on by default); the mic hears silence while we speak. With
 ALLDAYREC_UPLOAD_URL and ALLDAYREC_UPLOAD_TOKEN set, the mic stays on and everything it hears (push-to-talk
 included, with ~0.3 s before the press) goes up to alldayrec as device DDC-S100P.
@@ -289,7 +291,7 @@ class Console:
         return {"ready": True, "readonly": bool(getattr(a, "readonly", False)), "busy": self.busy, "halted": bool(a.skills.arm.halted),
                 "arm_status": a.skills.arm.status()["arm_status"], "holding": w.held is not None, "objects": objects, "version": w.version,
                 "cameras_paused": self._paused, "global_cam": getattr(a.skills.overhead, "name", "overhead"),
-                "tts": self.tts if self.speak else None, "speaking": self.speaking, "listening": (self.ptt.partial if self.ptt else None)}
+                "tts": self.tts if self.speak else None, "speaking": self.speaking, "listening": ptt.partial if (ptt := self.ptt) else None}
 
     def events_after(self, after: int) -> list[dict]:
         with self._lock:
@@ -443,7 +445,7 @@ form{display:flex;gap:8px;margin-top:10px}input{flex:1;font:inherit;padding:8px 
 <div class="det" hidden><p>世界模型（框上是编号和名字置信度，... = 命名中）</p><img id="detect" alt="识别结果"></div>
 <div id="objs"></div></section>
 <section class="card"><div id="log" aria-live="polite"></div>
-<form id="f"><input id="t" placeholder="对机械臂说点什么，例如：桌上有什么？把红色方块递给我" autocomplete="off"><button id="send">发送</button><button type="button" id="ptt" title="按住说话，松开发送（也可按住空格键）">按住说话</button></form>
+<form id="f"><input id="t" placeholder="对机械臂说点什么，例如：桌上有什么？把红色方块递给我" autocomplete="off"><button id="send">发送</button><button type="button" id="ptt" title="按住说话，松开发送（也可按住空格键）。动作中说“停”会急停，但这只是补充，急停请用急停按钮或硬件急停">按住说话</button></form>
 <div id="voice"><span id="heard">按住按钮或空格键说话，录音用控制台所在机器的麦克风</span><label id="ttsl" hidden><input type="checkbox" id="tts"> 朗读回复</label></div></section>
 </main>
 <script>

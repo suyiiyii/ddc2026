@@ -138,7 +138,7 @@ def record_command() -> list[str]:
     """Command that writes 16 kHz s16le mono PCM to stdout until terminated."""
     dev = os.environ.get("DDC_AUDIO_IN")
     if platform.system() == "Darwin":
-        return ["ffmpeg", "-loglevel", "quiet", "-f", "avfoundation", "-i", f":{dev or 0}", "-ac", "1", "-ar", str(RATE), "-f", "s16le", "-"]
+        return ["ffmpeg", "-nostdin", "-loglevel", "quiet", "-f", "avfoundation", "-i", f":{dev or 0}", "-ac", "1", "-ar", str(RATE), "-f", "s16le", "-"]
     return ["arecord", "-q", *(["-D", dev] if dev else []), "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-t", "raw"]
 
 
