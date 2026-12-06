@@ -160,34 +160,77 @@ def speak(text: str, pieces=None) -> None:
 
 
 class Speaker:
-    """Says text segments in order, one at a time. A segment's synthesis starts as it is queued, so segment N+1 is
-    synthesised while N plays. ``clear()`` drops the segments not yet started (the one playing finishes).
-    ``on_busy(True)`` is called before each segment and ``on_busy(False)`` once the queue runs dry (mute the mic).
+    """Says text segments in order, one at a time, with one synthesis request at a time: the next segment is
+    synthesised while one plays, never more (the key is shared with the ASR and other consoles: a long reply sent as
+    a burst got 429 for most of it). The first segment of a burst goes out alone, for a fast first sound; the ones
+    that queue up meanwhile are merged to about MERGE characters, so a long reply costs few requests. A 429 is
+    retried after Retry-After (else backoff) for up to RETRY_S; then that segment is text only (logged).
+    ``clear()`` drops the segments not yet started (the one playing finishes). ``on_busy(True)`` is called before
+    each segment and ``on_busy(False)`` once nothing is left (mute the mic).
     """
+
+    MERGE = 50
+    RETRY_S = 10.0
 
     def __init__(self, on_busy=None):
         self.on_busy = on_busy or (lambda busy: None)
-        self._q: queue.Queue = queue.Queue()
+        self._texts: collections.deque = collections.deque()  # said, not yet being synthesised
+        self._cv = threading.Condition()
+        self._gen = 0  # bumped by clear(): older segments are stale
+        self._room = threading.Semaphore(2)  # the segment playing + the one synthesised ahead
+        self._ready: queue.Queue = queue.Queue()  # (gen, text, pieces) in order
+        self._playing = False
+        threading.Thread(target=self._fetch, name="speaker-tts", daemon=True).start()
         threading.Thread(target=self._run, name="speaker", daemon=True).start()
 
     def say(self, text: str) -> None:
-        buf: queue.Queue = queue.Queue()
-        threading.Thread(target=self._fetch, args=(text, buf), daemon=True).start()
-        self._q.put((text, buf))
+        with self._cv:
+            self._texts.append(text)
+            self._cv.notify()
 
     def clear(self) -> None:
-        with contextlib.suppress(queue.Empty):
-            while True:
-                self._q.get_nowait()
+        with self._cv:
+            self._texts.clear()
+            self._gen += 1
 
-    @staticmethod
-    def _fetch(text: str, buf: queue.Queue) -> None:
-        try:
-            for pcm in synthesize(text):
-                buf.put(pcm)
-        except Exception as e:  # noqa: BLE001 - handed to speak(), which falls back
-            buf.put(e)
-        buf.put(None)
+    def _next(self) -> tuple[int, str]:
+        with self._cv:
+            while not self._texts:
+                self._cv.wait()
+            text = self._texts.popleft()
+            if self._playing or not self._ready.empty():  # not the first of a burst: latency is hidden, merge
+                while self._texts and len(text) + len(self._texts[0]) <= self.MERGE:
+                    text += self._texts.popleft()
+            return self._gen, text
+
+    def _fetch(self) -> None:
+        while True:
+            self._room.acquire()
+            gen, text = self._next()
+            buf: queue.Queue = queue.Queue()
+            self._ready.put((gen, text, buf))
+            waited, attempt = 0.0, 0
+            try:
+                while gen == self._gen:  # cleared while backing off: give up
+                    try:
+                        for pcm in synthesize(text):
+                            buf.put(pcm)
+                        break
+                    except urllib.error.HTTPError as e:
+                        if e.code != 429:
+                            raise
+                        try:
+                            wait = float(e.headers.get("Retry-After"))
+                        except (AttributeError, TypeError, ValueError):
+                            wait = min(4.0, 0.5 * 2**attempt)
+                        if waited + wait > self.RETRY_S:
+                            log.warning("tts: still 429 after %.0f s, text only: %s", waited, text)
+                            break
+                        time.sleep(wait)
+                        waited, attempt = waited + wait, attempt + 1
+            except Exception as e:  # noqa: BLE001 - handed to speak(), which falls back
+                buf.put(e)
+            buf.put(None)
 
     @staticmethod
     def _drain(buf: queue.Queue):
@@ -198,10 +241,19 @@ class Speaker:
 
     def _run(self) -> None:
         while True:
-            text, buf = self._q.get()
-            self.on_busy(True)
-            speak(text, self._drain(buf))
-            if self._q.empty():
+            gen, text, buf = self._ready.get()
+            if gen == self._gen:
+                self._playing = True
+                self.on_busy(True)
+                speak(text, self._drain(buf))
+            else:
+                while buf.get() is not None:  # stale: let its fetch finish, unheard
+                    pass
+            self._playing = False
+            self._room.release()
+            with self._cv:
+                idle = not self._texts and self._ready.empty()
+            if idle:
                 self.on_busy(False)
 
 

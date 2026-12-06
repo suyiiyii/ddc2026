@@ -77,15 +77,51 @@ def test_speaker_plays_in_order_one_at_a_time_and_clears(monkeypatch, capsys):
     assert wait_for(lambda: "start 一" in log)
     for t in ("二", "三", "四"):
         sp.say(t)
-    assert wait_for(lambda: {"synth 二", "synth 三", "synth 四"} <= set(log))  # N+1.. synthesised while N plays
-    assert "start 二" not in log  # never two at once
-    sp.clear()  # 二..四 not started: dropped; 一 finishes
+    assert wait_for(lambda: "synth 二三四" in log)  # synthesised while 一 plays, merged into one request
+    assert "start 二三四" not in log  # never two at once
+    sp.clear()  # 二三四 not started: dropped; 一 finishes
     sp.say("五")
     gate.set()
     assert wait_for(lambda: "end 五" in log and busy[-1] is False)
     assert [e for e in log if not e.startswith("synth")] == ["start 一", "end 一", "start 五", "end 五"]
     sp.say("坏")
     assert wait_for(lambda: "(tts failed: down)" in capsys.readouterr().out)  # no audio at all: the text still shows
+
+
+def test_a_long_reply_is_one_request_ahead_merged_and_429_is_retried(monkeypatch):
+    import io
+    import urllib.error
+
+    lock, live, peak, played, failed = threading.Lock(), [0], [0], [], set()
+
+    def synthesize(text):
+        with lock:
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+        try:
+            time.sleep(0.02)
+            if "句子3，" in text and text not in failed:
+                failed.add(text)
+                raise urllib.error.HTTPError("http://x", 429, "Too Many Requests", {"Retry-After": "0.05"}, io.BytesIO(b""))
+            yield text.encode()
+        finally:
+            with lock:
+                live[0] -= 1
+
+    def play(pieces):
+        played.append(b"".join(pieces).decode())
+        time.sleep(0.05)  # playback is slower than synthesis
+
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    monkeypatch.setattr(voice, "play", play)
+    sp = voice.Speaker()
+    segs = [f"句子{i}，内容差不多十几个字。" for i in range(15)]
+    for t in segs:
+        sp.say(t)
+    assert wait_for(lambda: "".join(played) == "".join(segs), 10)  # in order, the 429'd one included
+    assert peak[0] <= 2 and played[0] == segs[0]  # never a burst; the first goes out alone
+    assert len(played) < len(segs) and all(len(p) <= voice.Speaker.MERGE for p in played[1:])  # merged
+    assert failed  # the 429 happened and was retried
 
 
 def test_recording_failure_is_loud(monkeypatch):
