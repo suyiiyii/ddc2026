@@ -262,6 +262,16 @@ def test_confidence_gate(world, make_agent):
     assert agent.run_tool("place", {"where": "back"})["ok"]
 
 
+def test_look_shows_the_alternative_at_the_same_spot(make_agent):
+    """xsl's catalog keeps one object per spot and names the other entry as ``also_maybe`` (catalog.same_spot)."""
+    agent = make_agent(Script())
+    a = agent.run_tool("look", {})["objects"][0]["id"]
+    t = agent.world.get(a)
+    assert "also_maybe" not in agent._describe(t)
+    t.attributes = {**t.attributes, "also_maybe": ["焊锡膏"]}
+    assert agent._describe(t)["also_maybe"] == ["焊锡膏"]
+
+
 def test_confirmed_true_counts_only_after_the_user_answered(world, make_agent):
     s = Script()
     agent = make_agent(s)

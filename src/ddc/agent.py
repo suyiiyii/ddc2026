@@ -1138,6 +1138,8 @@ class Agent:
                **({"can_pick": v} if not self._xsl and (v := self._can_pick(t, plan=self.fast is not None)) is not None else {})}
         if text := t.attributes.get("text"):
             out["text"] = text  # printed on the object: the strongest identity evidence
+        if also := t.attributes.get("also_maybe"):
+            out["also_maybe"] = list(also)  # xsl: other catalog items seen at its spot (catalog.same_spot)
         if t.pending:
             out["naming"] = True
         return out
@@ -1182,6 +1184,8 @@ class Agent:
             out["note"] = "标 naming 的物体还在认，名字稍后才有；可以如实告诉用户还在认"
         if getattr(self.fast, "refreshing", False):
             out["note"] = "画面有变化，正在重新认，这份清单可能不是最新的"
+        if any(o.get("also_maybe") for o in objects):
+            out["also_maybe_note"] = "also_maybe：同一处还认出过这些东西，只算一件；告诉用户时说「X（也可能是 Y）」，要拿它时先跟用户确认是哪样"
         if unreg := getattr(self.fast, "unregistered", None):
             out["unregistered"] = unreg  # 桌上多出来的清单外东西：不认识、不能抓
         if self._snapping and not self._xsl and (diff := self._changes_text()):

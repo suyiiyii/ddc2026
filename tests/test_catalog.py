@@ -493,6 +493,27 @@ def test_merge_views_dedupes_one_item_and_keeps_distinct_instances():
     assert [o[3] for o in out] == [0.4]  # the more confident wins over the more centred
 
 
+def test_same_spot_keeps_one_object_and_names_the_other_as_alternative():
+    """xsl (12-07 04:13): 卷尺 and 焊锡膏 reported at one spot were one new solder spool: one object, the other its alternative."""
+    from ddc.perception import Located
+    from ddc.world import Segment
+
+    def c(e, x, y, off, conf=catalog.CONFIDENCE):
+        return (Segment(Located(np.array([x, y, 0.02]), 0.02, 100), (0, 0, 1, 1), None, np.zeros(14), confidence=conf), None, e, off, e.id)
+
+    out, also = catalog.same_spot([c(TAPE, 0.30, 0.08, 0.4), c(BIG, 0.31, 0.08, 0.1, conf=0.95), c(TAPE, 0.30, -0.10, 0.2)], 0.02)
+    assert [o[2].id for o in out] == ["tape_big", "tape"] and also == [[TAPE.name], []]  # the more confident kept; 18 cm away stays
+    out, also = catalog.same_spot([c(TAPE, 0.30, 0.08, 0.4), c(BIG, 0.33, 0.08, 0.1)], 0.02)
+    assert len(out) == 2 and also == [[], []]  # 3 cm apart: two objects
+
+    bench = Bench((0.27, 0.33, 0.05, 0.11, 0.03, (200, 30, 30)))
+    world, fl = _layer(bench, lambda: [("tape", (0.27, 0.33, 0.05, 0.11, 0.03)), ("tape_big", (0.27, 0.33, 0.05, 0.11, 0.03))])
+    fl.same_spot_m = catalog.SAME_SPOT_M  # set by assistant only under DDC_PROFILE=xsl
+    _call(fl)
+    (t,) = world.objects()
+    assert (t.name, t.attributes["also_maybe"]) == ("胶带", [BIG.name])
+
+
 def test_multi_view_lifts_each_view_with_its_own_pose_and_merges():
     """Three views (the arm turned between them): each view's boxes are lifted with that view's T_base_cam; the tape seen
     in two views is one object, the cabinet seen only from the side view is in the snapshot too, without an outline."""

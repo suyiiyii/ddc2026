@@ -262,6 +262,8 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
         else:
             raise SystemExit(f"DDC_FAST must be geometry, yoloe or catalog, not {fast!r}")
         agent.fast = fast_layer(agent.world, view, YoloeDetector(), skills.T_base_overhead, rig.arm, skills.ws, **kw)
+        if fast == "catalog" and agent.xsl:  # teammate mode: two entries at one spot are one object (12-07 04:13 卷尺/焊锡膏)
+            agent.fast.same_spot_m = catalog.SAME_SPOT_M
         agent.scan_pose = "scan" if scan else None
         agent.resolver = vlm("resolve")
         if fast != "catalog":  # catalog items come named

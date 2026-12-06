@@ -202,6 +202,26 @@ def merge_views(cands: list[tuple]) -> list[tuple]:
     return out
 
 
+def same_spot(cands: list[tuple], m: float) -> tuple[list[tuple], list[list[str]]]:
+    """Different entries within ``m`` (base xy) in one look are one object (real 12-07 04:13: 卷尺 and 焊锡膏 at one spot, a new
+    solder spool): the most confident kept (ties: nearest its image's centre, then reported first), the others' names as
+    its alternatives. ``cands`` as ``merge_views``'; returns the kept ones and each one's alternatives. Base xy, not 3D: the
+    top is lifted to each entry's own height."""
+    out: list[tuple] = []
+    also: list[list[str]] = []
+    for c in sorted(cands, key=lambda c: (-c[0].confidence, c[3])):
+        o = next((i for i, o in enumerate(out) if o[2].id != c[2].id
+                  and np.linalg.norm(o[0].located.position[:2] - c[0].located.position[:2]) < m), None)
+        if o is None:
+            out.append(c)
+            also.append([])
+        else:
+            log.info("catalog %s: same spot as %s, kept as its alternative", c[4], out[o][4])
+            if c[2].name not in also[o]:
+                also[o].append(c[2].name)
+    return out, also
+
+
 def _box_iou(a, b) -> float:
     w = max(0, min(a[2], b[2]) - max(a[0], b[0]))
     h = max(0, min(a[3], b[3]) - max(a[1], b[1]))
@@ -283,6 +303,7 @@ SETTLE_S = 20.0  # look waits at most this long for a catalog call when the worl
 UNREG_TOP_M = 0.03  # 未登记: standing this high (black cloth wrinkles reach ~2 cm) ...
 UNREG_M2 = 30e-4  # ... over this much area (a cable is narrower) ...
 UNREG_SAME_M = 0.03  # ... at the same spot in two catalog calls in a row, with no catalog item on it
+SAME_SPOT_M = 0.02  # DDC_PROFILE=xsl: different entries this near (base xy) in one look are one object (same_spot)
 MERGE_M = 0.04  # multi-view snapshot: sightings of one entry this near (base xy) in different views are one object
 MISSES = 2  # catalog calls in a row that cover an object's spot and do not report it: it is gone (one is VLM flakiness)
 
@@ -302,6 +323,7 @@ class CatalogFastPerception(GeometryFastPerception):
     the item asked for missing). YOLOE (``detector``) masks the found boxes when one fits, and serves the close-up."""
 
     _multi = False  # a multi-view call in flight (refresh_views): it covers the frames steps take meanwhile
+    same_spot_m: float | None = None  # DDC_PROFILE=xsl sets SAME_SPOT_M: one object per spot (same_spot)
 
     def __init__(self, world, camera, detector, T_base_cam, arm, workspace, vlm=None, entries=(), **kw):
         super().__init__(world, camera, detector, T_base_cam, arm, workspace, **kw)
@@ -422,7 +444,11 @@ class CatalogFastPerception(GeometryFastPerception):
                 self._again = True
                 return
             segs, cells, ents = self.instances_of(frame, T, found)
-            self._commit(frame, T, taken, segs, cells, ents, Counter(k for k, _ in found))
+            also = None
+            if self.same_spot_m:
+                kept, also = same_spot(list(zip(segs, cells, ents, [0.0] * len(segs), self.notes)), self.same_spot_m)
+                segs, cells, ents, _, self.notes = (list(v) for v in zip(*kept)) if kept else ([], [], [], [], [])
+            self._commit(frame, T, taken, segs, cells, ents, Counter(k for k, _ in found), also)
         except VLMError:
             log.exception("catalog call failed")
         except Exception:  # noqa: BLE001 - a background thread must not die silently
@@ -480,12 +506,15 @@ class CatalogFastPerception(GeometryFastPerception):
                         s = replace(s, mask=None)
                     cands.append((s, c, e, off, f"{v['name']}: {n}"))
             merged = merge_views(cands)
+            also = None
+            if self.same_spot_m:
+                merged, also = same_spot(merged, self.same_spot_m)
             self.notes = [c[4] for c in merged]
             if done is not None:
                 done({"views": {v["name"]: {"vlm_s": v.get("vlm_s"), "ok": "found" in v, "found": len(v.get("found", [])),
                                             "kept": v["kept"]} for v in views},
                       "sightings": len(cands), "merged": len(merged), "seconds": round(time.monotonic() - t0, 3)})
-            self._commit(frame, T, taken, [c[0] for c in merged], [c[1] for c in merged], [c[2] for c in merged], n_found)
+            self._commit(frame, T, taken, [c[0] for c in merged], [c[1] for c in merged], [c[2] for c in merged], n_found, also)
         except Exception:  # noqa: BLE001 - a background thread must not die silently
             log.exception("catalog multi-view refresh failed")
         finally:
@@ -494,8 +523,10 @@ class CatalogFastPerception(GeometryFastPerception):
                 self.calls += 1
                 self.done.notify_all()
 
-    def _commit(self, frame, T, taken: float, segs, cells, ents, n_found: Counter) -> None:
-        """One call's objects (``instances_of``'s, ``self.notes``) into the world model, unless the bench changed since ``taken``."""
+    def _commit(self, frame, T, taken: float, segs, cells, ents, n_found: Counter, also=None) -> None:
+        """One call's objects (``instances_of``'s, ``self.notes``) into the world model, unless the bench changed since ``taken``.
+        ``also``: per object, other entries' names seen at its spot (``same_spot``), its ``also_maybe``."""
+        also = also or [[] for _ in segs]
         n_kept = Counter(e.id for e in ents)
         with self._mx:
             # The arm picked or put something down while the model looked: the frame shows the old bench (a picked
@@ -509,7 +540,7 @@ class CatalogFastPerception(GeometryFastPerception):
                 if not k:
                     log.info("catalog %s: dropped at assign (no room under its count%s)", n, ", the one in the hand" if a else "")
             notes = [n for n, k in zip(self.notes, keep) if k]
-            segs, cells, ents, assign = ([x for x, k in zip(v, keep) if k] for v in (segs, cells, ents, assign))
+            segs, cells, ents, assign, also = ([x for x, k in zip(v, keep) if k] for v in (segs, cells, ents, assign, also))
             before = {k: (t.name, t.category, t.attributes) for k, t in self.world.tracks.items() if t.category}
             present = {k for k, t in self.world.tracks.items() if t.present}
             self._seen, self._dropped = (frame, T), {k for k in n_found if n_found[k] > n_kept[k]}
@@ -522,7 +553,7 @@ class CatalogFastPerception(GeometryFastPerception):
                 elif t.missed:
                     log.info("catalog %s (%s): not reported though its spot is in view (%d/%d)", k, t.name, t.missed, self.miss_limit)
             with self.world.changed:
-                for k, e in zip(self.ids, ents):
+                for k, e, a in zip(self.ids, ents, also):
                     t = self.world.tracks[k]
                     t.last_seen = taken  # seen in this frame, not when the model answered: a change since then is newer (Agent._stale)
                     if k in before:  # named once: the object keeps its name and entry
@@ -531,6 +562,8 @@ class CatalogFastPerception(GeometryFastPerception):
                         t.category = e.id
                         t.attributes = {**t.attributes, "aliases": list(e.aliases), "graspable": e.graspable,
                                         **({"fixture": True} if e.fixture else {}), **({"container": True} if e.container else {})}
+                    if a:
+                        t.attributes = {**t.attributes, "also_maybe": a}
             for n, k, a in zip(notes, self.ids, assign):
                 log.info("catalog %s: kept -> %s%s", n, k, " (assigned by entry)" if a else "")
             self._unregistered(cells)
