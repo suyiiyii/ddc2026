@@ -7,6 +7,7 @@ back to ``DDC_VLM_*``); tests inject a scripted transport.
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import logging
@@ -16,6 +17,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+import cv2
 import numpy as np
 
 from . import planning, poses
@@ -24,7 +26,7 @@ from .manipulator import Manipulator
 from .perception import SCAN_QUERY, Detection
 from .runlog import MOTION_TOOLS, RunLog
 from .skills import FindResult, Skills
-from .vlm import Transport, _http_post
+from .vlm import Transport, _http_post, numbered
 from .geometry import invert, transform_points
 from .world import FastPerception, mosaic, Segment, Track, WorldModel, _alike, appearance, box_mask, metric_area, segment_of
 
@@ -64,6 +66,7 @@ SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，队友�
 IGNORE = "<忽略>"
 STOP_WORDS = ("停", "别动", "stop", "Stop", "STOP")  # a sentence with one of these never makes the arm move on its own
 SETTLE_OK = ("NORMAL", "NO_SOLUTION")  # arm_status in which the agent still moves on its own (put down, park)
+VIEW_NOTE = "\n- 用户消息里附的俯拍图上，物体轮廓里写的编号就是世界模型清单的编号；位置、尺寸以清单数字为准，图用来看清单里没有的信息（乱不乱、倒没倒、是什么样子）和核对清单。"
 OVERHEAR = f"""
 - 你在持续收音，会听到队友之间的闲聊，转写可能有错字。只有当这句话是对你说的（叫了"小臂"，或明显是要机械臂做事、在问你问题）才处理；否则不要调用工具，只回复 {IGNORE}"""
 
@@ -281,12 +284,17 @@ class Agent:
         if self.readonly:
             tools = [tool for tool in tools if tool[0] in READONLY_TOOL_NAMES]
             system += READONLY
-        system += self._world_note()
+        image = os.environ.get("DDC_AGENT_IMAGE", "on") != "off"  # each round sees the newest overhead view
+        system += (VIEW_NOTE if image else "") + self._world_note()
         messages = [{"role": "system", "content": system}, *self._history, {"role": "user", "content": utterance}]
         reply = "抱歉，这件事我没能在限定步数内完成。"
         self.timings = []
         n, view = 0, None  # tools so far; the overhead view after the last one
+        seen = None  # world.frame_seq of the view attached to messages
         for _ in range(self.max_steps):
+            if image and self.world.frame_seq != seen:
+                seen = self.world.frame_seq
+                self._attach_view(messages)
             t0 = time.monotonic()
             msg = self.llm.chat(messages, tool_schemas(tools))
             self.timings.append(("llm", time.monotonic() - t0))
@@ -452,6 +460,40 @@ class Agent:
         finally:
             self.runlog.event("log_frame", seconds=round(time.monotonic() - t0, 3))
 
+    def _attach_view(self, messages: list[dict]) -> None:
+        """Give the model the world's newest view, outlined and labelled with the world model's ids, as the user sees the
+        table; earlier views in ``messages`` become a line of text (only the newest one is paid for in tokens)."""
+        w = self.world
+        with w.changed:
+            frame = w.frame
+            objs = [t for t in w.objects() if t.mask is not None and t.frame_seq == w.frame_seq]
+        if frame is None:
+            return
+        rgb, dets = self._upright(frame.rgb, [Detection(t.id, t.bbox, 1.0, t.mask) for t in objs])
+        ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(numbered(rgb, dets, [t.id for t in objs]), cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if not ok:
+            return
+        for m in messages:
+            if isinstance(m["content"], list):
+                m["content"] = [p if p["type"] != "image_url" else {"type": "text", "text": "（之前的画面已省略）"} for p in m["content"]]
+        image = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpg).decode()}}
+        if messages[-1]["role"] == "user" and isinstance(messages[-1]["content"], str):  # the utterance itself: the view the user spoke over
+            messages[-1]["content"] = [{"type": "text", "text": messages[-1]["content"]}, image]
+        else:
+            messages.append({"role": "user", "content": [{"type": "text", "text": "（动作后重新看了一眼，这是最新的俯拍画面）"}, image]})
+        self.runlog.event("agent_image", bytes=len(jpg), frame_seq=w.frame_seq, ids=[t.id for t in objs])
+
+    def _upright(self, rgb: np.ndarray, dets: list[Detection]) -> tuple[np.ndarray, list[Detection]]:
+        """A view turned round (the wrist scan pose has the camera in front of the gripper) turned back to how the user
+        sees the table, or 「左边那个」 would be mirrored."""
+        w = self.world
+        if w.frame_T is None or w.frame_T[:2, 1] @ self._user_axes()[1] >= 0:
+            return rgb, dets
+        H, W = rgb.shape[:2]
+        return np.ascontiguousarray(rgb[::-1, ::-1]), [
+            Detection(d.label, (W - d.bbox[2], H - d.bbox[3], W - d.bbox[0], H - d.bbox[1]), d.score,
+                      None if d.mask is None else d.mask[::-1, ::-1]) for d in dets]
+
     def _world_note(self) -> str:
         objs = self.world.objects()
         if not objs and self.fast is None:
@@ -534,14 +576,7 @@ class Agent:
             cands = [t for t in objs if t.present and t.mask is not None and t.frame_seq == w.frame_seq]
         if frame is None or not cands:
             return []
-        rgb, dets = frame.rgb, [Detection(t.name, t.bbox, t.name_confidence, t.mask) for t in cands]
-        if w.frame_T is not None and w.frame_T[:2, 1] @ self._user_axes()[1] < 0:
-            # A view turned round (the wrist scan pose has the camera in front of the gripper): show the model the table
-            # as the user sees it, or 「左边那个」 would be mirrored.
-            H, W = rgb.shape[:2]
-            rgb = np.ascontiguousarray(rgb[::-1, ::-1])
-            dets = [Detection(d.label, (W - d.bbox[2], H - d.bbox[3], W - d.bbox[0], H - d.bbox[1]), d.score,
-                              None if d.mask is None else d.mask[::-1, ::-1]) for d in dets]
+        rgb, dets = self._upright(frame.rgb, [Detection(t.name, t.bbox, t.name_confidence, t.mask) for t in cands])
         closeups = mosaic([t.crop for t in cands]) if all(t.crop is not None for t in cands) else None  # the namer's own tiles
         picks = self.resolver.pick(rgb, dets, q, closeups)
         for i, name in picks:

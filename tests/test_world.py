@@ -343,13 +343,14 @@ def test_run_log_files_and_trace(world, world_agent, tmp_path, capsys):
     namer.close()
     run = tmp_path / "run"
     events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
-    assert [e["step"] for e in events] == ["user", "perceive", "think", "tool_start", "wait_naming", "tool", "tool", "perceive", "reply", "summary"]
+    assert [e["step"] for e in events] == ["user", "perceive", "agent_image", "think", "tool_start", "wait_naming", "tool", "tool", "perceive", "reply", "summary"]
     assert all(e["utterance_id"] == "u001" for e in events)
     assert events[-1]["llm"]["agent"]["n"] == 2 and "对话模型 2 次" in events[-1]["text"] and agent.summary == {k: v for k, v in events[-1].items() if k not in ("ts", "utterance_id", "step")}
-    assert (run / events[3]["frame"]).exists() and (run / events[5]["frame"]).exists()
+    assert (run / events[4]["frame"]).exists() and (run / events[6]["frame"]).exists()
     llm = [json.loads(line) for line in (run / "llm.jsonl").read_text().splitlines()]
     agent_calls = [c for c in llm if c["purpose"] == "agent"]
     assert len(agent_calls) == 2 and agent_calls[0]["usage"] == {"prompt_tokens": 10, "completion_tokens": 2}
+    assert (run / agent_calls[0]["request"][-1]["content"][1]["file"]).suffix == ".jpg"  # the agent's view, saved as sent
     assert "secret-key" not in (run / "llm.jsonl").read_text()
     world_log = [json.loads(line) for line in (run / "world.jsonl").read_text().splitlines()]
     assert any(e["kind"] == "named" and e["name"] == "新名字" for e in world_log)
@@ -358,6 +359,37 @@ def test_run_log_files_and_trace(world, world_agent, tmp_path, capsys):
     assert "user: 桌上有什么" in out and "LLM[agent]" in out and "-> look" in out and "summary: 耗时" in out and "named A 新名字" in out
     trace.main([str(run)])
     assert "u001  桌上有什么" in capsys.readouterr().out
+
+
+def test_each_round_carries_only_the_newest_labelled_view(world, world_agent, monkeypatch):
+    import base64
+
+    import cv2
+
+    def images(req):
+        return [p["image_url"]["url"] for m in req["messages"] if isinstance(m["content"], list) for p in m["content"] if p["type"] == "image_url"]
+
+    s = Script({"tool_calls": [call("look")]}, {"content": "有四样。"}, {"content": "好的。"})
+    agent = world_agent(s)
+    agent.fast.period = 0
+    agent.handle("桌上乱不乱")
+    first = s.requests[0]["messages"][-1]
+    assert first["role"] == "user" and first["content"][0]["text"] == "桌上乱不乱" and len(images(s.requests[0])) == 1
+    jpg = cv2.imdecode(np.frombuffer(base64.b64decode(images(s.requests[0])[0].split(",", 1)[1]), np.uint8), cv2.IMREAD_COLOR)
+    assert jpg.shape[1] <= 640
+    agent.world.frame_seq += 1  # a new look mid-utterance (as after a failed motion): the next round gets that view only
+    agent._attach_view(msgs := json.loads(json.dumps(s.requests[0]["messages"])))
+    assert len(images({"messages": msgs})) == 1 and msgs[-2]["content"][1] == {"type": "text", "text": "（之前的画面已省略）"}
+    assert msgs[-1]["role"] == "user" and "最新" in msgs[-1]["content"][0]["text"]
+    agent.world.frame_seq -= 1
+    labels = []
+    monkeypatch.setattr("ddc.agent.numbered", lambda rgb, dets, ls: (labels.extend(ls), rgb)[1])
+    agent._attach_view([{"role": "user", "content": "x"}])
+    assert sorted(labels) == sorted(t.id for t in agent.world.objects())  # the world model's ids, as in the list
+    monkeypatch.setenv("DDC_AGENT_IMAGE", "off")
+    agent.handle("好的")
+    assert images(s.requests[-1]) == [] and s.requests[-1]["messages"][-1]["content"] == "好的"
+    assert "俯拍图" in s.requests[0]["messages"][0]["content"] and "俯拍图" not in s.requests[-1]["messages"][0]["content"]
 
 
 def test_printed_text_is_parsed_strictly_listed_and_survives_a_rename(world, world_agent):

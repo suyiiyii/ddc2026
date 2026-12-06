@@ -131,7 +131,7 @@ class VLMDetector:
 
     def detect(self, rgb: np.ndarray, query: str) -> list[Detection]:
         H, W = rgb.shape[:2]
-        rgb = self._downscale(rgb)
+        rgb = downscale(rgb, self.max_width)
         h, w = rgb.shape[:2]
         text = self._ask(rgb, (PROMPT_NORM1000 if self.coords == "norm1000" else PROMPT).format(w=w, h=h, query=query))
         if self.coords == "norm1000":
@@ -151,32 +151,9 @@ class VLMDetector:
         The model sees each detection outlined (mask contour, else box) with its number from 1 written
         inside it: numbers at box corners got matched to the wrong one of two overlapping boxes. ``closeups``: the
         objects' own close-up tiles (same numbering), a second image, since printed text is unreadable at 640 px."""
-        small = self._downscale(rgb).copy()
-        h, w = small.shape[:2]
-        regions = []
-        for d in dets:
-            m = np.zeros((h, w), np.uint8)
-            if d.mask is not None:
-                m = cv2.resize(d.mask.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
-            if not m.any():
-                x0, y0, x1, y1 = (round(c * w / rgb.shape[1]) for c in d.bbox)
-                m[y0:max(y1, y0 + 1), x0:max(x1, x0 + 1)] = 1
-            regions.append(m)
-            cv2.drawContours(small, cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0], -1, (255, 255, 0), 2)
-        for i, m in enumerate(regions, 1):  # labels last so no outline crosses them
-            dist = cv2.distanceTransform(np.pad(m, 1), cv2.DIST_L2, 3)[1:-1, 1:-1]
-            cy, cx = np.unravel_index(np.argmax(dist), dist.shape)  # the point deepest inside the region
-            (tw, th), _ = cv2.getTextSize(str(i), cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
-            x, y = int(cx) - tw // 2, int(cy) + th // 2
-            cv2.rectangle(small, (x - 3, y - th - 3), (x + tw + 3, y + 4), (255, 255, 0), -1)
-            cv2.putText(small, str(i), (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 2)
+        small = numbered(rgb, dets, [str(i) for i in range(1, len(dets) + 1)], self.max_width)
         prompt = PICK_PROMPT.format(n=len(dets), query=query, closeups=CLOSEUPS_NOTE if closeups is not None else "")
         return parse_picks(self._ask(small, prompt, closeups), len(dets))
-
-    def _downscale(self, rgb: np.ndarray) -> np.ndarray:
-        H, W = rgb.shape[:2]
-        s = min(1.0, self.max_width / W)
-        return cv2.resize(rgb, (round(W * s), round(H * s)), interpolation=cv2.INTER_AREA) if s < 1.0 else rgb
 
     def _ask(self, rgb: np.ndarray, prompt: str, extra: np.ndarray | None = None) -> str:
         """The model's text answer about one image (plus an optional second one)."""
@@ -202,6 +179,38 @@ class VLMDetector:
             return resp["choices"][0]["message"]["content"]
         except (OSError, KeyError, IndexError, TypeError, ValueError) as e:
             raise VLMError(f"VLM request failed: {e!r}") from e
+
+
+def downscale(rgb: np.ndarray, max_width: int) -> np.ndarray:
+    H, W = rgb.shape[:2]
+    s = min(1.0, max_width / W)
+    return cv2.resize(rgb, (round(W * s), round(H * s)), interpolation=cv2.INTER_AREA) if s < 1.0 else rgb
+
+
+def numbered(rgb: np.ndarray, dets: list[Detection], labels: list[str], max_width: int = 640) -> np.ndarray:
+    """``rgb`` downscaled to ``max_width``, each detection outlined in cyan (mask contour, else box) with its label
+    written inside it at the point deepest inside the region: labels at box corners got matched to the wrong one of
+    two overlapping boxes."""
+    small = downscale(rgb, max_width).copy()
+    h, w = small.shape[:2]
+    regions = []
+    for d in dets:
+        m = np.zeros((h, w), np.uint8)
+        if d.mask is not None:
+            m = cv2.resize(d.mask.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
+        if not m.any():
+            x0, y0, x1, y1 = (round(c * w / rgb.shape[1]) for c in d.bbox)
+            m[y0:max(y1, y0 + 1), x0:max(x1, x0 + 1)] = 1
+        regions.append(m)
+        cv2.drawContours(small, cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0], -1, (255, 255, 0), 2)
+    for label, m in zip(labels, regions):  # labels last so no outline crosses them
+        dist = cv2.distanceTransform(np.pad(m, 1), cv2.DIST_L2, 3)[1:-1, 1:-1]
+        cy, cx = np.unravel_index(np.argmax(dist), dist.shape)  # the point deepest inside the region
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+        x, y = int(cx) - tw // 2, int(cy) + th // 2
+        cv2.rectangle(small, (x - 3, y - th - 3), (x + tw + 3, y + 4), (255, 255, 0), -1)
+        cv2.putText(small, label, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 2)
+    return small
 
 
 def parse_picks(text: str, n: int) -> list[tuple[int, str]]:

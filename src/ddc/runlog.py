@@ -150,7 +150,7 @@ class RunLog:
                 for p in m["content"]:
                     url = (p.get("image_url") or {}).get("url", "") if p.get("type") == "image_url" else ""
                     if url.startswith("data:"):
-                        parts.append({"type": "image", "file": self._save_bytes(purpose, base64.b64decode(url.split(",", 1)[1]), ".png")})
+                        parts.append({"type": "image", "file": self._save_bytes(purpose, base64.b64decode(url.split(",", 1)[1]), ".jpg" if url.startswith("data:image/jpeg") else ".png")})
                     else:
                         parts.append(p)
                 m = {**m, "content": parts}
