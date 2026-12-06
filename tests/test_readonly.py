@@ -115,13 +115,15 @@ def test_readonly_agent_offers_only_looking(rig):
     skills = Skills(rig.arm, rig.cameras["wrist"], rig.T_base_wrist(), OffCentreDetector())
     agent = Agent(skills, LLM("http://llm.invalid/v1", "k", "m", transport=transport), readonly=True)
     agent.handle("把剪刀递给我")
-    assert {t["function"]["name"] for t in sent[0]["tools"]} == {"look", "recall", "view", "history"}
+    assert {t["function"]["name"] for t in sent[0]["tools"]} == {"look", "recall", "view", "history", "get_state"}
     assert "只读" in sent[0]["messages"][0]["content"]
     for name, args in [("pick", {"target": "剪刀"}), ("point", {"target": "剪刀"}), ("inspect", {"target": "剪刀"}), ("place", {"where": "user"}), ("go_home", {})]:
         assert agent.run_tool(name, args) == {"ok": False, "error": "只读模式：机械臂不能动"}
     (res,) = agent.run_tool("look", {"query": "剪刀"})["objects"]
     assert res["id"] == "A" and res["name"] == "剪刀" and res["name_confidence"] == 0.42
     assert agent.run_tool("view", {"region": "A"})["ids_in_view"] == ["A"] and agent.run_tool("history", {"id": "A"})["ok"]
+    st = agent.run_tool("get_state", {})
+    assert st["ok"] and st["taken_over"] is None and not st["holding"]
 
 
 def test_readonly_agent_never_tries_to_park(rig, monkeypatch):

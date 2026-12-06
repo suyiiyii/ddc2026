@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
-from . import planning, poses
+from . import planning, poses, robot
 from .drawers import DrawerSkills
 from .manipulator import Manipulator
 from .perception import SCAN_QUERY, Detection
@@ -112,7 +112,16 @@ READONLY = f"""
 - 现在机械臂只读，只能看不能动：只有 look、recall、view、history 可用。要求移动、指、凑近看、抓取时，直接说明现在是只读模式做不到。
 - 画面来自机械臂腕部相机。这是网页文字控制台，不播报语音，这条覆盖上面"不要报坐标数字"：每个物体都照抄工具返回的 position_m，写成"基座坐标 (x, y, z) 米"，保留两位小数；不要自己换算成前后左右的方位词。
 - 物体名字由大模型从检测框里挑选，画面里没有要找的东西时也可能硬挑一个；name_confidence 是名字的置信度（0-1）。低于 {CONFIDENT:g} 或名字和要找的东西对不上时，说"不太确定"。"""
+# Mid-level tools (主人 12-06 via the hardware session: the agent's tools were too high-level, "move the arm to a
+# state"): state, small straight TCP moves, the gripper, named poses, two perception queries. Read-only: the queries.
+TOOLS += [
+    ("get_state", ("查机械臂现在的状态：TCP（夹爪抓取点）和指尖的基座坐标（米）、夹爪朝向 yaw（度）、是否竖直朝下、夹爪开口（厘米）和力、"
+     "手里有没有东西、arm_status、是否已接管（null = 不适用）、正在哪个命名位姿（不在任何位姿时为 null）。只查不动。"), {}),
+]
+READONLY_TOOL_NAMES |= {"get_state"}
+READONLY += "\n- 另外 get_state 也可用（只查不动）。"
 
+DOWN_TOL_DEG = 10.0  # get_state pointing_down; move_tcp / nudge refuse from a tilted pose (scan, park)
 # name_confidence of a name that came from resolve: the pick prompt gives no confidence, so stay under
 # CONFIDENT and let pick's confirm path (inspect / ask) run; names below it may be overwritten by resolve.
 RESOLVED_CONFIDENCE = 0.4
@@ -1188,6 +1197,27 @@ class Agent:
                 **{k: e[k] for k in keep if e.get(k) not in (None, "")}} for e in evs]
         arm_log = [e.describe() for e in self.log if not since_s or now - e.t <= since_s][-20:]
         return {"ok": True, "events": out, "robot_log": arm_log}
+
+
+    # -- mid-level tools -------------------------------------------------------------------------
+    def _t_get_state(self) -> dict:
+        st, arm = self.m.state(), self.skills.arm
+        T = self.skills.tcp_pose()
+        tip = (arm.flange_pose() @ [0.0, 0.0, robot.FINGERTIP_Z, 1.0])[:3]
+        q = arm.joint_angles()
+        w, f = st.get("gripper_width"), st.get("gripper_force")
+        return {"ok": True, "tcp_m": [round(float(v), 3) for v in T[:3, 3]], "fingertip_m": [round(float(v), 3) for v in tip],
+                "yaw_deg": round(float(np.degrees(self.skills._yaw())), 1), "pointing_down": self._pointing_down(T),
+                "gripper_width_cm": None if w is None else round(w * 100, 1), "gripper_force_n": None if f is None else round(float(f), 2),
+                "holding": bool(st["holding"]), "held": self.world.held, "arm_status": st["arm_status"],
+                "taken_over": getattr(arm, "_taken", None),  # RosArm only: sim / read-only have no take-over
+                "pose": next((k for k, v in self.skills.poses.items() if np.max(np.abs(q - v)) < 0.05), None)}
+
+    @staticmethod
+    def _pointing_down(T: np.ndarray) -> bool:
+        """The tool points straight down within ``DOWN_TOL_DEG`` (move_tcp / nudge only move top-down)."""
+        return bool(T[2, 2] < -np.cos(np.radians(DOWN_TOL_DEG)))
+
 
 
 def _hull(pts: np.ndarray, frame, T_base_cam: np.ndarray) -> np.ndarray:

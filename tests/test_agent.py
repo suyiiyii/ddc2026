@@ -57,7 +57,7 @@ def test_point_flow(world, make_agent):
 
 def test_tool_set_and_optional_params():
     by = {t["function"]["name"]: t["function"]["parameters"] for t in tool_schemas()}
-    assert list(by) == ["look", "pick", "place", "point", "inspect", "go_home", "recall", "view", "history"]
+    assert list(by)[:9] == ["look", "pick", "place", "point", "inspect", "go_home", "recall", "view", "history"]
     assert by["look"]["required"] == [] and by["pick"]["required"] == ["target"]
     assert by["pick"]["properties"]["confirmed"]["type"] == "boolean"
 
