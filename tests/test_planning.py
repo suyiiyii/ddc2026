@@ -292,3 +292,21 @@ def test_clutter_seed2_covered_only_what_lies_under_something():
     finally:
         rig.close()
 
+
+
+def test_into_a_container_full_or_open(feas):
+    """plan_into on points: an open 9 cm box (walls 4 cm, floor 5 mm) takes a 4 cm block over its centre, let go
+    with its bottom over the rim; a block already in it fills it; a flat-topped one is not open."""
+    from ddc.planning import INTO_DROP_M, plan_into
+
+    g = np.mgrid[0.28:0.3801:0.003, -0.13:-0.0299:0.003].reshape(2, -1).T
+    rim = np.abs(g - (0.33, -0.08)).max(1) > 0.045
+    pts = np.column_stack([g, np.where(rim, 0.04, 0.005)])
+    block = np.mgrid[-0.02:0.021:0.004, -0.02:0.021:0.004].reshape(2, -1).T
+    res = plan_into(pts, 0.04, 0.0, block, 0.0, 0.04, {}, feas, j6=0.0)
+    assert not isinstance(res, Failure), res
+    np.testing.assert_allclose(res[0], (0.33, -0.08), atol=0.01)
+    assert res[2] == pytest.approx(0.04 + 0.04 + INTO_DROP_M)
+    inside = np.column_stack([block * 1.2 + (0.33, -0.08), np.full(len(block), 0.03)])
+    assert plan_into(pts, 0.04, 0.0, block, 0.0, 0.04, {"X": inside}, feas, j6=0.0).reason == "container_full"
+    assert plan_into(pts[rim], 0.04, 0.0, block, 0.0, 0.04, {}, feas, j6=0.0).reason == "not_open"

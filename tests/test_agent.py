@@ -475,6 +475,37 @@ def test_a_side_partly_out_of_reach_says_out_of_reach_and_goes_back(make_agent):
     assert np.linalg.norm(agent.world.get(held).position[:2] - origin[:2]) < 0.03
 
 
+@pytest.mark.parametrize("inner", [(0.09, 0.09), (0.045, 0.045)])
+def test_place_into_an_open_box(tmp_path, inner):
+    """into:编号 (主人 12-06): over the opening's centre, let go just over the rim; an opening the block (4 cm) does not
+    fit in with 1 cm to spare is refused as 盒口太小, nothing moved."""
+    from ddc.sim.scene import SceneConfig, SimObject, open_box
+    from ddc.sim.world import SimWorld
+
+    red = SimObject("red_block", "box", (0.02, 0.02, 0.02), (0.85, 0.15, 0.15, 1), (0.25, 0.12))
+    world = SimWorld(SceneConfig(objects=[red, open_box("blue_box", (0.15, 0.30, 0.85, 1), (0.33, -0.08), inner, 0.04)]))
+    try:
+        world.settle(0.3)
+        cam = world.cameras["overhead"]
+        skills = Skills(world.arm, cam, cam.true_pose(), ColorDetector(), wrist=world.cameras["wrist"], poses=poses.load(tmp_path / "none.json"))
+        agent = Agent(skills, LLM("http://llm.invalid/v1", "k", "m", transport=Script()))
+        agent.run_tool("look", {})
+        box = next(t.id for t in agent.world.objects() if t.name == "blue")
+        assert agent.run_tool("pick", {"target": "红色方块"})["ok"]
+        res = agent.run_tool("place", {"where": f"into：{box}"})
+        world.settle(0.5)
+        p = world.object_pose("red_block")[:3, 3]
+        if inner[0] > 0.08:
+            assert res["ok"], res
+            assert np.abs(p[:2] - (0.33, -0.08)).max() < inner[0] / 2 - 0.015 and p[2] < 0.04, p  # in it, on its floor
+            assert not skills.holding
+        else:
+            assert res["ok"] is False and res["reason"] == "opening_small" and "盒口太小" in res["error"], res
+            assert skills.holding
+    finally:
+        world.close()
+
+
 def test_place_lets_go_at_the_grip_height(make_agent):
     """Let go as high as the fingers gripped it, not at the object's top-centre (the grip may sit lower)."""
     agent = make_agent(Script())

@@ -63,6 +63,9 @@ REASONS = {
     "out_of_reach": "够不着：离底座 {r_m} 米，能够到的是 0.15 到 0.42 米",
     "no_ik": "机械臂在这个位置和高度摆不出竖直向下的姿态",
     "no_spot": "那一带没有放得下、放下后还能再抓起来的空位",
+    "not_open": "它不是开着口的容器：看不到比边沿低的内部",
+    "opening_small": "盒口太小，手里的东西放不进去（离边沿要留 1 厘米）",
+    "container_full": "盒子满了，里面的东西占着地方，放不进去",
 }
 SUGGEST = {
     "covered": "先把 {by} 挪开再抓",
@@ -73,6 +76,9 @@ SUGGEST = {
     "out_of_reach": "请用户把它往机械臂这边推一点",
     "no_ik": "请用户把它往中间挪一点",
     "no_spot": "换一个地方放，或先把那里的东西挪开",
+    "not_open": "确认盒子开着口，或换一个地方放",
+    "opening_small": "换一个大点的盒子，或请用户直接放进去",
+    "container_full": "先把盒子里的东西拿出来，或换一个盒子",
 }
 
 
@@ -404,6 +410,69 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
                 continue
             return xy, ap, spot
     return Failure("no_spot", {"why": last.reason} if last else {})
+
+
+INTO_RIM_M = 0.01  # a container's opening: its points at least this far under its rim
+INTO_DROP_M = 0.015  # into a container: let go with the held object's bottom this far over the rim
+
+
+def plan_into(box: np.ndarray, grip_z: float, yaw: float, shape: np.ndarray, shape_yaw: float, width: float,
+              others: dict[str, np.ndarray], feas: Feasibility, j6: float | None = None
+              ) -> tuple[np.ndarray, Approach, float] | Failure:
+    """(grip point where L1 lets go, its checked approach, the release top z L1 takes) for putting the held object into
+    the open container whose points are ``box``. The opening is the part of it ``INTO_RIM_M`` under its rim (the 95th
+    percentile height); the object's middle goes over the opening point farthest from the rim and from what lies in it,
+    its outline ``PLACE_CLEAR_M`` inside both, the fingers' sweep (letting go) off anything above the fingertips, the
+    object's bottom ``INTO_DROP_M`` over the rim. ``grip_z``: the fingers' height over the object's bottom (as gripped on
+    the table); the rest as ``plan_place``. Refuses with not_open / opening_small / container_full / out_of_reach / no_ik."""
+    rim = float(np.percentile(box[:, 2], 95))
+    low = box[:, 2] < rim - INTO_RIM_M
+    if low.sum() < 10:
+        return Failure("not_open")
+    inside, walls = box[low, :2], box[~low]
+    O = np.concatenate(list(others.values())) if others else np.zeros((0, 3))
+    contents = O[cKDTree(inside).query(O[:, :2])[0] < 0.01] if len(O) else O  # what lies over the opening
+    c = shape.mean(0) if len(shape) else np.zeros(2)
+    turns = [wrap(yaw)] + ([wrap(yaw + d) for d in CARRY_TURNS] if j6 is not None else [])
+    release_z = release_height(grip_z + rim + INTO_DROP_M)
+    tip_z = release_z - FINGERTIP_BELOW_TCP
+    half_open = (width + RELEASE_MARGIN_M) / 2 + FINGER_T
+    fingers = np.mgrid[-half_open : half_open + 1e-9 : 0.004, -FINGER_W / 2 : FINGER_W / 2 + 1e-9 : 0.004].reshape(2, -1).T
+
+    def fits(obstacles: np.ndarray) -> list[tuple[float, np.ndarray]]:
+        """(gripper yaw, grip xy) for each yaw at which the outline sits ``PLACE_CLEAR_M`` off ``obstacles``."""
+        tree = cKDTree(obstacles[:, :2])
+        centre = inside[int(np.argmax(tree.query(inside)[0]))]
+        out = []
+        for t in turns:
+            R = np.array([[np.cos(t - shape_yaw), -np.sin(t - shape_yaw)], [np.sin(t - shape_yaw), np.cos(t - shape_yaw)]])
+            xy = centre - R @ c
+            if tree.query(shape @ R.T + xy)[0].min() >= PLACE_CLEAR_M:
+                out.append((t, xy))
+        return out
+
+    if not fits(walls):
+        return Failure("opening_small")
+    ok = fits(np.vstack([walls, contents]))
+    if not ok:
+        return Failure("container_full")
+    high = np.vstack([walls, contents])
+    high = high[high[:, 2] > tip_z - FREE_TOL_M]  # what the fingers could catch letting go
+    high_tree = cKDTree(high[:, :2]) if len(high) else None
+    last = None
+    for t, xy in ok:
+        a, b = np.array([np.cos(t), np.sin(t)]), np.array([-np.sin(t), np.cos(t)])
+        if high_tree is not None and high_tree.query(fingers[:, :1] * a + fingers[:, 1:] * b + xy)[0].min() < PLACE_CLEAR_M:
+            last = last or Failure("opening_small")
+            continue
+        ap = feas.top_down(xy, release_z, t, j6=j6)
+        if isinstance(ap, Infeasible):
+            last = Failure("out_of_reach", {"r_m": round(ap.r, 3)}) if ap.reason == "out_of_reach" else Failure("no_ik")
+            continue
+        if abs(wrap(ap.yaw - t)) > 1e-6:
+            continue  # L1 would turn it the other way round here
+        return xy, ap, grip_z + rim + INTO_DROP_M
+    return last or Failure("no_ik")
 
 
 from . import grasp_net  # noqa: E402

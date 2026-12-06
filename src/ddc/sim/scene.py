@@ -98,6 +98,19 @@ def default_objects() -> list[SimObject]:
     ]
 
 
+def open_box(name: str, rgba, xy, inner: tuple[float, float], depth: float, wall: float = 0.005, yaw: float = 0.0) -> SimObject:
+    """An open-topped box (floor and four walls), ``inner`` (x, y) metres inside, ``depth`` tall."""
+    L, W, h = inner[0] / 2 + wall, inner[1] / 2 + wall, depth / 2
+    parts = (
+        SimPart("box", (L, W, wall / 2), (0, 0, -h + wall / 2), rgba, mass=0.03),
+        SimPart("box", (wall / 2, W, h), (L - wall / 2, 0, 0), rgba, mass=0.02),
+        SimPart("box", (wall / 2, W, h), (-L + wall / 2, 0, 0), rgba, mass=0.02),
+        SimPart("box", (L, wall / 2, h), (0, W - wall / 2, 0), rgba, mass=0.02),
+        SimPart("box", (L, wall / 2, h), (0, -W + wall / 2, 0), rgba, mass=0.02),
+    )
+    return SimObject(name, "compound", (L, W, h), rgba, xy, yaw=yaw, mass=0.11, parts=parts)
+
+
 def _pliers(name: str, handle_rgba, xy, yaw: float, *, cutters: bool = False) -> SimObject:
     from .dimensions import tool_m
 
