@@ -23,6 +23,7 @@ import dataclasses
 import json
 import os
 import re
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -218,7 +219,10 @@ class HybridDetector:
         self.yoloe, self.vlm, self.max_candidates = yoloe, vlm, max_candidates
 
     def detect(self, rgb: np.ndarray, query: str) -> list[Detection]:
+        t0 = time.monotonic()
         dets = self.yoloe.detect(rgb, SCAN_QUERY)[:self.max_candidates]
+        t1 = time.monotonic()
+        self.seconds = {"yoloe_s": round(t1 - t0, 3), "vlm_s": 0.0}  # this call's split, for Skills.scan's timing
         if not dets:
             return []
         try:
@@ -226,4 +230,6 @@ class HybridDetector:
         except RuntimeError as e:  # VLMError
             print(f"  (视觉大模型不可用，改用 YOLOE 自带名字: {e})", flush=True)
             return match(dets, query)
+        finally:
+            self.seconds["vlm_s"] = round(time.monotonic() - t1, 3)
         return [dataclasses.replace(dets[i], label=name or dets[i].label) for i, name in picks]

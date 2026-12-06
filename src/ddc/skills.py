@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
@@ -135,16 +136,23 @@ class Skills:
                 return FindResult(det, loc, frame)
         return None
 
-    def scan(self, park: bool = True, query: str = SCAN_QUERY) -> list[FindResult]:
+    def scan(self, park: bool = True, query: str = SCAN_QUERY, timing: dict | None = None) -> list[FindResult]:
         """Every object matching ``query`` (default: anything graspable) in the overhead view,
-        localised; detector order (best first)."""
+        localised; detector order (best first). ``timing``: filled with each stage's seconds (the run log's look_stages)."""
+        t0 = time.monotonic()
         frame = self._overhead_frame(park)
         T = self._T_overhead()
+        t1 = time.monotonic()
+        dets = self.detector.detect(frame.rgb, query)
+        t2 = time.monotonic()
         out = []
-        for det in self.detector.detect(frame.rgb, query):
+        for det in dets:
             loc = locate(det, frame, T)
             if loc is not None:
                 out.append(FindResult(det, loc, frame))
+        if timing is not None:
+            timing.update(park_frame_s=round(t1 - t0, 3), detect_s=round(t2 - t1, 3), locate_s=round(time.monotonic() - t2, 3),
+                          detections=len(dets), **getattr(self.detector, "seconds", {}))
         return out
 
     def _T_overhead(self) -> np.ndarray:

@@ -200,9 +200,12 @@ def test_estop_mid_pick_fails_the_tool_and_refuses_the_next(world, make_agent):
 
 def test_look_query_filters_and_result_is_json(make_agent):
     s = Script({"tool_calls": [call("look", query="红色方块")]}, {"content": "在桌上。"})
-    make_agent(s).handle("红色方块在哪")
+    agent = make_agent(s)
+    agent.handle("红色方块在哪")
     (res,) = tool_results(s)  # the tool message was JSON-encoded, so numpy types did not leak
-    assert res["ok"] and [o["name"] for o in res["objects"]] == ["red"] and res["objects"][0]["can_pick"] == "能抓"
+    # An on-demand look does not plan (seconds per object on the board): the verdict comes with the next world note.
+    assert res["ok"] and [o["name"] for o in res["objects"]] == ["red"] and "can_pick" not in res["objects"][0]
+    assert "能抓" in agent._world_note()
 
 
 def test_ids_stay_stable_across_looks_and_moves(world, make_agent):

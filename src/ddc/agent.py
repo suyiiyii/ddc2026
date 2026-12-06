@@ -430,7 +430,7 @@ class Agent:
             raise
         finally:
             self._join("_heights_job")
-            if self.fast is not None:  # ~70 ms of planning per object, off the next utterance's path to its preface
+            if self.fast is not None or self.world.objects():  # planning per object (~0.7 s each in the sim), off the next utterance's path
                 self._note_job = threading.Thread(target=self._world_note, name="world-note", daemon=True)
                 self._note_job.start()
             self.summary = self.runlog.end(reply)
@@ -645,16 +645,20 @@ class Agent:
             if getattr(self.world.frame, "depth_m", None) is not None:  # the mid-level tools' height map too, the arm as it is now
                 if wait:
                     self._heights(self.world.frame, self.world.frame_T)
-                    return
-                try:  # the arm as it is with this frame: a tool may move it before the thread is done
-                    arm = arm_line(self.skills.arm), self.skills.tcp_pose()
-                except Exception:  # noqa: BLE001 - as in _heights: no map update, the mid-level tools refuse
-                    log.exception("height map: no arm state")
-                    return
-                self._join("_heights_job")
-                self._heights_job = threading.Thread(target=self._heights, args=(self.world.frame, self.world.frame_T, arm),
-                                                     name="heights", daemon=True)
-                self._heights_job.start()
+                else:
+                    self._heights_later(self.world.frame, self.world.frame_T)
+
+    def _heights_later(self, frame, T) -> None:
+        """``_heights(frame, T)`` in the background while the LLM thinks (~0.3 s on the laptop, seconds on the board);
+        ``_heights()`` and the end of the utterance wait for it."""
+        try:  # the arm as it is with this frame: a tool may move it before the thread is done
+            arm = arm_line(self.skills.arm), self.skills.tcp_pose()
+        except Exception:  # noqa: BLE001 - as in _heights: no map update, the mid-level tools refuse
+            log.exception("height map: no arm state")
+            return
+        self._join("_heights_job")
+        self._heights_job = threading.Thread(target=self._heights, args=(frame, T, arm), name="heights", daemon=True)
+        self._heights_job.start()
 
     def _scan_blocked(self) -> str | None:
         """Why the arm must not go to the scan pose to look now, or None: stopped (e-stop, a stop word, a tool said
@@ -877,7 +881,7 @@ class Agent:
     def _describe(self, t: Track) -> dict:
         out = {"id": t.id, "name": t.name or "命名中", "name_confidence": round(float(t.name_confidence), 2),
                "position_m": [round(float(v), 3) for v in t.position], "size_cm": t.size_cm(),
-               "can_pick": self._can_pick(t)}
+               **({"can_pick": v} if (v := self._can_pick(t, plan=self.fast is not None)) is not None else {})}
         if text := t.attributes.get("text"):
             out["text"] = text  # printed on the object: the strongest identity evidence
         if t.pending:
@@ -893,11 +897,22 @@ class Agent:
                 self.runlog.event("wait_naming", seconds=round(time.monotonic() - t0, 3), done=done)
             ids = self._resolve(query) if query else [t.id for t in self.world.objects()]
         else:
-            ids = self._observe(self.skills.scan(park=not self.readonly, query=query or SCAN_QUERY), full=not query)  # read-only: never try to move
+            stages = {}
+            found = self.skills.scan(park=not self.readonly, query=query or SCAN_QUERY, timing=stages)  # read-only: never try to move
+            t0 = time.monotonic()
+            ids = self._observe(found, full=not query)
+            t1 = time.monotonic()
             if not self.readonly:  # read-only: no joint reads on a look (height_at reads its own frame)
-                self._heights()  # the mid-level tools' height map, seen with the arm parked
+                if found and getattr(found[0].frame, "depth_m", None) is not None:  # this look's frame, arm parked
+                    self._heights_later(found[0].frame, self.skills._T_overhead())
+                else:  # nothing seen: no frame of this look to reuse
+                    self._heights()
+            stages.update(observe_s=round(t1 - t0, 3), heights_s=round(time.monotonic() - t1, 3))
+        t0 = time.monotonic()
         self._record("look", query or f"{len(ids)} 个物体", True)
         objects = [self._describe(t) for k in ids if (t := self.world.get(k)) is not None]
+        if self.fast is None:
+            self.runlog.event("look_stages", **stages, describe_s=round(time.monotonic() - t0, 3), objects=len(objects))
         if not objects:
             return {"ok": False, "error": "没有找到" + (query or "物体")}
         out = {"ok": True, "objects": objects, **({"holding": self.world.held} if self.world.held else {})}
@@ -1062,14 +1077,17 @@ class Agent:
         return planning.plan_grasp(self._points(t), self._others(t.id), self.skills.feas, n,
                                    source=planning.candidate_source if net else None)
 
-    def _can_pick(self, t: Track) -> str:
-        """The planner's verdict for the world note and look(): 能抓, or 不能抓 and why. Cached per world version."""
+    def _can_pick(self, t: Track, plan: bool = True) -> str | None:
+        """The planner's verdict for the world note and look(): 能抓, or 不能抓 and why. Cached per world version.
+        ``plan=False`` (an on-demand look): only a verdict already cached, else None; the world note after the reply plans."""
         if self.readonly:  # no motion, no planner: only whether it lies in the reach ring
             return "够得着" if self.skills.ws.contains_xy(t.position) else "够不着"
         self._join("_note_job")  # one writer of the verdict cache at a time
         # A new frame of an unchanged world keeps the verdict; r_max: one taken under an override's widening is not reused.
         key = (t.id, self.world.version, self.world.held, self.skills.ws.r_max)
         if key not in self._pick_notes:
+            if not plan:
+                return None
             if any(k[1:] != key[1:] for k in self._pick_notes):  # the world changed: the old verdicts are stale
                 self._pick_notes.clear()
             plan = self._grasp_plan(t, n=1)
