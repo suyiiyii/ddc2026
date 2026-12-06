@@ -104,6 +104,7 @@ def test_network_seeds_go_through_the_same_checks_and_come_first(feas):
     plan = plan_grasp(pts, {}, feas, 3, source=lambda *_: _fake_hint([(np.array([0.30, 0.02]), np.pi / 2)]))
     assert [c.source for c in plan] == ["net", "geometry", "geometry"]
     assert abs(plan[0].width - 0.02) < 0.004 and abs(plan[0].point[2] - 0.02) < 1e-6 and abs(plan[0].yaw - np.pi / 2) < 1e-9
+    assert plan[0].open_w is not None and plan[0].open_w >= plan[0].width  # from the same finger-zone check
     off = plan_grasp(pts, {}, feas, 3, source=lambda *_: _fake_hint([(np.array([0.40, 0.10]), 0.0)]))
     assert all(c.source == "geometry" for c in off)
     big = bar(0.30, 0.0, 0.12, 0.12)
