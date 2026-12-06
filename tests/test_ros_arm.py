@@ -118,10 +118,13 @@ class FakeRos:
         self.closed = True
 
 
+OLD_BOX = (np.array([0.05, -0.42, rb.TABLE_Z - 0.003]), np.array([0.40, 0.42, 0.55]))  # the box these cases were set in (before T14)
+
+
 def make(state=None, ros=None, owners=lambda: [], take_over=True, **kw):
     state = state or FakeState()
     ros = ros or FakeRos(state)
-    kw = {"box": rb.DEFAULT_BOX, "zone": None, "camera": CAMERA, **kw}
+    kw = {"box": OLD_BOX, "zone": None, "camera": CAMERA, **kw}
     arm = rb.RosArm(state, ros=ros, owners=owners, listen=0.0, **kw)
     arm.RATE = 1000.0  # same path, sent faster: keeps the tests quick
     if take_over:
@@ -320,7 +323,8 @@ def test_fingertips_follow_the_opening():
     assert arm.set_gripper(0.098) is False and arm.status()["arm_status"] == "OUTSIDE_SAFETY_BOX"
 
 
-def test_radius_and_camera_are_checked():
+def test_radius_and_camera_are_checked(monkeypatch):
+    monkeypatch.setattr(rb, "MAX_RADIUS", 0.50)  # the radius before T14 (now 0.58): the case was set at it
     arm, _, _ = make(box=(np.array([-1.0, -1.0, -1.0]), np.array([1.0, 1.0, 1.0])))
     q = down(0.45, 0.0, 0.06)
     assert arm._why_outside(q, 0.0) is None and "from the base axis" in arm._why_outside(q, 0.098)  # far fingertip at 0.509 m
@@ -408,7 +412,7 @@ def test_move_l_splits_a_long_line_and_checks_every_segment():
 
 
 def test_move_l_stops_at_the_segment_that_leaves_the_region():
-    lo, hi = rb.DEFAULT_BOX
+    lo, hi = OLD_BOX
     start = rb.fk(robot.READY_JOINTS)
     arm, state, ros = make(box=(lo, np.array([start[0, 3] + 0.11, hi[1], hi[2]])))  # open fingertips 5 cm ahead of the flange: ~6 cm to go
     T = start.copy()

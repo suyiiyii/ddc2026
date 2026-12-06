@@ -5,7 +5,7 @@ import pytest
 
 from ddc import poses, robot
 from ddc.perception import ColorDetector
-from ddc.skills import Skills
+from ddc.skills import Skills, Workspace
 
 
 @pytest.fixture
@@ -13,7 +13,7 @@ def skills(world, tmp_path):
     world.settle(0.3)
     cam = world.cameras["overhead"]
     return Skills(world.arm, cam, cam.true_pose(), ColorDetector(), wrist=world.cameras["wrist"],
-                  poses=poses.load(tmp_path / "poses.json"))
+                  poses=poses.load(tmp_path / "poses.json"), workspace=Workspace(r_max=0.42, transit_z=0.14))  # lifts measured at 0.14
 
 
 OBJECTS = [("red_block", "red"), ("green_block", "green"), ("yellow_block", "yellow"), ("blue_cylinder", "blue")]

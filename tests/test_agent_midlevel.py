@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from ddc import robot
-from tests.test_agent import Script, call, make_agent, tool_results  # noqa: F401 - make_agent is a fixture
+from tests.test_agent import Script, call, make_agent, old_reach, tool_results  # noqa: F401 - make_agent is a fixture
 from tests.test_ros_arm import fake_ros_modules  # noqa: F401 - a fixture
 
 from ddc.interfaces import CameraIntrinsics, RGBDFrame
@@ -333,7 +333,7 @@ def test_bad_arguments_and_arm_reasons_are_chinese(make_agent):
 
 def test_save_pose_refuses_low_poses_and_keeps_sim_poses_in_memory(world, make_agent, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    agent = make_agent(Script(), poses_file=None)
+    agent = old_reach(make_agent(Script(), poses_file=None))  # transit 0.14: ready less 3 cm is under it
     here = ready_and_looked(agent)
     assert "过渡高度" in (agent.run_tool("nudge", {"dz": -0.03}) and agent.run_tool("save_pose", {"name": "low"}))["error"]
     assert agent.run_tool("nudge", {"dz": 0.05})["ok"]

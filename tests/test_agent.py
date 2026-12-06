@@ -9,7 +9,14 @@ import pytest
 from ddc import poses, robot
 from ddc.agent import LLM, Agent, tool_schemas
 from ddc.perception import ColorDetector
-from ddc.skills import Skills
+from ddc.skills import Skills, Workspace
+
+OLD_WS = dict(r_max=0.42, transit_z=0.14)  # the envelope before T14 made the board's 0.50 / 0.10 the default: cases measured in it
+
+
+def old_reach(agent):
+    agent.skills.ws = agent.skills.feas.ws = Workspace(**OLD_WS)
+    return agent
 
 
 def call(name, cid="c1", **args):
@@ -400,7 +407,7 @@ def test_place_keeps_off_long_objects(make_agent):
     from ddc.perception import Located
     from ddc.world import Segment
 
-    agent = make_agent(Script())
+    agent = old_reach(make_agent(Script()))
     agent.world.tracks.clear()
     scissors = Segment(Located(np.array([0.37, 0.0, 0.015]), 0.015, 100, 0.19, 0.06, 0.0), (0, 0, 1, 1), None, np.zeros(14), area=1e-3)
     agent.world.observe([scissors], "t", full=False)  # short axis along x: x 0.34-0.40, y -0.095-0.095
@@ -415,7 +422,7 @@ def test_place_on_a_side_of_the_reference(make_agent):
     from ddc.perception import Located
     from ddc.world import Segment
 
-    agent = make_agent(Script())
+    agent = old_reach(make_agent(Script()))
     agent.world.tracks.clear()
     scissors = Segment(Located(np.array([0.30, 0.0, 0.015]), 0.015, 100, 0.19, 0.06, 0.0), (0, 0, 1, 1), None, np.zeros(14), area=1e-3)
     agent.world.observe([scissors], "t", full=False)  # short axis along x: x 0.27-0.33, y -0.095-0.095
@@ -461,7 +468,7 @@ def test_a_side_partly_out_of_reach_says_out_of_reach_and_goes_back(make_agent):
     from ddc.perception import Located
     from ddc.world import Segment
 
-    agent = make_agent(Script())
+    agent = old_reach(make_agent(Script()))
     assert agent.run_tool("pick", {"target": "红色方块"})["ok"]
     held, origin = agent.world.held, agent.world.held_from.copy()
     for k in [k for k in agent.world.tracks if k != held]:  # the scissors where the green block is: the model only
@@ -488,7 +495,8 @@ def test_place_into_an_open_box(tmp_path, inner):
     try:
         world.settle(0.3)
         cam = world.cameras["overhead"]
-        skills = Skills(world.arm, cam, cam.true_pose(), ColorDetector(), wrist=world.cameras["wrist"], poses=poses.load(tmp_path / "none.json"))
+        skills = Skills(world.arm, cam, cam.true_pose(), ColorDetector(), wrist=world.cameras["wrist"], poses=poses.load(tmp_path / "none.json"),
+                        workspace=Workspace(**OLD_WS))  # at transit 0.10 a 4 cm box is box_too_high (the held block clears its rim only above it)
         agent = Agent(skills, LLM("http://llm.invalid/v1", "k", "m", transport=Script()))
         agent.run_tool("look", {})
         box = next(t.id for t in agent.world.objects() if t.name == "blue")
@@ -1009,7 +1017,7 @@ def test_user_zone_x_default_and_range(make_agent, monkeypatch):
     from ddc.skills import Workspace
 
     np.testing.assert_allclose(make_agent(Script())._grid((0, 0), user=True)[0], 0.365)
-    for bad in ("0.28", "0.43"):  # below the grid centre; past the default reach 0.42
+    for bad in ("0.28", "0.51"):  # below the grid centre; past the default reach 0.50
         monkeypatch.setenv("DDC_USER_ZONE_X", bad)
         with pytest.raises(ValueError):
             Workspace()
