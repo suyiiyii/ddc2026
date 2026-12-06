@@ -492,7 +492,15 @@ def test_place_into_an_open_box(tmp_path, inner):
         agent.run_tool("look", {})
         box = next(t.id for t in agent.world.objects() if t.name == "blue")
         assert agent.run_tool("pick", {"target": "红色方块"})["ok"]
+        scan, parked = skills.scan, []
+
+        def no_park_holding(park=True, **kw):  # review 12-06: the re-look parked, tool axis level, block in hand
+            parked.append(park and skills.holding)
+            return scan(park=park, **kw)
+
+        skills.scan = no_park_holding
         res = agent.run_tool("place", {"where": f"into：{box}"})
+        assert parked and not any(parked)
         world.settle(0.5)
         p = world.object_pose("red_block")[:3, 3]
         if inner[0] > 0.08:

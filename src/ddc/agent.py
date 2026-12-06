@@ -76,7 +76,7 @@ TOOLS = [
     ("place", ("把手里的东西放到桌上并松开，会在那一带自动找放得下、不压别的东西、放下后还能再抓起来的空位。where 写法：user（桌上靠近用户的一侧，递给用户用它）；"
      "我的右上/我的左下…（靠近用户那条区域里的九宫格方位，用户说\"我的…\"时原样带上\"我的\"）；左上/上/右上/左/中/右/左下/下/右下（整张桌面的九宫格方位）；方位都按俯拍画面；back（放回抓起的位置）；slot_N（工具盒格位，可用格位见 recall 的 slots）；"
      "next_to:编号（放到某物体旁边，哪一侧都行）；next_to:编号:方位（放到它的某一侧：另一边=越过它、和手里东西原来所在相反的那侧，"
-     "左/右/上/下=俯拍画面里它的那一侧，我这边=靠用户那侧，机械臂那边；用户说了哪一侧就必须带方位，那一侧够不着或放不下会失败，如实告诉用户，不要改放到别的侧）；into:编号（放进某个开着口的盒子 / 容器里：对准盒口中心，在边沿上方松手；盒口太小、盒子满了、够不着时失败并说明原因，如实告诉用户）；x,y（基座坐标，米；精确点位，放不了就失败并说明原因、不自动挪）。"), {"where": "放置位置，写法见说明"}),
+     "左/右/上/下=俯拍画面里它的那一侧，我这边=靠用户那侧，机械臂那边；用户说了哪一侧就必须带方位，那一侧够不着或放不下会失败，如实告诉用户，不要改放到别的侧）；into:编号（放进某个开着口的盒子 / 容器里：对准盒口中心，在边沿上方松手；盒口太小、盒子满了、盒子太高、够不着时失败并说明原因，如实告诉用户）；x,y（基座坐标，米；精确点位，放不了就失败并说明原因、不自动挪）。"), {"where": "放置位置，写法见说明"}),
     ("point", "把夹爪悬停在物体正上方，指给用户看。", {"target": TARGET}),
     ("inspect", "用腕部相机凑近看物体并再认一次，返回看到的名字和是否确认（confirmed）。会移动机械臂。", {"target": TARGET}),
     ("go_home", "机械臂回到待命姿态。", {}),
@@ -882,11 +882,14 @@ class Agent:
     def _into(self, where: str, held: str, origin: np.ndarray) -> tuple[np.ndarray, float] | dict:
         """``into:编号``: (where L1 lets go, the gripper's yaw) over the open container's opening (``planning.plan_into``),
         or why not (盒口太小 / 盒子满了 / 够不着 / not open)."""
-        # The opening and what lies in it as they are now, from a fresh look (the one before the pick may be stale).
+        # The opening and what lies in it as they are now, from a fresh look (the one before the pick may be stale; a
+        # query look since leaves only a footprint rectangle of it). Never from the park pose: it would carry the held
+        # object there, tool axis level. With the camera on the arm (scan_pose) _perceive skips while holding: the
+        # last look stands.
         if self.fast is not None:
             self._perceive("into")
         else:
-            self._observe(self.skills.scan(), full=True)
+            self._observe(self.skills.scan(park=False), full=True)
         box = self.world.get(where.replace("：", ":").split(":", 1)[1].strip().upper())
         if box is None:
             return {"ok": False, "error": f"不认识 {where}，先 look 拿编号"}

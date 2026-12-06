@@ -294,19 +294,60 @@ def test_clutter_seed2_covered_only_what_lies_under_something():
 
 
 
-def test_into_a_container_full_or_open(feas):
-    """plan_into on points: an open 9 cm box (walls 4 cm, floor 5 mm) takes a 4 cm block over its centre, let go
-    with its bottom over the rim; a block already in it fills it; a flat-topped one is not open."""
-    from ddc.planning import INTO_DROP_M, plan_into
+BLOCK = np.mgrid[-0.02:0.021:0.004, -0.02:0.021:0.004].reshape(2, -1).T  # a 4 cm block's outline around its grip
 
-    g = np.mgrid[0.28:0.3801:0.003, -0.13:-0.0299:0.003].reshape(2, -1).T
-    rim = np.abs(g - (0.33, -0.08)).max(1) > 0.045
-    pts = np.column_stack([g, np.where(rim, 0.04, 0.005)])
-    block = np.mgrid[-0.02:0.021:0.004, -0.02:0.021:0.004].reshape(2, -1).T
-    res = plan_into(pts, 0.04, 0.0, block, 0.0, 0.04, {}, feas, j6=0.0)
+
+def open_box_cloud(inner=(0.09, 0.09), depth=0.04, wall=0.005, c=(0.30, 0.0), floor=0.005, hide_near=False):
+    """Top-down points of an open box: wall tops at ``depth``, the floor at ``floor`` (None: not seen, a floor thin
+    enough to pass for the table); ``hide_near``: the floor's half towards the camera (+x) hidden by the near wall."""
+    g = np.mgrid[-inner[0] / 2 - wall : inner[0] / 2 + wall + 1e-9 : 0.003, -inner[1] / 2 - wall : inner[1] / 2 + wall + 1e-9 : 0.003].reshape(2, -1).T
+    wall_pt = (np.abs(g[:, 0]) > inner[0] / 2) | (np.abs(g[:, 1]) > inner[1] / 2)
+    keep = wall_pt | ((floor is not None) & ~(hide_near & (g[:, 0] > 0)))
+    z = np.where(wall_pt, depth, floor if floor is not None else 0.0)
+    return np.column_stack([g[keep] + c, z[keep]])
+
+
+def into(pts, feas, others=None, grip_z=0.04, shape=BLOCK):
+    from ddc.planning import plan_into
+
+    return plan_into(pts, grip_z, 0.0, shape, 0.0, 0.04, others or {}, feas, j6=0.0)
+
+
+def test_into_aims_at_the_opening_from_the_box_outline(feas):
+    """Review 12-06: the rim was the 95th percentile height, so a lid standing on one edge became "the rim", the real
+    rim "inside", and the aim went to the far corner; a deep box's hidden near floor read as 盒口太小. Now the opening is
+    the outline less its walls; what stands in it is in the way."""
+    from ddc.planning import INTO_DROP_M
+
+    res = into(open_box_cloud(), feas)  # plain 9 cm box: over its centre, bottom over the rim
     assert not isinstance(res, Failure), res
-    np.testing.assert_allclose(res[0], (0.33, -0.08), atol=0.01)
+    np.testing.assert_allclose(res[0], (0.30, 0.0), atol=0.01)
     assert res[2] == pytest.approx(0.04 + 0.04 + INTO_DROP_M)
-    inside = np.column_stack([block * 1.2 + (0.33, -0.08), np.full(len(block), 0.03)])
-    assert plan_into(pts, 0.04, 0.0, block, 0.0, 0.04, {"X": inside}, feas, j6=0.0).reason == "container_full"
-    assert plan_into(pts[rim], 0.04, 0.0, block, 0.0, 0.04, {}, feas, j6=0.0).reason == "not_open"
+    box = open_box_cloud(inner=(0.14, 0.15))
+    ly = np.arange(-0.08, 0.0801, 0.003)
+    lid = np.array([(0.30 + 0.075 - 0.002, y, z) for y in ly for z in np.arange(0.0, 0.081, 0.005)])  # 8 cm lid up on +x
+    res = into(np.vstack([box, lid]), feas)
+    assert not isinstance(res, Failure) and np.linalg.norm(res[0] - (0.30, 0.0)) < 0.015, res
+    assert res[2] == pytest.approx(0.04 + 0.04 + INTO_DROP_M)  # its rim, not the lid's top
+    s = np.linspace(0, 1, 25)  # a ruler leaning from the floor at x -4 cm onto the -x wall, up past the rim
+    ruler = np.array([(0.30 - 0.04 - 0.03 * u, y, 0.005 + 0.065 * u) for u in s for y in np.arange(-0.06, -0.029, 0.003)])
+    res = into(np.vstack([box, ruler]), feas)
+    assert not isinstance(res, Failure), res
+    assert np.linalg.norm(ruler[:, :2] - res[0], axis=1).min() >= 0.02 + 0.01 - 1e-6  # the block's half + clearance
+    deep = open_box_cloud(inner=(0.10, 0.10), depth=0.08, hide_near=True)  # near half of the floor hidden
+    res = into(deep, feas, grip_z=0.01)
+    assert not isinstance(res, Failure) and np.linalg.norm(res[0] - (0.30, 0.0)) < 0.01, res
+    assert not isinstance(into(open_box_cloud(floor=None), feas), Failure)  # floor dropped as table: still open
+
+
+def test_into_refusals(feas):
+    assert into(open_box_cloud(inner=(0.045, 0.045)), feas).reason == "opening_small"
+    inside = np.column_stack([BLOCK * 1.2 + (0.30, 0.0), np.full(len(BLOCK), 0.03)])
+    assert into(open_box_cloud(), feas, {"X": inside}).reason == "container_full"
+    assert into(open_box_cloud(depth=0.12), feas).reason == "box_too_high"  # not 盒口太小
+    closed = open_box_cloud(floor=0.04)  # a lid on: flat at the rim
+    assert into(closed, feas).reason == "not_open"
+    tray = open_box_cloud()
+    tray = tray[~((tray[:, 1] < -0.045) & (tray[:, 2] > 0.01))]  # no wall on -y: the floor runs to the edge
+    tray = np.vstack([tray, np.column_stack([np.arange(0.25, 0.35, 0.003), np.full(34, -0.05), np.full(34, 0.005)])])
+    assert into(tray, feas).reason == "not_open"
