@@ -175,8 +175,9 @@ DRAWER_TOOLS = [
     ("close_drawer", "重放当前抽屉的关合示教。手里拿着东西时先递出去。完成轨迹不等于传感器确认位置。", {"drawer": "当前抽屉编号，如 r1c2"}),
 ]
 DRAWER_TOOL_NAMES = frozenset({"pick", "place", "recall"})
-REPLAY_DRAWER = frozenset({"open_drawer", "close_drawer"})  # hidden on the real arm: the teammate's put_into_drawer
 TEAMMATE_TOOLS = frozenset({"pick_into_box", "put_into_drawer"})  # teammate.tools(), real arm only
+# On the real arm these names run the teammate's drawer flow / read his memory (teammate.tools()), not our replay
+TEAMMATE_DRAWER = frozenset({"open_drawer", "close_drawer", "drawer_lookup"})
 # Read-only backend (the teammate's stack drives the arm): look, never move.
 READONLY_TOOL_NAMES = frozenset({"look", "recall", "view", "history"})
 READONLY = f"""
@@ -572,7 +573,7 @@ class Agent:
             tools = [tool for tool in TOOLS if tool[0] in DRAWER_TOOL_NAMES] + DRAWER_TOOLS
             system += "\n- 当前是抽屉模式：先查清单，按请求开抽屉；取物时按开、取、递（place where=user）、关的顺序。不要把轨迹执行完说成实物已确认。"
         if self._lendable:  # the real arm: the teammate's flows, and his drawer flow instead of our replayed ones
-            tools = [tool for tool in tools if tool[0] not in REPLAY_DRAWER] + teammate.tools()
+            tools = [tool for tool in tools if tool[0] not in TEAMMATE_DRAWER] + teammate.tools()
             system += teammate.PROMPT
         if self.readonly:
             tools = [tool for tool in tools if tool[0] in READONLY_TOOL_NAMES]
@@ -899,9 +900,7 @@ class Agent:
             return {"ok": False, "error": "机械臂已急停，需要先恢复"}
         if name in TEAMMATE_TOOLS and not self._lendable:
             return {"ok": False, "error": "这个工具只在真机上可用"}
-        if name in REPLAY_DRAWER and self._lendable:
-            return {"ok": False, "error": "真机上用 put_into_drawer"}
-        if self.drawers and name not in TEAMMATE_TOOLS:
+        if self.drawers and name not in TEAMMATE_TOOLS and not (self._lendable and name in TEAMMATE_DRAWER):
             if name not in DRAWER_TOOL_NAMES and all(name != tool[0] for tool in DRAWER_TOOLS):
                 return {"ok": False, "error": "抽屉模式只允许示教过的抽屉动作"}
             if self.drawers.faulted and name not in ("recall", "drawer_lookup"):
@@ -1648,6 +1647,10 @@ class Agent:
         return out
 
     def _t_drawer_lookup(self, query: str = "") -> dict:
+        if self._lendable:
+            return teammate.lookup(query)
+        if self.drawers is None:
+            return {"ok": False, "error": "未启用抽屉模式"}
         inv = self.drawers.inventory
         if not query.strip():
             return {"ok": True, "drawers": inv.items, "can_open": self.drawers.available(), "can_pick_from": self.drawers.pickable()}
@@ -1657,6 +1660,8 @@ class Agent:
         return {"ok": True, "found": [{"drawer": d, "item": it} for d, it in hits], "can_open": self.drawers.available(), "can_pick_from": self.drawers.pickable()}
 
     def _t_open_drawer(self, drawer: str) -> dict:
+        if self._lendable:
+            return self._lend("open_drawer", teammate.pull_cmd(drawer), teammate.pull_result, drawer, drawer)
         if self.drawers is None:
             return {"ok": False, "error": "未启用抽屉模式"}
         ok, why = self.drawers.open(drawer)
@@ -1664,6 +1669,9 @@ class Agent:
         return {"ok": True, "note": why or "开合轨迹完成；未读取抽屉位置"} if ok else {"ok": False, "error": why}
 
     def _t_close_drawer(self, drawer: str = "") -> dict:
+        if self._lendable:
+            cmd = teammate.push_cmd(drawer)
+            return self._lend("close_drawer", cmd, lambda code, since: teammate.push_result(code, since, cmd[-1]), cmd[-1], cmd[-1])
         if self.drawers is None:
             return {"ok": False, "error": "未启用抽屉模式"}
         target = drawer or self.drawers.open_id

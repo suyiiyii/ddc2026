@@ -1,5 +1,5 @@
 """xushenglin's flows on the board as agent tools, real arm only: put something into a box (grasp_anything) or into
-a drawer of the cabinet (drawer_pull). 主人 12-06「1 用xushenglin 的脚本当做工具」「不要要求他那边改吧，我们自己做兼容吧」:
+a drawer of the cabinet, open (and look inside) or close a drawer (drawer_pull), and read his drawer memory. 主人 12-06「1 用xushenglin 的脚本当做工具」「不要要求他那边改吧，我们自己做兼容吧」:
 we depend only on his ``task.sh`` command line and result JSON, and touch none of his files.
 
 ``RosArm.lend`` runs the command (our arm sends nothing meanwhile, takes over again after it); this module builds
@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections import Counter
 from pathlib import Path
 
 from . import robot
@@ -28,19 +29,29 @@ FINGER_TOL_M = 0.002
 _FORK = (ROOT / "FORK.md").exists() and "DDC_XSL_RUN" not in os.environ
 PICK_JSON = Path("/run/ddc-xsl-fork/grasp-anything/plan.json") if _FORK else RUN / "ddc-grasp-anything/plan.json"
 PUT_JSON = Path("/run/ddc-xsl-fork/put-in-drawer/result.json") if _FORK else RUN / "ddc-put-in-drawer/result.json"
+# pull (open) writes it twice: once after planning, before any motion, then with ``execution`` at the end of a success;
+# push (close) writes it only after planning, so a close is judged from drawers_state.json instead (drawer_pull.py 12-07)
+PULL_JSON = Path("/run/ddc-xsl-fork/drawer-pull/plan.json") if _FORK else RUN / "ddc-drawer-pull/plan.json"
 DRAWERS = ("左上", "右上")  # the ones he has run, when his drawers_state.json cannot be read
 
 PROMPT = ("\n- 真机上用户要把东西「放进盒子」时用 pick_into_box，「放进抽屉」时用 put_into_drawer：这是队友的整套流程，"
           "自己找物体、抓取、避障放进去，要 30 到 80 秒，期间不要再调别的工具。参数写中文描述，不是 look 清单的编号。"
-          "「拿给我」「放到桌上某处」「放到某物旁边」仍用 pick / place。")
+          "「拿给我」「放到桌上某处」「放到某物旁边」仍用 pick / place。"
+          "\n- 真机上「开抽屉」「看看抽屉里有什么」用 open_drawer（拉开并俯视看里面，之后抽屉一直开着，用户不要了就 close_drawer 关上），"
+          "「关抽屉」用 close_drawer；「X 放在哪个抽屉」「某抽屉里有什么」先用 drawer_lookup 查记忆（不动臂），记忆可能过时，用户要确认再 open_drawer。")
+
+
+def _state() -> dict:
+    """His drawer memory (drawer_memory.py): {抽屉名: {is_open, placed_items, last_placed, inspection, updated_at, ...}}."""
+    try:
+        d = json.loads((ROOT / "drawer_pull/drawers_state.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
 
 
 def drawer_names() -> list[str]:
-    try:
-        names = list(json.loads((ROOT / "drawer_pull/drawers_state.json").read_text()))
-    except (OSError, ValueError):
-        names = []
-    return names or list(DRAWERS)
+    return list(_state()) or list(DRAWERS)
 
 
 def tools() -> list[tuple]:
@@ -50,6 +61,11 @@ def tools() -> list[tuple]:
          {"object": "要抓的物体，中文描述，如 黄色大笔、ddc积木（不是编号）", "box": "放进的盒子，中文描述，如 白色小盒子（不是编号）"}),
         ("put_into_drawer", f"把桌上的一个物体放进柜子的某个抽屉并关上（队友的流程：拉开、放入、关上，约 75 秒）。现有抽屉：{drawers}。返回是否成功、用时和放之前抽屉里有什么。",
          {"object": "要放的物体，中文描述，如 积木玩具（不是编号）", "drawer": f"抽屉名：{drawers} 之一"}),
+        ("open_drawer", f"拉开柜子的某个抽屉并俯视看里面有什么（队友的流程，要几十秒，期间不要再调别的工具）。抽屉之后一直开着，要关用 close_drawer。现有抽屉：{drawers}。"
+         "返回是否拉开、里面看到的东西（名字和个数）。", {"drawer": f"抽屉名：{drawers} 之一"}),
+        ("close_drawer", f"把柜子的某个抽屉推回关上（队友的流程）。现有抽屉：{drawers}。", {"drawer": f"抽屉名：{drawers} 之一"}),
+        ("drawer_lookup", "查抽屉记忆，不动臂：每个抽屉开没开、放进去过什么、最近一次拉开时看到什么，以及记忆的时间。query 填物品时找它放在哪个抽屉，"
+         "为空时列出全部抽屉。记忆不是现在看到的，东西可能已被拿走。", {"query": "物品描述，可为空"}),
     ]
 
 
@@ -75,12 +91,32 @@ def _arg(v) -> str:
     return v
 
 
+def _drawer(v) -> str:
+    v, names = _arg(v), drawer_names()
+    if v not in names:
+        raise ValueError(f"没有叫「{v}」的抽屉，现有：{'、'.join(names)}")
+    return v
+
+
 def pick_cmd(obj: str, box: str) -> list[str]:
     return [str(ROOT / "grasp_anything/task.sh"), "pick-place", _arg(obj), _arg(box)]
 
 
 def put_cmd(obj: str, drawer: str) -> list[str]:
-    return [str(ROOT / "drawer_pull/task.sh"), "put", _arg(obj), _arg(drawer), "--close"]
+    return [str(ROOT / "drawer_pull/task.sh"), "put", _arg(obj), _drawer(drawer), "--close"]
+
+
+def pull_cmd(drawer: str) -> list[str]:
+    """Pull it open; his drawer_pull.py looks inside from above by default (--no-inspect turns it off), 8 cm."""
+    return [str(ROOT / "drawer_pull/task.sh"), "pull", _drawer(drawer)]
+
+
+def push_cmd(drawer: str) -> list[str]:
+    return [str(ROOT / "drawer_pull/task.sh"), "push", _drawer(drawer)]
+
+
+def _items(insp: dict) -> list[dict]:
+    return [{"name": i.get("name"), "count": i.get("count", 1)} for i in insp.get("items") or [] if isinstance(i, dict)]
 
 
 def _fresh(path: Path, since: float) -> dict | None:
@@ -113,9 +149,62 @@ def put_result(code: int | None, since: float, path: Path | None = None) -> dict
     t = d.get("total_time_s") or 0
     out = {"ok": True, "summary": f"已把{d.get('query')}放进{d.get('drawer')}抽屉并关上，用时 {t:.0f} 秒", "seconds": t,
            "note": "放入后没有复看确认（流程只记关抽屉的误差）"}
-    if s := (d.get("inspection") or {}).get("summary"):
+    insp = d.get("inspection") or {}
+    if s := insp.get("summary"):
         out["drawer_before"] = f"放之前抽屉里：{s}"
+    if items := _items(insp):
+        out["drawer_before_items"] = items
     return out
+
+
+def pull_result(code: int | None, since: float, path: Path | None = None) -> dict:
+    d = _fresh(path or PULL_JSON, since)
+    ex = (d or {}).get("execution") or {}
+    if code != 0 or d is None or d.get("action") != "pull" or "total_time_s" not in ex:
+        return {"ok": False, "error": "队友的开抽屉流程没有完成" + _why(code, d)}
+    name, t, insp = d.get("drawer"), ex["total_time_s"], d.get("inspection") or {}
+    if insp.get("is_open") is False:  # he retried once with a deeper bite before giving up
+        return {"ok": False, "error": f"拉了两次，俯视看{name}抽屉还是没开：{insp.get('open_reason') or '没说原因'}", "seconds": t}
+    out = {"ok": True, "summary": f"已拉开{name}抽屉，现在开着，用时 {t:.0f} 秒", "seconds": t, "is_open": True}
+    if insp:
+        out.update(inside=insp.get("summary"), items=_items(insp), is_empty=insp.get("is_empty"), open_cm_est=insp.get("open_cm_est"))
+    else:
+        out["inside"] = "这次没有看抽屉里面"
+    return out
+
+
+def push_result(code: int | None, since: float, drawer: str) -> dict:
+    """push writes no result at its end; his memory says is_open=false from this run (drawer_memory.save_drawer)."""
+    rec = _state().get(drawer) or {}
+    if code != 0 or rec.get("is_open") is not False or rec.get("last_source") != "drawer_pull.push" or rec.get("updated_ts", 0) < since:
+        return {"ok": False, "error": "队友的关抽屉流程没有完成" + (_why(code, None) if code != 0 else "（抽屉记忆里没有这次关上的记录）")}
+    return {"ok": True, "summary": f"已把{drawer}抽屉推回关上", "note": "关上后没有复看确认"}
+
+
+def lookup(query: str = "") -> dict:
+    """His drawer memory, read only (no motion): what went into which drawer (put history, deduped) and the last look inside."""
+    state = _state()
+    if not state:
+        return {"ok": False, "error": "读不到队友的抽屉记忆（drawers_state.json）"}
+    drawers, hits, q = {}, [], query.strip()
+    for name, rec in state.items():
+        placed = [p for p in rec.get("placed_items") or [] if isinstance(p, dict) and p.get("item")]
+        last_at = {p["item"]: p.get("at") for p in placed}  # the later one wins
+        insp = rec.get("inspection") or {}
+        drawers[name] = {"is_open": rec.get("is_open"), "memory_as_of": rec.get("updated_at"), "last_placed": rec.get("last_placed"),
+                         "placed_history": [f"{k}×{n}" if n > 1 else k for k, n in Counter(p["item"] for p in placed).items()],
+                         "last_seen_inside": insp.get("summary"), "last_seen_items": _items(insp)}
+        if q:
+            hits += [{"drawer": name, "item": k, "how": "放进去过", "at": at} for k, at in last_at.items() if q in k or k in q]
+            hits += [{"drawer": name, "item": i["name"], "how": "上次拉开时看到", "at": rec.get("updated_at")}
+                     for i in _items(insp) if i["name"] and (q in i["name"] or i["name"] in q)]
+    note = ("这是队友流程的记忆，不是现在看到的：placed_history 是放进去的记录（×n 是放过几次，不是现在的件数，中间可能被人拿走过），"
+            "last_seen_inside 是最近一次拉开抽屉时看到的；时间见 memory_as_of。要确认就 open_drawer 看一眼。")
+    if not q:
+        return {"ok": True, "drawers": drawers, "note": note}
+    if not hits:
+        return {"ok": False, "error": f"抽屉记忆里没有「{q}」", "drawers": drawers, "note": note}
+    return {"ok": True, "found": hits, "drawers": {h["drawer"]: drawers[h["drawer"]] for h in hits}, "note": note}
 
 
 def _why(code: int | None, d: dict | None) -> str:

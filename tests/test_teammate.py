@@ -5,6 +5,7 @@ import os
 import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -157,7 +158,7 @@ def test_hidden_in_sim_and_read_only(make_agent, fake):
         ro = make_agent(Script(), readonly=True)
         assert not TEAMMATE_TOOLS & set(names(ro))
         real = make_agent(Script())
-        assert TEAMMATE_TOOLS <= set(names(real)) and "open_drawer" not in names(real)
+        assert TEAMMATE_TOOLS <= set(names(real)) and names(real).count("open_drawer") == 1
         assert "左下" in dict((n, d) for n, d, _ in real._prompt()[1])["put_into_drawer"]
         assert "put_into_drawer" in real._prompt()[0]
     finally:
@@ -261,3 +262,130 @@ def test_catalog_paused_starts_no_call_and_drops_one_in_flight(monkeypatch):
     fl.instances_of = lambda *a: pytest.fail("merged a call from before the lend")
     fl._run(SimpleNamespace(rgb=None), None, fl._paused_at - 1)
     assert fl._again and fl.calls == 1
+
+
+# -- drawers: open / close / memory (12-07) ---------------------------------------------------------
+
+STATE_1207 = Path(__file__).parent / "data/xsl-drawers-state-1207.json"  # read-only copy of his drawers_state.json, 12-07 00:50
+PULL = {"action": "pull", "drawer": "右中", "execution": {"total_time_s": 41.2},
+        "inspection": {"is_open": True, "open_cm_est": 12.0, "is_empty": False, "summary": "一卷黑色电工胶带和一个红色小盒",
+                       "items": [{"name": "黑色电工胶带", "count": 1, "detail": "黑色卷状"}, {"name": "红色小盒", "count": 1, "detail": ""}]}}
+
+
+@pytest.fixture
+def state_1207(fake, tmp_path):
+    (tmp_path / "drawer_pull/drawers_state.json").write_text(STATE_1207.read_text())
+    return tmp_path / "drawer_pull/drawers_state.json"
+
+
+def test_drawer_commands_and_names(fake, tmp_path):
+    sh = str(tmp_path / "drawer_pull/task.sh")
+    assert teammate.pull_cmd(" 左下 ") == [sh, "pull", "左下"]  # his default looks inside after pulling
+    assert teammate.push_cmd("右上") == [sh, "push", "右上"]
+    for bad in ("右中", "--inspect", "", None):  # 右中 is not in this memory file
+        with pytest.raises(ValueError):
+            teammate.pull_cmd(bad)
+    with pytest.raises(ValueError, match="现有：右上、左上、左下"):
+        teammate.put_cmd("积木", "柜子")
+    (tmp_path / "drawer_pull/drawers_state.json").unlink()
+    assert teammate.drawer_names() == list(teammate.DRAWERS)
+
+
+def test_pull_verdict(tmp_path):
+    p, since = tmp_path / "plan.json", time.time() - 1
+    p.write_text(json.dumps(PULL, ensure_ascii=False))
+    r = teammate.pull_result(0, since, p)
+    assert r["ok"] and r["inside"] == PULL["inspection"]["summary"] and "右中" in r["summary"] and "开着" in r["summary"]
+    assert r["items"] == [{"name": "黑色电工胶带", "count": 1}, {"name": "红色小盒", "count": 1}]
+    p.write_text(json.dumps({"action": "pull", "drawer": "右中"}))  # written after planning, before any motion
+    assert not teammate.pull_result(0, since, p)["ok"]
+    p.write_text(json.dumps({**PULL, "inspection": {"is_open": False, "open_reason": "柜顶闭合"}}))
+    assert "还是没开：柜顶闭合" in teammate.pull_result(0, since, p)["error"]
+    p.write_text(json.dumps(PULL))
+    assert not teammate.pull_result(0, time.time() + 5, p)["ok"]  # an older run's file
+    assert "退出码 2" in teammate.pull_result(2, since, p)["error"]
+
+
+def test_push_verdict_reads_his_memory(fake, tmp_path):
+    f, since = tmp_path / "drawer_pull/drawers_state.json", time.time() - 1
+    f.write_text(json.dumps({"右上": {"is_open": False, "last_source": "drawer_pull.push", "updated_ts": time.time()}}))
+    assert teammate.push_result(0, since, "右上")["ok"]
+    assert "退出码 1" in teammate.push_result(1, since, "右上")["error"]
+    assert not teammate.push_result(0, time.time() + 5, "右上")["ok"]  # an older close
+    f.write_text(json.dumps({"右上": {"is_open": True, "last_source": "drawer_pull.inspect_refreshed", "updated_ts": time.time()}}))
+    assert "没有这次关上的记录" in teammate.push_result(0, since, "右上")["error"]
+
+
+def test_put_verdict_carries_what_was_inside(tmp_path):
+    p = tmp_path / "r.json"
+    p.write_text(json.dumps({**PUT, "inspection": {"summary": "胶带", "items": [{"name": "黑色电工胶带", "count": 2, "detail": "x"}]}}))
+    assert teammate.put_result(0, time.time() - 1, p)["drawer_before_items"] == [{"name": "黑色电工胶带", "count": 2}]
+
+
+def test_lookup_dedupes_and_dates_the_memory(state_1207):
+    r = teammate.lookup()
+    assert r["ok"] and list(r["drawers"]) == ["右上", "左上", "右中"] and "不是现在看到的" in r["note"]
+    up = r["drawers"]["右上"]
+    assert "红色胶带×7" in up["placed_history"] and "白色插头×5" in up["placed_history"] and "苹果干零食" in up["placed_history"]
+    assert up["memory_as_of"] == "2026-12-07 00:19:14" and up["is_open"] is False and up["last_placed"] == "红色胶带"
+    assert {"name": "钳子", "count": 1} in up["last_seen_items"]
+    r = teammate.lookup("胶带")
+    assert {"drawer": "右上", "item": "红色胶带", "how": "放进去过", "at": "2026-12-07 00:19:08"} in r["found"]
+    assert {"drawer": "右中", "item": "黑色电工胶带", "how": "上次拉开时看到", "at": "2026-12-07 00:50:24"} in r["found"]
+    assert set(r["drawers"]) == {"右上", "右中"}
+    r = teammate.lookup("螺丝刀")
+    assert not r["ok"] and "螺丝刀" in r["error"] and len(r["drawers"]) == 3
+
+
+@pytest.mark.parametrize("cmd", [teammate.pull_cmd, teammate.push_cmd])
+def test_estop_kills_a_drawer_flow(fake, cmd):
+    fake(sleep=30)
+    arm, state, ros = make()
+    threading.Timer(0.3, arm.stop).start()
+    t0 = time.monotonic()
+    assert arm.lend(cmd("右上"), 60, settle=0.01) != 0
+    assert time.monotonic() - t0 < 5 and arm.halted and ros.calls[-1] == ("/emergency_stop", None)
+
+
+def test_agent_drawer_tools_on_the_real_arm(make_agent, fake, state_1207, tmp_path, monkeypatch):
+    monkeypatch.setattr(teammate, "PULL_JSON", tmp_path / "pull.json")
+    agent = make_agent(Script())
+    calls = []
+
+    def lend(cmd, timeout, on_line=None):
+        calls.append(cmd)
+        if cmd[1] == "pull":
+            (tmp_path / "pull.json").write_text(json.dumps(PULL, ensure_ascii=False))
+        else:  # what his push does to the memory file
+            d = json.loads(state_1207.read_text())
+            d[cmd[2]].update(is_open=False, last_source="drawer_pull.push", updated_ts=time.time())
+            state_1207.write_text(json.dumps(d, ensure_ascii=False))
+        return 0
+
+    agent.skills.arm.lend = lend
+    agent._perceive = lambda why, **k: None
+    sh = str(tmp_path / "drawer_pull/task.sh")
+    try:
+        got = [n for n, _, _ in agent._prompt()[1]]
+        assert all(got.count(n) == 1 for n in ("open_drawer", "close_drawer", "drawer_lookup"))
+        assert "开抽屉" in agent._prompt()[0]
+        r = agent.run_tool("open_drawer", {"drawer": "右中"})
+        assert r["ok"] and r["items"][0]["name"] == "黑色电工胶带" and calls == [[sh, "pull", "右中"]]
+        r = agent.run_tool("close_drawer", {"drawer": "右中"})
+        assert r["ok"] and calls[-1] == [sh, "push", "右中"]
+        n = len(calls)
+        assert agent.run_tool("drawer_lookup", {"query": "插头"})["found"] and len(calls) == n  # no motion
+        assert "没有叫「左下」的抽屉" in agent.run_tool("open_drawer", {"drawer": "左下"})["error"] and len(calls) == n
+        state = agent.m.state
+        agent.m.state = lambda: {**state(), "holding": "笔"}
+        assert "手里还拿着东西" in agent.run_tool("close_drawer", {"drawer": "右上"})["error"] and len(calls) == n
+    finally:
+        del agent.skills.arm.lend
+        agent.__dict__.pop("_perceive", None)
+        agent.m.__dict__.pop("state", None)
+
+
+def test_sim_keeps_its_own_drawer_tools(make_agent, fake):
+    sim = make_agent(Script())  # no drawer box, no lend: never the teammate's flow
+    assert sim.run_tool("open_drawer", {"drawer": "右上"})["error"] == "未启用抽屉模式"
+    assert sim.run_tool("drawer_lookup", {"query": ""})["error"] == "未启用抽屉模式"
