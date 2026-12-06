@@ -322,6 +322,12 @@ def test_drawer_commands_and_names(fake, tmp_path):
             teammate.pull_cmd(bad)
     with pytest.raises(ValueError, match="现有：右上、左上、左下"):
         teammate.put_cmd("积木", "柜子")
+    put = [sh, "put", "积木", "右上", "--close", "--no-inspect"]
+    assert teammate.put_cmd("积木", "右上") == put  # no recorded pose: his fresh scan
+    pose = {"p_handle_closed_m": [0.4, 0.0, 0.1], "pull_axis_xy": [-1.0, 0.0]}
+    for rec, mem in (({**pose, "is_open": False}, True), ({**pose, "is_open": True}, False), ({"is_open": False}, False)):
+        (tmp_path / "drawer_pull/drawers_state.json").write_text(json.dumps({"右上": rec, "左上": {}, "左下": {}}))
+        assert teammate.put_cmd("积木", "右上") == put + ["--use-memory"] * mem  # "open" in memory would skip the pull unchecked
     (tmp_path / "drawer_pull/drawers_state.json").unlink()
     assert teammate.drawer_names() == list(teammate.DRAWERS)
 

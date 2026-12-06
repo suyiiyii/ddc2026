@@ -120,7 +120,13 @@ def pick_cmd(obj: str, box: str) -> list[str]:
 
 
 def put_cmd(obj: str, drawer: str) -> list[str]:
-    return [str(ROOT / "drawer_pull/task.sh"), "put", _arg(obj), _drawer(drawer), "--close", "--no-inspect"]  # no VLM look into the drawer (12-07 speed)
+    """--no-inspect: no VLM look into the drawer (12-07 speed). --use-memory reuses his recorded handle pose, skipping his
+    front scan and 2 VLM calls; the close-up handle relocalisation still runs. Only from a record that says CLOSED: from
+    an "open" one he skips the pull too, unchecked, and a stale one drops the object on a closed drawer (put_in_drawer.py)."""
+    obj, drawer = _arg(obj), _drawer(drawer)
+    rec = _state().get(drawer) or {}
+    mem = rec.get("is_open") is False and bool(rec.get("p_handle_closed_m")) and bool(rec.get("pull_axis_xy"))
+    return [str(ROOT / "drawer_pull/task.sh"), "put", obj, drawer, "--close", "--no-inspect"] + ["--use-memory"] * mem
 
 
 def pull_cmd(drawer: str) -> list[str]:
