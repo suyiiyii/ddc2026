@@ -10,9 +10,9 @@
 html, body { height: 100%; }
 body { margin: 0; background: var(--bg); color: var(--ink); font-family: "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; cursor: none;
   display: grid; grid-template-rows: minmax(0, 1fr) auto auto; box-sizing: border-box; padding-bottom: 9vh; overflow: hidden; }
-.stage { display: grid; place-items: center; min-height: 0; }
+.stage { display: grid; place-items: center; min-height: 0; overflow: hidden; }
 .stage video { grid-area: 1 / 1; }
-video { height: 100%; max-height: 62vh; width: auto; max-width: 92vw; object-fit: contain; }
+video { height: 100%; max-height: 70vh; width: auto; max-width: 88vw; object-fit: contain; transform: scale(1.12); }
 .status { text-align: center; padding: 0 4vw; }
 h1 { margin: 0; font-size: clamp(42px, 7.5vh, 90px); letter-spacing: .07em; color: var(--accent); transition: color .3s; }
 p { margin: 8px 0 0; font-size: clamp(20px, 3.4vh, 36px); color: var(--dim); letter-spacing: .06em; min-height: 1.4em; }
@@ -44,6 +44,34 @@ const CHARS_PER_S = 4.5, CLEAR_S = 4;
 
 const vids = [document.getElementById('v0'), document.getElementById('v1')];
 let front = 0;
+const confirmAudio = new Map(CONFIRM.map(name => {
+  const effect = new Audio('naiwa-s100p-clips/' + name + '.mp4');
+  effect.preload = 'auto';
+  effect.volume = name === 'accepted' ? 0.48 : 0.75;
+  return [name, effect];
+}));
+let activeEffect = null;
+
+function stopConfirmAudio() {
+  if (activeEffect) activeEffect.pause();
+  activeEffect = null;
+}
+
+// off 12-07 03:0x: Firefox's sound goes through PulseAudio, which grabs the Jieli card, and the console's aplay
+// then fails "Device or resource busy" (11 lost TTS lines 03:01-03:02). Back on once the cue sound goes through
+// the console's own Speaker queue (Toby 01:54 asked for exactly that).
+const CONFIRM_SOUND = false;
+
+function playConfirmAudio(name) {
+  if (!CONFIRM_SOUND) return;
+  if (!online || st.halted || st.speaking) return;
+  stopConfirmAudio();
+  activeEffect = confirmAudio.get(name);
+  activeEffect.currentTime = 0;
+  activeEffect.play().catch(error => {
+    if (error.name !== 'AbortError') console.warn('Confirmation audio:', error);
+  });
+}
 const label = document.getElementById('label'), detail = document.getElementById('detail');
 const sub = document.getElementById('sub'), subtext = document.getElementById('subtext');
 let confirmAt = 0, seq = null, st = null, online = false, tool = null, moved = false, lastConfirm = '', confirm = null, cue = null, shown = '';
@@ -94,6 +122,7 @@ function onEvent(e) {
       const pick = CONFIRM.filter(f => f !== lastConfirm);
       confirm = lastConfirm = pick[Math.floor(Math.random() * pick.length)];
       confirmAt = performance.now();
+      playConfirmAudio(confirm);
       shown = ''; render();
     }
   } else if (e.kind === 'tool_start') {
@@ -106,6 +135,7 @@ function onEvent(e) {
     if (line && !said.endsWith(line)) said = said ? said + ' ' + line : line;  // the preface is emitted twice
     if (e.kind === 'reply' && moved) playCue('done');
   } else if (e.kind === 'estop') {
+    stopConfirmAudio();
     playCue('paused');
   }
 }
@@ -138,6 +168,7 @@ async function tick() {
     if (seq === null) seq = evs.length ? evs[0].seq : -1;  // just (re)connected: start from now, not from the history
     else for (const e of evs) if (e.seq > seq) { onEvent(e); seq = e.seq; }
   } catch (err) { online = false; seq = null; }  // console down or restarted (its numbering starts again)
+  if (!online || st.halted || st.speaking) stopConfirmAudio();
   if (online && (st.busy || st.speaking)) idleSince = performance.now();
   subtitles(performance.now());
   render();
