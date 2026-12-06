@@ -19,7 +19,9 @@ the manipulator's ``stop()`` / ``resume()``, which are thread-safe. Standard lib
 Voice: the page's hold-to-talk button (or the space bar) records on the machine the console runs on
 (DDC_AUDIO_IN, e.g. the S100P's USB card), not in the browser; the recognised sentence goes to the agent
 like typed text, and "停" heard while the arm works e-stops it before the button is released. Replies are
-spoken through DDC_AUDIO_OUT (page toggle, on by default); the mic hears silence while we speak.
+spoken through DDC_AUDIO_OUT (page toggle, on by default); the mic hears silence while we speak. With
+ALLDAYREC_UPLOAD_URL and ALLDAYREC_UPLOAD_TOKEN set, the mic stays on and everything it hears (push-to-talk
+included, with ~0.3 s before the press) goes up to alldayrec as device DDC-S100P.
 """
 
 from __future__ import annotations
@@ -499,6 +501,9 @@ def main(argv=None) -> int:
         return build_agent(open_rig(args.backend, scene=args.scene, seed=args.seed, table=args.table, confirm_motion=args.i_am_at_estop), args.perception, runlog=RunLog.create())
 
     console = Console(build, speak=voice.speak)
+    if os.environ.get("ALLDAYREC_UPLOAD_URL") and os.environ.get("ALLDAYREC_UPLOAD_TOKEN"):
+        voice.Uploader(console.mic, os.environ["ALLDAYREC_UPLOAD_URL"], os.environ["ALLDAYREC_UPLOAD_TOKEN"])
+        log.info("mic always on, uploading to alldayrec as %s", voice.Uploader.DEVICE)
     threading.Thread(target=console.run, name="rig", daemon=True).start()
     server = ThreadingHTTPServer((args.host, args.port), make_handler(console, token, args.backend))
     log.info("console: http://%s:%s/%s", args.host, args.port, "?token=<token>" if token else "")

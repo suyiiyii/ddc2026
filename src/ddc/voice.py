@@ -11,9 +11,11 @@ DDC_AUDIO_IN / DDC_AUDIO_OUT (ALSA device, e.g. plughw:1,0 for the USB card; `ar
 
 from __future__ import annotations
 
+import collections
 import functools
 import io
 import json
+import logging
 import os
 import platform
 import queue
@@ -22,6 +24,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 import wave
@@ -32,6 +35,7 @@ TTS_MODEL = "qwen-audio-3.1-tts-flash"
 TTS_URL = "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer"
 TTS_VOICE = os.environ.get("DDC_TTS_VOICE", "longanhuan_v3.1")
 RATE = 16000
+log = logging.getLogger(__name__)
 
 
 def _key(*names: str) -> str:
@@ -238,24 +242,31 @@ class Listener:
 
 
 class Mic:
-    """The one reader of DDC_AUDIO_IN: every consumer taps its 100 ms PCM chunks, so the push-to-talk ASR and a
-    later always-on upload share one recorder (ALSA lets only one process open the USB card). The recorder runs
-    only while someone taps. While ``muted`` is set (we are speaking) taps get silence: the Jieli card hears the
-    speaker, and our own voice must never become a command.
+    """The one reader of DDC_AUDIO_IN: every consumer taps its 100 ms PCM chunks, so the push-to-talk ASR and the
+    always-on alldayrec upload share one recorder (ALSA lets only one process open the USB card). The recorder runs
+    only while someone taps, and is restarted if it dies under a tap. A new tap first gets the last PREROLL_S
+    already recorded: with the upload keeping the mic open, push-to-talk keeps the syllable said as the button
+    went down. While ``muted`` is set (we are speaking) taps get silence: the Jieli card hears the speaker, and
+    our own voice must never become a command.
     """
+
+    PREROLL_S = 0.3
+    RESTART_S = 2.0
 
     def __init__(self):
         self.muted = threading.Event()
         self._taps: list = []
+        self._recent: collections.deque = collections.deque(maxlen=round(self.PREROLL_S * 10))  # 100 ms chunks
         self._lock = threading.Lock()
         self._p: subprocess.Popen | None = None
 
     def tap(self, fn) -> None:
-        with self._lock:
+        with self._lock:  # pre-roll under the lock, so the pump's next chunk comes after it
             self._taps.append(fn)
             if self._p is None:
-                self._p = subprocess.Popen(record_command(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-                threading.Thread(target=self._pump, args=(self._p,), daemon=True).start()
+                self._spawn()  # clears the pre-roll: audio from an earlier run is not "just now"
+            for chunk in self._recent:
+                fn(chunk)
 
     def untap(self, fn) -> None:
         with self._lock:
@@ -264,13 +275,27 @@ class Mic:
                 self._p.terminate()
                 self._p = None
 
+    def _spawn(self) -> None:
+        self._recent.clear()
+        self._p = subprocess.Popen(record_command(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        threading.Thread(target=self._pump, args=(self._p,), daemon=True).start()
+
     def _pump(self, p: subprocess.Popen) -> None:
         while (chunk := p.stdout.read(3200)) and p is self._p:
             if self.muted.is_set():
                 chunk = bytes(len(chunk))
-            for fn in list(self._taps):
+            with self._lock:
+                self._recent.append(chunk)
+                taps = list(self._taps)
+            for fn in taps:
                 fn(chunk)
         p.wait()
+        if p is self._p:  # died under a tap (card unplugged or busy): retry while someone listens
+            log.warning("recorder %s exited (rc=%s), restarting in %.0f s", record_command()[0], p.returncode, self.RESTART_S)
+            time.sleep(self.RESTART_S)
+            with self._lock:
+                if p is self._p:
+                    self._spawn()
 
 
 class PushToTalk:
@@ -339,3 +364,89 @@ class PushToTalk:
         if not self._bytes:
             raise RuntimeError(f"no audio from {record_command()[0]}: microphone present and permitted? DDC_AUDIO_IN? (`arecord -l`)")
         return "".join(self._texts).strip()
+
+
+def encode_ogg(pcm: bytes) -> bytes:
+    """16 kHz s16le mono PCM -> Ogg Opus (what alldayrec stores)."""
+    return subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "s16le", "-ar", str(RATE), "-ac", "1", "-i", "-",
+                           "-c:a", "libopus", "-b:a", "24k", "-f", "ogg", "-"], input=pcm, capture_output=True, check=True).stdout
+
+
+class Uploader:
+    """Always-on capture to alldayrec, the X5 uploader's protocol: POST /api/chunks?device=&start=&n= (start = ms of
+    the first sample, n = 16 kHz samples, body Ogg Opus, Bearer token), slices as long as the server's reply says.
+    Taps ``mic`` for good, so push-to-talk audio goes up too. The tap only appends bytes and queues cut pieces; a
+    background thread encodes and sends them in time order, retrying a failed piece. The queue is bounded and drops
+    its oldest piece when full, so a dead network never blocks the mic, push-to-talk or the console.
+    """
+
+    DEVICE = "DDC-S100P"
+    RETRY_S = 5.0
+
+    def __init__(self, mic: Mic, url: str, token: str, slice_s: float = 10.0, maxsize: int = 60):
+        self.url, self.token, self.slice_s = url.rstrip("/"), token, slice_s
+        self.pieces: queue.Queue = queue.Queue(maxsize)
+        self.dropped = 0
+        self._buf = bytearray()
+        self._start: float | None = None  # wall ms of _buf[0]
+        threading.Thread(target=self._send_loop, name="alldayrec", daemon=True).start()
+        mic.tap(self._on_chunk)
+
+    def _on_chunk(self, chunk: bytes) -> None:
+        per_ms = RATE * 2 / 1000
+        now = time.time() * 1000
+        # Re-anchor only when the audio falls behind the clock (a recorder restart, lost samples: the macOS ffmpeg
+        # delivers ~87 % of real time); a burst after a stall runs ahead and must not, or pieces would overlap.
+        if self._start is None or now - (self._start + (len(self._buf) + len(chunk)) / per_ms) > 1000:
+            self._cut()
+            self._start = now - len(chunk) / per_ms
+        self._buf += chunk
+        if len(self._buf) >= self.slice_s * RATE * 2:
+            self._cut()
+
+    def _cut(self) -> None:
+        if not self._buf:
+            return
+        piece = (int(self._start), len(self._buf) // 2, bytes(self._buf))
+        self._start += len(self._buf) / (RATE * 2 / 1000)
+        self._buf.clear()
+        while True:
+            try:
+                return self.pieces.put_nowait(piece)
+            except queue.Full:
+                try:
+                    self.pieces.get_nowait()
+                    self.dropped += 1
+                    log.warning("alldayrec: upload backlog full, dropped the oldest piece (%d so far)", self.dropped)
+                except queue.Empty:
+                    pass
+
+    def _send_loop(self) -> None:
+        while True:
+            start, n, pcm = self.pieces.get()
+            try:
+                body = encode_ogg(pcm)
+            except Exception as e:  # noqa: BLE001 - no ffmpeg / bad input: lose this piece, keep the rest
+                log.warning("alldayrec: encode failed, piece %d dropped: %s", start, e)
+                continue
+            while not self._send(start, n, body):
+                time.sleep(self.RETRY_S)  # keep order: the oldest piece first
+
+    def _send(self, start: int, n: int, body: bytes) -> bool:
+        """True when the piece is done with (sent, or undecodable and dropped)."""
+        req = urllib.request.Request(f"{self.url}/api/chunks?device={self.DEVICE}&start={start}&n={n}", data=body,
+                                     headers={"Authorization": f"Bearer {self.token}", "Content-Type": "audio/ogg"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                s = json.load(r).get("slice") or {}
+            self.slice_s = float(s.get("background") or self.slice_s)  # a fixed recorder is a phone in the background
+            return True
+        except urllib.error.HTTPError as e:
+            body_text = e.read().decode(errors="replace")
+            if e.code == 400 and "could not decode" in body_text:
+                log.warning("alldayrec: piece %d dropped: %s", start, body_text[:200])
+                return True
+            log.warning("alldayrec: piece %d: HTTP %d %s", start, e.code, body_text[:200])
+        except Exception as e:  # noqa: BLE001 - network down: retry later
+            log.warning("alldayrec: piece %d: %r", start, e)
+        return False
