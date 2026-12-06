@@ -118,9 +118,16 @@ TOOLS += [
     ("get_state", ("查机械臂现在的状态：TCP（夹爪抓取点）和指尖的基座坐标（米）、夹爪朝向 yaw（度）、是否竖直朝下、夹爪开口（厘米）和力、"
      "手里有没有东西、arm_status、是否已接管（null = 不适用）、正在哪个命名位姿（不在任何位姿时为 null）。只查不动。"), {}),
 ]
-READONLY_TOOL_NAMES |= {"get_state"}
-READONLY += "\n- 另外 get_state 也可用（只查不动）。"
+TOOLS += [
+    ("height_at", "查桌上某点的顶面高度（离桌面多少米，按看到的物体点和占用高度图，半径 1 厘米内最高处），以及那里是什么。夹爪往下移前先查。只查不动。",
+     {"x": {"type": "number", "description": "基座坐标 x，米"}, "y": {"type": "number", "description": "基座坐标 y，米"}}),
+    ("grasp_options", ("列出规划层给某个物体算出的可行抓法（抓取点、物体在指间的宽度、张开宽度、夹爪 yaw、接近方式），按 pick 会试的顺序；"
+     "一个都没有时返回 reason 和 suggestion（被压着、太宽、太薄、够不着……）。只查不动。"), {"target": TARGET}),
+]
+READONLY_TOOL_NAMES |= {"get_state", "height_at", "grasp_options"}
+READONLY += "\n- 另外 get_state、height_at、grasp_options 也可用（只查不动）。"
 
+PROBE_R_M = 0.01  # height_at: highest point within this radius
 DOWN_TOL_DEG = 10.0  # get_state pointing_down; move_tcp / nudge refuse from a tilted pose (scan, park)
 # name_confidence of a name that came from resolve: the pick prompt gives no confidence, so stay under
 # CONFIDENT and let pick's confirm path (inspect / ask) run; names below it may be overwritten by resolve.
@@ -1212,6 +1219,49 @@ class Agent:
                 "holding": bool(st["holding"]), "held": self.world.held, "arm_status": st["arm_status"],
                 "taken_over": getattr(arm, "_taken", None),  # RosArm only: sim / read-only have no take-over
                 "pose": next((k for k, v in self.skills.poses.items() if np.max(np.abs(q - v)) < 0.05), None)}
+
+    def _t_height_at(self, x, y) -> dict:
+        if (why := self._unseen()) is not None:
+            return why
+        top, what = self._top_at(np.array([float(x), float(y)]), PROBE_R_M)
+        return {"ok": True, "top_m": round(top, 3), "what": what or "桌面"}
+
+    def _t_grasp_options(self, target: str) -> dict:
+        hit = self._target("grasp_options", target)
+        if isinstance(hit, dict):
+            return hit
+        k, t = hit
+        plan = self._grasp_plan(t, n=5)
+        if isinstance(plan, planning.Failure):
+            return {**self._why(plan), "id": k}
+        return {"ok": True, "id": k, "options": [
+            {"grip_m": [round(float(v), 3) for v in c.point], "width_cm": round(c.width * 100, 1),
+             "open_cm": None if c.open_w is None else round(c.open_w * 100, 1),
+             "yaw_deg": round(float(np.degrees(c.approach.yaw if c.approach else c.yaw)), 1), "approach": "竖直向下，抓完竖直抬起",
+             "why_ok": "两根手指的落点有空隙、上面没压着东西、整条下抓和抬起的线机械臂都够得着", "source": c.source} for c in plan]}
+
+    def _unseen(self) -> dict | None:
+        """The tool's error answer when the table's contents are unknown (on-demand perception before a full look)."""
+        if self.fast is None and not self._full_look:
+            return {"ok": False, "error": "还没看过整张桌面，不知道哪里有东西：先 look（query 不填）"}
+        return None
+
+    def _top_at(self, xy: np.ndarray, r: float) -> tuple[float, str | None]:
+        """Highest top (m above the table, base z) within ``r`` of ``xy``: the objects' points (not the held one) and,
+        with the geometry fast layer, its height map; and what it is (None: the bare table)."""
+        top, what = 0.0, None
+        if (hm := self.world.occupancy) is not None:
+            h = hm.height.ravel()[hm.disc(xy, r)]
+            if np.isfinite(h).any() and (m := float(np.nanmax(h))) > top:
+                top, what = m, "桌上的东西（高度图）"
+        for t in self.world.objects():
+            if t.id == self.world.held:
+                continue
+            P = self._points(t)
+            near = np.hypot(P[:, 0] - xy[0], P[:, 1] - xy[1]) <= r
+            if near.any() and (m := float(P[near, 2].max())) > top:
+                top, what = m, f"{t.id}（{t.name or '命名中'}）"
+        return top, what
 
     @staticmethod
     def _pointing_down(T: np.ndarray) -> bool:

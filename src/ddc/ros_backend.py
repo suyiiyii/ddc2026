@@ -331,6 +331,9 @@ class ReadOnlyArm:
     def flange_pose(self) -> np.ndarray:
         return self.state.flange_pose()
 
+    def fk(self, joints) -> np.ndarray:
+        return fk(joints)  # the planner's reach checks (grasp_options) need it, read-only too
+
     def move_j(self, joints, timeout: float = 10.0) -> bool:
         return False
 
@@ -561,9 +564,6 @@ class RosArm(ReadOnlyArm):
         self._taken, self._refused, self.detail = True, None, ""
 
     # -- state -----------------------------------------------------------------------------------
-    def fk(self, joints) -> np.ndarray:
-        return fk(joints)
-
     def flange_pose(self) -> np.ndarray:
         return fk(self.joint_angles())  # same model as the IK and the safety check
 
