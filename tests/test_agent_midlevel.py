@@ -4,6 +4,7 @@ import numpy as np
 
 from ddc import robot
 from tests.test_agent import Script, call, make_agent, tool_results  # noqa: F401 - make_agent is a fixture
+from tests.test_ros_arm import fake_ros_modules  # noqa: F401 - a fixture
 
 
 def test_get_state_reports_the_pose_and_gripper(world, make_agent):
@@ -80,3 +81,34 @@ def test_move_outside_the_workspace_says_why(make_agent):
     assert agent.run_tool("nudge", {"dx": -0.06})["ok"]
     res = agent.run_tool("move_tcp", {"x": 0.12, "y": here[1], "z": here[2]})  # r 0.12 < 0.15
     assert not res["ok"] and res["arm_status"] == "NO_SOLUTION" and res["error"]
+
+
+def test_set_gripper_reports_the_measured_opening(make_agent):
+    agent = make_agent(Script())
+    res = agent.run_tool("set_gripper", {"width_m": 0.05})
+    assert res["ok"] and abs(res["width_cm"] - 5.0) < 0.5
+    assert "0 到 9.8" in agent.run_tool("set_gripper", {"width_m": 0.2})["error"]
+    assert "正数" in agent.run_tool("set_gripper", {"width_m": 0.02, "force_n": -1})["error"]
+    agent.skills.holding = True  # as after a pick: opening would drop it
+    assert "place" in agent.run_tool("set_gripper", {"width_m": 0.09})["error"]
+
+
+def test_on_the_fake_ros_arm_refusals_carry_the_arms_reason():
+    from ddc.agent import LLM, Agent
+    from ddc.skills import Skills
+    from tests.test_ros_arm import make
+
+    arm, state, ros = make(take_over=False)
+    skills = Skills(arm, None, np.eye(4), None, poses={"ready": robot.READY_JOINTS, "park": np.zeros(6)})
+    agent = Agent(skills, LLM("http://llm.invalid/v1", "k", "m", transport=Script()))
+    agent._full_look = True  # an empty table was looked at
+    assert agent.run_tool("get_state", {})["taken_over"] is False
+    res = agent.run_tool("nudge", {"dz": 0.02})
+    assert not res["ok"] and res["arm_status"] == "NOT_TAKEN_OVER" and "take_over" in res["detail"]
+    arm.take_over()
+    z = skills.tcp_pose()[2, 3]
+    assert agent.run_tool("nudge", {"dz": 0.02})["ok"] and abs(skills.tcp_pose()[2, 3] - z - 0.02) < 0.003
+    state.object_w = 0.03
+    res = agent.run_tool("set_gripper", {"width_m": 0.0, "force_n": 5})
+    assert res == {"ok": True, "width_cm": 3.0} and state.force == 1.5  # stopped on the object; force clamped by RosArm
+    assert agent.run_tool("get_state", {})["taken_over"] is True

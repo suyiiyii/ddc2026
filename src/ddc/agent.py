@@ -131,6 +131,11 @@ TOOLS += [
     ("nudge", "从现在的位置相对移动 TCP：dx、dy、dz 米（基座坐标轴），dyaw 度（都可选，不填为 0）" + _MOVE,
      {k: {"type": "number"} for k in ("dx", "dy", "dz", "dyaw")}),
 ]
+TOOLS += [
+    ("set_gripper", ("把夹爪开到 width_m 米（0 = 合上，最大 0.098），force_n 牛可选（夹紧力，真机限制在 0.5 到 1.5）。返回动作后实测开口；"
+     "合上时停在比目标宽的地方 = 夹到了东西。手里拿着东西时不能张开（要放下用 place）。"),
+     {"width_m": {"type": "number"}, "force_n": {"type": "number", "description": "可选：夹紧力，牛"}}),
+]
 READONLY_TOOL_NAMES |= {"get_state", "height_at", "grasp_options"}
 READONLY += "\n- 另外 get_state、height_at、grasp_options 也可用（只查不动）。"
 
@@ -1301,6 +1306,22 @@ class Agent:
                 return (f"太低了：路径上指尖会到{what or '桌面'}（顶面离桌 {top * 100:.1f} 厘米）上方 {c * 100:.1f} 厘米，"
                         f"至少要 {FLOOR_M * 100:.0f} 厘米；先查 height_at，抬高一点再移")
         return None
+
+    def _t_set_gripper(self, width_m, force_n=None) -> dict:
+        w, f = float(width_m), 1.0 if force_n is None else float(force_n)
+        if not 0.0 <= w <= robot.GRIPPER_MAX_WIDTH:
+            return {"ok": False, "error": f"开口要在 0 到 {robot.GRIPPER_MAX_WIDTH * 100:.1f} 厘米之间"}
+        if not 0.0 < f < np.inf:
+            return {"ok": False, "error": "夹紧力要是正数"}
+        st = self.m.state()
+        if st["holding"] and w > (st.get("gripper_width") or 0.0) + 0.002:
+            return {"ok": False, "error": "手里拿着东西，张开会把它掉下去：要放下请用 place"}
+        ok = self.skills.arm.set_gripper(w, f)  # RosArm clamps the force to its grip_force range
+        now = self.skills.arm.status().get("gripper_width")
+        out = {"width_cm": None if now is None else round(now * 100, 1)}
+        if not ok:
+            return {**self._failed("夹爪没到位"), **out, **({"detail": d} if (d := getattr(self.skills.arm, "detail", "")) else {})}
+        return {"ok": True, **out}
 
     def _unseen(self) -> dict | None:
         """The tool's error answer when the table's contents are unknown (on-demand perception before a full look)."""
