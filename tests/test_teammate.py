@@ -739,7 +739,7 @@ def test_xsl_pick_reported_ok_but_still_there_is_a_failure(make_agent, fake, tmp
     after = {"rgb": before.copy()}
     monkeypatch.setattr(agent, "_scan_frame", lambda: (SimpleNamespace(rgb=after["rgb"], intrinsics=None), np.eye(4)))
     r = agent.run_tool("pick_into_box", {"object": "焊锡丝", "box": "工作区"})
-    assert r["ok"] is False and r["error"] == "东西还在原处，可能没夹住" and r["teammate_said"].startswith("已把焊锡丝") and not agent.log[-1].ok
+    assert r["ok"] is False and r["error"] == "东西还在桌上，没夹起来" and r["teammate_said"].startswith("已把焊锡丝") and not agent.log[-1].ok
     after["rgb"] = _table(3)  # it left
     r = agent.run_tool("pick_into_box", {"object": "焊锡丝", "box": "工作区"})
     assert r["ok"] and r["verified"] is True
@@ -750,3 +750,99 @@ def test_xsl_pick_reported_ok_but_still_there_is_a_failure(make_agent, fake, tmp
     monkeypatch.setattr(agent, "_scan_frame", lambda: (SimpleNamespace(rgb=before, intrinsics=None), np.eye(4)))
     r = agent.run_tool("pick_into_box", {"object": "焊锡丝", "box": "工作区"})
     assert r["ok"] and r["verified"] is False
+
+
+# -- 12-07 05:06 / 05:12 false successes on the real arm: 斜口钳 stayed on the table ------------------------------
+
+V1207 = Path(__file__).parent / "data/xsl-verify-1207"
+
+
+def _rgb(name):
+    import cv2
+    return cv2.imread(str(V1207 / name))[..., ::-1]
+
+
+def test_verify_real_1207_frames_and_numbers():
+    """Crops of the board's wrist frames at the scan pose. 05:06 put: his log said picked (contacted, 49 mm) and released
+    in 右上; the pliers were dragged 8 cm and dropped, so the old spot changed: pixels say "moved", only a look after
+    finds them (05:11:48 look: 斜口钳 at [0.379, 0.225]). 05:11:48 look vs his 05:12 scan_color.jpg: nothing touched."""
+    from ddc import verify
+
+    v, info = verify.verdict(_rgb("0506-put-before.jpg"), _rgb("0511-after-put.jpg"), (46, 46, 124, 124))
+    assert v == "moved" and info["changed"] > 0.3
+    v, info = verify.verdict(_rgb("0511-look.jpg"), _rgb("0512-pick-scan.jpg"), (73, 87, 200, 259))
+    assert v == "still" and info["changed"] < verify.SAME
+    put = ["      Detected '斜口钳' (斜口钳, 0.90) at [ 0.31   0.181 -0.002] m."]
+    assert verify.left_on_table([[0.379, 0.225, 0.021]], verify.point_from(put)) == pytest.approx(0.082, abs=0.002)
+    assert verify.left_on_table([[0.6, 0.3, 0.02]], verify.point_from(put)) is None  # another one far off
+    pick = ["      Coarse target (11862 ms): label='斜口钳' score=0.90 bbox=(73, 87, 200, 259)",
+            "      Coarse 3D: [0.385 0.227 0.002] m (dist=0.33 m)",
+            "      Work-Zone '工作区' spot #1 (r=4.4/7cm, free=False, clr=0.4cm): pre=[0.365 0.291 0.135] -> release=[0.365 0.291 0.04 ] (to_zone 0.62s)"]
+    o, rel = verify.point_from(pick), verify.release_from(pick)
+    assert np.allclose(o, [0.385, 0.227, 0.002]) and np.allclose(rel, [0.365, 0.291, 0.04])
+    assert verify.left_on_table([[0.38, 0.225, 0.02]], o, rel) == pytest.approx(0.005, abs=0.002)  # never left
+    assert verify.left_on_table([[0.367, 0.288, 0.02]], o, rel) is None  # in the work zone, 6.7 cm away: done
+
+
+def test_xsl_put_dropped_on_the_table_is_a_failure_and_the_history_says_so(make_agent, fake, monkeypatch):
+    monkeypatch.setenv("DDC_VERIFY_AFTER", "on")
+    s = Script({"content": "好，放进右上抽屉。", "tool_calls": [call("put_into_drawer", object="斜口钳", drawer="左上")]},
+               {"content": "东西还在桌上，没夹起来。"})
+    agent = make_agent(s, xsl=True)
+
+    def lend(cmd, timeout, on_line=None):
+        on_line("      Detected '斜口钳' (斜口钳, 0.90) at [ 0.31   0.181 -0.002] m.")
+        return 0
+
+    monkeypatch.setattr(agent.skills.arm, "lend", lend, raising=False)
+    monkeypatch.setattr(teammate, "put_result", lambda code, since: {"ok": True, "summary": "已把斜口钳放进左上抽屉并关上，用时 38 秒"})
+    monkeypatch.setattr(agent, "_scan_frame", lambda: None)  # no pixels to compare: the look decides
+    agent.fast = SimpleNamespace()
+    monkeypatch.setattr(agent, "_t_look", lambda **_: {"ok": True, "objects": [{"name": "斜口钳", "position_m": [0.379, 0.225, 0.021]}]})
+    assert agent.handle("把斜口钳放进左上抽屉") == "东西还在桌上，没夹起来。"
+    r = json.loads([m for m in s.requests[-1]["messages"] if m["role"] == "tool"][-1]["content"])
+    assert r["ok"] is False and r["error"] == "东西还在桌上，没夹起来" and r["teammate_said"].startswith("已把斜口钳")
+    assert "put_into_drawer 斜口钳→左上：失败，东西还在桌上" in agent._history[-1]["content"]
+    # the look finds nothing like it: not judged, his ok stands, and the history says so
+    monkeypatch.setattr(agent, "_t_look", lambda **_: {"ok": True, "objects": [{"name": "新焊锡丝", "position_m": [0.32, 0.18, 0.03]}]})
+    r = agent.run_tool("put_into_drawer", {"object": "斜口钳", "drawer": "左上"})
+    assert r["ok"] and r["verified"] is False
+
+
+def test_xsl_system_says_the_latest_look_wins():
+    from ddc.agent import XSL_SYSTEM
+    assert "以最新一次 look 看到的为准" in XSL_SYSTEM and "不要只凭之前的对话拒绝抓、放" in XSL_SYSTEM
+
+
+def test_drawer_full_gate(fake, tmp_path, make_agent, monkeypatch):
+    """主人 12-07「右上角的柜子里面已经塞满了东西，他不可能再去放东西进去」: refuse, ask which drawer, never pick one."""
+    state = json.loads((Path(__file__).parent / "data/xsl-drawers-state-1207-0507.json").read_text())
+    img = tmp_path / "drawer_inside.jpg"
+    img.write_bytes(b"x")
+    seen = time.mktime(time.strptime("2026-12-07 04:44:00", "%Y-%m-%d %H:%M:%S"))
+    os.utime(img, (seen, seen))
+    for rec in state.values():
+        rec["inspection"]["image"] = str(img)
+    path = tmp_path / "drawer_pull/drawers_state.json"
+    path.write_text(json.dumps(state, ensure_ascii=False))
+    full = teammate.drawer_full("右上")  # his 04:44 look: 7 things
+    assert full.startswith("黑色胶带卷、红色胶带卷") and "黄色小物件×2" in full and full.endswith("斜口钳")  # + the 05:07 put
+    assert teammate.drawer_full("右中") is None and teammate.drawer_full("左上") is None and teammate.drawer_full("没有") is None
+    rz = state["右中"]  # 3 seen at its last look (before 04:44): puts before the look do not count, after it they do
+    rz["placed_items"] = [{"item": "旧的", "at": "2026-12-07 04:00:00"}, {"item": "红色胶带", "at": "2026-12-07 05:00:00"}]
+    path.write_text(json.dumps(state, ensure_ascii=False))
+    assert teammate.drawer_full("右中") is None  # 3 + 1
+    rz["placed_items"].append({"item": "白色卡片", "at": "2026-12-07 05:01:00"})
+    path.write_text(json.dumps(state, ensure_ascii=False))
+    assert teammate.drawer_full("右中").endswith("红色胶带、白色卡片")  # 3 + 2 = 5
+    rz["placed_items"] = []
+    rz["inspection"]["summary"] = "抽屉已经塞满了"
+    path.write_text(json.dumps(state, ensure_ascii=False))
+    assert teammate.drawer_full("右中")
+    rz["inspection"]["summary"] = "抽屉未满，还有空位"
+    path.write_text(json.dumps(state, ensure_ascii=False))
+    assert teammate.drawer_full("右中") is None
+    agent = make_agent(Script(), xsl=True)
+    monkeypatch.setattr(agent.skills.arm, "lend", lambda *a, **k: pytest.fail("must not lend"), raising=False)
+    r = agent.run_tool("put_into_drawer", {"object": "斜口钳", "drawer": "右上"})
+    assert r["ok"] is False and r["error"].startswith("右上抽屉已经放满了（里面有黑色胶带卷") and r["error"].endswith("），放哪个抽屉？")

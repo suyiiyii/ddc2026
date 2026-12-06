@@ -216,6 +216,8 @@ XSL_SYSTEM = SYSTEM.split("你能用工具")[0] + """你的手就是队友写好
 - 工具参数写中文描述（如 黄色大笔、白色小盒子），不是 look 清单的编号。
 - 做不到的直接说做不到：放到桌上任意指定位置或某物旁边、指给人看、凑近看、直接递到人手里、推拉挪动。能用工作区或盒子代替时提一句。
 - 涉及桌上物体时用工具，不要凭空回答；工具失败如实说原因，不要编造成功。
+- 以最新一次 look 看到的为准：之前工具说放好了、但后来 look 还在桌上看到它，就是没放成，按 look 说。不要只凭之前的对话拒绝抓、放（如"它刚放进抽屉了"）：照样调用工具，让工具去判断，它找不到会返回失败。
+- put_into_drawer 说抽屉已经放满时，照原话问用户放哪个抽屉，不要自己换别的抽屉。
 - 用户让你停、急停就调用 estop。用户说恢复、可以动了、继续、解除急停时调用 resume；它只解除急停、不动臂。resume 成功后，只有同一句话里还要求了动作（如"恢复一下，把钳子给我"）才接着调用对应工具，否则只说已恢复。resume 失败就把返回的原因告诉用户。"""
 # Read-only backend (the teammate's stack drives the arm): look, never move.
 READONLY_TOOL_NAMES = frozenset({"look", "recall", "view", "history"})
@@ -436,6 +438,7 @@ class Agent:
     history_turns: int = 6
     log: list[Event] = field(default_factory=list)
     _history: list[dict] = field(default_factory=list)
+    _lent: list[str] = field(default_factory=list)  # xsl: what his flows really did this utterance (after 放完复核), kept in the history
     on_tool: Callable[[str, dict, dict], None] | None = None  # UI hook: (name, args, result)
     on_tool_start: Callable[[str, dict], None] | None = None  # e.g. say "好，我找一下" while it runs
     on_think: Callable[[str], None] | None = None  # UI hook: the LLM's text alongside its later tool calls
@@ -590,6 +593,7 @@ class Agent:
         """Per utterance, either engine: reset its state and look at the table."""
         self._asked_where, self._pointed, self._stopped = None, False, False
         self._failed_where, self._utterance = set(), utterance
+        self._lent = []
         self.timings = []
         # The world as it is when the user speaks. Overheard chatter must not move the arm to the scan pose:
         # then the look waits for the first tool call (the model took it as meant for us).
@@ -703,7 +707,9 @@ class Agent:
         if self.overhear and IGNORE in reply:
             return ""  # not for us: keep it out of the history too
         # Keep only user/assistant text across turns: tool chatter would bloat every later request.
-        self._history = (self._history + [{"role": "user", "content": u} for u in said] + [{"role": "assistant", "content": reply}])[-2 * self.history_turns :]
+        # xsl: the checked tool outcomes go in too, so a later turn never builds on a success the check took back (12-07 05:12)
+        kept = reply + (f"\n（工具结果：{'；'.join(lent)}）" if (lent := self._lent) else "")
+        self._history = (self._history + [{"role": "user", "content": u} for u in said] + [{"role": "assistant", "content": kept}])[-2 * self.history_turns :]
         return reply
 
     def _settle(self, reply: str, utterance: str) -> str:
@@ -1787,6 +1793,8 @@ class Agent:
         return self._lend("pick_into_box", teammate.pick_cmd(object, box), teammate.pick_result, object, box)
 
     def _t_put_into_drawer(self, object: str, drawer: str) -> dict:
+        if self._xsl and (full := teammate.drawer_full(drawer)):  # 主人 12-07「右上角的柜子里面已经塞满了东西」
+            return {"ok": False, "error": f"{drawer}抽屉已经放满了（里面有{full}），放哪个抽屉？"}
         return self._lend("put_into_drawer", teammate.put_cmd(object, drawer), teammate.put_result, object, drawer)
 
     def _t_tidy_desk(self, layout: str = "line", max_items=4) -> dict:
@@ -1829,12 +1837,15 @@ class Agent:
         if not result["ok"]:
             result["log_tail"] = tail[-5:]
         elif self._xsl and name in ("pick_into_box", "put_into_drawer"):
-            result = self._verify_moved(name, result, said, since, before)
+            result = self._verify_moved(name, result, said, since, before, obj)
         if (st := arm.status()["arm_status"]) == "NOT_TAKEN_OVER":
             result["retake"] = f"流程结束后没能重新接管机械臂（{arm.detail}），需要按恢复"
         self._record(f"{name}:{where}", obj, result["ok"])
         if self._xsl:  # things moved: the snapshot is stale; the next look takes a new one (no look here, 12-07 ~10 s)
             self._seen = None
+            if name in ("pick_into_box", "put_into_drawer"):
+                self._lent.append(f"{name} {obj}→{where}：" + ("成功" if result["ok"] else f"失败，{result.get('error')}")
+                                  + ("（复核：像还在桌上）" if result.get("verify_note", "").startswith("复核看着") else ""))
             return result
         if st != "NOT_TAKEN_OVER":  # things moved: look again; catalog mode: its background call on the new view
             self._perceive(name, wait=False)
@@ -1855,7 +1866,7 @@ class Agent:
             log.exception("放完复核: no wrist frame")
             return None
 
-    def _verify_moved(self, name: str, result: dict, said: list[str], since: float, before) -> dict:
+    def _verify_moved(self, name: str, result: dict, said: list[str], since: float, before, obj: str = "") -> dict:
         """放完复核 (主人 12-07「准确优先」): his flow said ok; one wrist frame at the scan pose, compared with the scan
         frame from before at the spot it was taken from (``verify``). Still there: ok false, his words kept as
         ``teammate_said``. Not sure: ok kept, ``verified`` false and why."""
@@ -1875,15 +1886,32 @@ class Agent:
         if not why:
             v, info = verify.verdict(then, after[0].rgb, box)
             why = info.pop("why", "")
+        if v != "still" and (d := self._left_on_table(name, said, obj)) is not None:  # dragged and dropped: the old spot changed
+            v, info["left_on_table_m"] = "still", round(d, 3)
         self.runlog.event("verify_moved", name=name, verdict=v, seconds=round(time.monotonic() - t0, 3), why=why, **info)
         if v == "still" and os.environ.get("DDC_VERIFY_AFTER", "note") == "note":  # until checked on the real arm: log only
-            return {**result, "verified": False, "verify_note": "复核看着东西像还在原处（复核还在试运行，以他的结果为准）"}
+            return {**result, "verified": False, "verify_note": "复核看着东西像还在桌上（复核还在试运行，以他的结果为准）"}
         if v == "still":
-            return {"ok": False, "error": "东西还在原处，可能没夹住", "teammate_said": result.get("summary"), "verified": True,
+            return {"ok": False, "error": "东西还在桌上，没夹起来", "teammate_said": result.get("summary"), "verified": True,
                     **({"seconds": result["seconds"]} if "seconds" in result else {})}
         if v == "moved":
             return {**result, "verified": True}
         return {**result, "verified": False, "verify_note": f"放完没能复核：{why}"}
+
+    def _left_on_table(self, name: str, said: list[str], obj: str) -> float | None:
+        """One look after his flow (~4 s): how far from where it was a same-named object still lies on the table, or None.
+        pick needs his release point (the work zone sits on the table next to things)."""
+        origin, release = verify.point_from(said), verify.release_from(said)
+        if self.fast is None or not obj or origin is None or (name == "pick_into_box" and release is None):
+            return None
+        self._seen = None  # his flow moved things: a new snapshot
+        try:
+            seen = self._t_look().get("objects") or []
+        except Exception:  # noqa: BLE001 - no look: not judged
+            log.exception("放完复核: look failed")
+            return None
+        found = [o["position_m"] for o in seen if o.get("name") and o.get("position_m") and (o["name"] in obj or obj in o["name"])]
+        return verify.left_on_table(found, origin, release)
 
     @contextmanager
     def _quiet(self):

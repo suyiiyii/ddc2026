@@ -6,7 +6,10 @@ was comes from his own stdout, in the wrist camera's raw pixels: pick-place prin
 bbox=(...)" or "Dual detect ... pick=(...)") of the frame he saves as scan_color.jpg; put prints only a base-frame point
 ("Detected '...' at [x y z] m.") which we project with our extrinsics into our own frame from before the lend.
 
-No VLM, no depth: colour change inside that box, before vs after (best of a few pixel shifts: the scan pose comes back
+When the pixels do not say "still" (12-07 05:06: the pliers were dragged 8 cm and dropped, the old spot changed), the agent
+looks once more and asks ``left_on_table`` whether a same-named object lies near where it was.
+
+The pixel test, no VLM, no depth: colour change inside that box, before vs after (best of a few pixel shifts: the scan pose comes back
 within ~0.5 deg; the frame's global exposure shift taken out). "still" only when the box shows something distinct from
 the table around it AND almost nothing changed; "moved" when much changed; anything else is not judged (None).
 Thresholds from the 12-07 02:41-04:45 board runs (his box mapped onto our recorded catalog frames, which are turned
@@ -23,16 +26,18 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-SAME = 0.03  # at most this share of the box's pixels changed: nothing was taken
+SAME = 0.08  # at most this share of the box's pixels changed: nothing was taken (12-07 05:11:48 look vs his 05:12 scan_color.jpg, nothing touched in between: 0.061)
 MOVED = 0.15  # at least this share changed: something left (or arrived)
 VISIBLE = 0.15  # this share of the box differs from the band around it: there is something to see (a black tape on the black cloth is not)
 COLOUR = 40  # a pixel differs: some channel by this much (0-255), as occupancy.COLOUR_CHANGE
 PAD_PX, SHIFT_PX, BAND_PX = 10, 4, 12
 MIN_PX = 300  # a smaller box (or one mostly out of the frame) is not judged
 RADIUS_M = 0.03  # put: half-size of the box around his 3D point
+NEAR_M = 0.15  # a look after finds the object this close to where it was (and closer to it than to the release): still on the table
 
 _BOX = re.compile(r"(?:Coarse target.*?bbox|Dual detect.*?pick)=\((\d+), (\d+), (\d+), (\d+)\)")
-_POINT = re.compile(r"Detected '.*?' \(.*?\) at \[\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s*\] m")
+_POINT = re.compile(r"(?:Detected '.*?' \(.*?\) at|Coarse 3D:) \[\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s*\] m")
+_RELEASE = re.compile(r"release=\[\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s*\]")
 
 
 def box_from(lines: list[str]) -> tuple[int, int, int, int] | None:
@@ -40,9 +45,25 @@ def box_from(lines: list[str]) -> tuple[int, int, int, int] | None:
     return next((tuple(int(v) for v in m.groups()) for ln in lines if (m := _BOX.search(ln))), None)
 
 
-def point_from(lines: list[str]) -> np.ndarray | None:
-    """put: the object's base-frame point from his table scan."""
-    return next((np.array([float(v) for v in m.groups()]) for ln in lines if (m := _POINT.search(ln))), None)
+def point_from(lines: list[str], pattern=_POINT) -> np.ndarray | None:
+    """The object's base-frame point from his table scan (put: "Detected ... at", pick: "Coarse 3D:")."""
+    return next((np.array([float(v) for v in m.groups()]) for ln in lines if (m := pattern.search(ln))), None)
+
+
+def release_from(lines: list[str]) -> np.ndarray | None:
+    """pick: where he let go ("... release=[x y z]")."""
+    return point_from(lines, _RELEASE)
+
+
+def left_on_table(found: list, origin: np.ndarray, release: np.ndarray | None = None) -> float | None:
+    """Distance (m, in the table plane) from where the object was to the nearest same-named object a look found after,
+    when that says it never left the table: within ``NEAR_M`` of it, and nearer to it than to ``release`` (if given:
+    the work zone or a box can sit on the table close by). 12-07 05:06 put 斜口钳: dragged 8 cm and dropped, so the
+    pixels at the old spot changed ("moved"); only a look finds it."""
+    d = lambda a, b: float(np.linalg.norm(np.asarray(a)[:2] - np.asarray(b)[:2]))  # noqa: E731
+    near = [d(p, origin) for p in found if release is None or d(p, origin) < d(p, release)]
+    best = min(near, default=None)
+    return best if best is not None and best <= NEAR_M else None
 
 
 def project(p: np.ndarray, T_base_cam: np.ndarray, k) -> tuple[int, int, int, int] | None:

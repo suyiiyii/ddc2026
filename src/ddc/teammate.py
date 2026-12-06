@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -66,6 +67,31 @@ def _state() -> dict:
 
 def drawer_names() -> list[str]:
     return list(_state()) or list(DRAWERS)
+
+
+DRAWER_FULL_N = 5  # this many things (his last look inside plus puts since) and a drawer takes no more
+_FULL = re.compile(r"(?<![未没不])满|放不下|no room", re.I)
+
+
+def drawer_full(drawer: str) -> str | None:
+    """What fills ``drawer`` ("黑色胶带卷、黄色小物件×2、…") when his memory says it is full, else None: the items his last
+    look inside counted plus the puts recorded since then, at least ``DRAWER_FULL_N``, or the look itself said full."""
+    rec = _state().get(drawer) or {}
+    insp = rec.get("inspection") or {}
+    items = [i for i in insp.get("items") or [] if isinstance(i, dict) and i.get("name")]
+    # shortcut: his inspection carries no time; its image's mtime is the last look inside any drawer (so puts since an
+    # older look of this drawer are undercounted). Upgrade when drawer_memory saves an inspection time.
+    try:
+        seen_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(Path(insp["image"]).stat().st_mtime))
+    except (KeyError, OSError, TypeError):
+        seen_at = None
+    since = [p["item"] for p in rec.get("placed_items") or [] if isinstance(p, dict) and p.get("item") and seen_at and str(p.get("at", "")) > seen_at]
+    n = sum(int(i.get("count") or 1) for i in items) + len(since)
+    said = f"{insp.get('summary') or ''} {insp.get('open_reason') or ''}"
+    if n < DRAWER_FULL_N and not _FULL.search(said):
+        return None
+    names = [f"{i['name']}×{i['count']}" if int(i.get("count") or 1) > 1 else i["name"] for i in items] + since
+    return "、".join(names) or insp.get("summary") or "东西"
 
 
 def tools() -> list[tuple]:
