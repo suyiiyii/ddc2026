@@ -161,9 +161,9 @@ def test_tool_sets_by_mode(make_agent):
     from ddc.agent import TOOLS, READONLY_TOOL_NAMES, DRAWER_TOOL_NAMES
 
     names = [t[0] for t in TOOLS]
-    assert names[7:] == ["get_state", "height_at", "grasp_options", "move_tcp", "nudge", "push", "slide", "pull", "set_gripper", "go_pose", "save_pose", "dry_run"]
-    assert READONLY_TOOL_NAMES == {"look", "recall", "get_state", "height_at", "grasp_options"}
-    assert not DRAWER_TOOL_NAMES & set(names[7:])  # drawer mode stays on its taught moves
+    assert names[9:] == ["get_state", "height_at", "grasp_options", "move_tcp", "nudge", "push", "slide", "pull", "set_gripper", "go_pose", "save_pose", "dry_run"]
+    assert READONLY_TOOL_NAMES == {"look", "recall", "view", "history", "get_state", "height_at", "grasp_options"}
+    assert not DRAWER_TOOL_NAMES & set(names[9:])  # drawer mode stays on its taught moves
     agent = make_agent(Script(), readonly=True)
     for name, args in [("move_tcp", {"x": 0.3, "y": 0, "z": 0.1}), ("nudge", {"dz": 0.01}), ("set_gripper", {"width_m": 0.05}),
                        ("go_pose", {"name": "ready"}), ("save_pose", {"name": "x"}), ("pull", {"distance_m": 0.01})]:
