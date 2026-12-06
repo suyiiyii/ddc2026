@@ -31,6 +31,7 @@ import hmac
 import json
 import logging
 import os
+import platform
 import queue
 import threading
 import time
@@ -530,6 +531,9 @@ def main(argv=None) -> int:
         return build_agent(open_rig(args.backend, scene=args.scene, seed=args.seed, table=args.table, confirm_motion=args.i_am_at_estop), args.perception, runlog=RunLog.create())
 
     console = Console(build, speak=voice.speak)
+    if platform.system() == "Linux" and not os.environ.get("DDC_AUDIO_IN"):
+        log.warning("DDC_AUDIO_IN unset: arecord records from the default card (card 0), not the USB card; set e.g. plughw:1,0 (`arecord -l`)")
+    log.info("voice: capture %s, playback %s", " ".join(voice.record_command()), os.environ.get("DDC_AUDIO_OUT") or "default device")
     if os.environ.get("ALLDAYREC_UPLOAD_URL") and os.environ.get("ALLDAYREC_UPLOAD_TOKEN"):
         voice.Uploader(console.mic, os.environ["ALLDAYREC_UPLOAD_URL"], os.environ["ALLDAYREC_UPLOAD_TOKEN"])
         log.info("mic always on, uploading to alldayrec as %s", voice.Uploader.DEVICE)

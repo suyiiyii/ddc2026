@@ -310,7 +310,7 @@ class PushToTalk:
         self.partial = ""
         self._mic, self._on_partial = mic, on_partial
         self._q: queue.Queue = queue.Queue()
-        self._feed = self._q.put
+        self._feed = self._on_audio  # one bound object, for untap
         self._texts: list[str] = []
         self._bytes = 0
         self._error: Exception | None = None
@@ -325,12 +325,15 @@ class PushToTalk:
                 rx = threading.Thread(target=self._receive, args=(ws,), daemon=True)
                 rx.start()
                 while (chunk := self._q.get()) is not None:
-                    self._bytes += len(chunk)
                     ws.send(chunk)
                 ws.send(json.dumps({"header": {"action": "finish-task", "task_id": task, "streaming": "duplex"}, "payload": {"input": {}}}))
                 rx.join(timeout=10)
         except Exception as e:  # noqa: BLE001 - reported by finish()
             self._error = e
+
+    def _on_audio(self, chunk: bytes) -> None:
+        self._bytes += len(chunk)  # counted here, not when sent: a dead ASR must not hide a dead mic
+        self._q.put(chunk)
 
     def _receive(self, ws) -> None:
         try:
@@ -357,12 +360,12 @@ class PushToTalk:
         self._mic.untap(self._feed)
         self._q.put(None)
         self._th.join(timeout)
+        if not self._bytes:  # first: with no audio the ASR fails too, and its error would point the wrong way
+            raise RuntimeError(f"no audio from {' '.join(record_command())}: microphone present and permitted? DDC_AUDIO_IN? (`arecord -l`)")
         if self._error:
             raise self._error
         if self._th.is_alive():
             raise RuntimeError("asr: no final result in time")
-        if not self._bytes:
-            raise RuntimeError(f"no audio from {record_command()[0]}: microphone present and permitted? DDC_AUDIO_IN? (`arecord -l`)")
         return "".join(self._texts).strip()
 
 

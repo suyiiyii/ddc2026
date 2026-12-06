@@ -177,3 +177,17 @@ def test_upload_pieces_never_overlap(monkeypatch):
     assert len(pieces) == 2
     (s0, n0, _), (s1, n1, _) = pieces
     assert n0 == 5 * 1600 and s1 >= s0 + n0 / 16 + 1000  # re-anchored after the gap, forward only
+
+
+def test_no_audio_wins_over_the_asr_error(monkeypatch):
+    class DeadASR:
+        def __call__(self, rate):
+            raise RuntimeError("asr: task-failed (empty audio)")
+
+    monkeypatch.setattr(voice, "_asr_session", DeadASR())
+    monkeypatch.setattr(voice, "record_command", lambda: [sys.executable, "-c", "import time; time.sleep(5)"])  # a mic that never sends
+    monkeypatch.setattr(voice.PushToTalk, "TAIL_S", 0)
+    ptt = voice.PushToTalk(voice.Mic())
+    time.sleep(0.2)
+    with pytest.raises(RuntimeError, match="no audio .*DDC_AUDIO_IN"):
+        ptt.finish()
