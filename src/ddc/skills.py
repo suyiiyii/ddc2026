@@ -39,16 +39,18 @@ GRIP_FORCE_MIN_N = 0.3  # ... or pressing this hard: the real gripper reads -0.1
 # 2 mm box wall stops it under HELD_W_M (real 12-06 run 20261206-201921: the box came up, judged "not held")
 
 
-def grasp_heights(top_z: float) -> tuple[float, float]:
-    """(TCP z at the grip, TCP z of the pre-grasp hover) for an object whose top face is at ``top_z``:
-    fingertips 1.5 cm below the top (half the height for flat things), never into the table."""
-    tip_z = max(top_z - min(0.015, top_z / 2), 0.005)
+def grasp_heights(top_z: float, xy=None) -> tuple[float, float]:
+    """(TCP z at the grip, TCP z of the pre-grasp hover) for an object whose top face is at ``top_z`` (at ``xy``):
+    fingertips 1.5 cm below the top (half the height for flat things, 1 mm at least), never under ``robot.tip_floor`` (the
+    measured table + 0.5 mm; 5 mm over z = 0 unmeasured)."""
+    table = robot.table_z(xy)
+    tip_z = max(top_z - min(0.015, max((top_z - table) / 2, 0.001)), robot.tip_floor(xy))  # 1 mm of it at least between the fingers
     return tip_z + FINGERTIP_BELOW_TCP, top_z + 0.03 + FINGERTIP_BELOW_TCP
 
 
-def release_height(top_z: float) -> float:
+def release_height(top_z: float, xy=None) -> float:
     """TCP z to let go at: as deep as for the grasp, plus 5 mm so the object drops, not pushes."""
-    return grasp_heights(top_z)[0] + 0.005
+    return grasp_heights(top_z, xy)[0] + 0.005
 
 
 REACH_LIMIT_M = 0.60  # past Workspace.r_max only with override; top-down IK gives out about here anyway
@@ -278,7 +280,7 @@ class Skills:
 
     def _grasp(self, p, width, yaw, force, open_w=None) -> bool:
         open_w = min(width + 0.03, robot.GRIPPER_MAX_WIDTH) if open_w is None else open_w  # no plan (a direct L1 call): the old fixed margin
-        grip_z, pre_z = grasp_heights(p[2])
+        grip_z, pre_z = grasp_heights(p[2], p[:2])
         ap = self._over(p, grip_z, yaw, max(pre_z, self.ws.transit_z))  # the whole down-and-up line, checked first
         if ap is None or not self.arm.set_gripper(open_w):
             return False
@@ -331,7 +333,7 @@ class Skills:
         return self._release_at_point(p, yaw)
 
     def _release_at_point(self, p, yaw=None) -> bool:
-        down = release_height(p[2])
+        down = release_height(p[2], p[:2])
         # Carrying (j6): exactly this yaw, never + pi; the turn happens in _over's crossing move, before the descent.
         ap = self._over(p, down, self._yaw() if yaw is None else yaw, j6=self.arm.joint_angles()[5])
         if ap is None:

@@ -313,6 +313,21 @@ def test_box_refuses_before_anything_is_sent():
     assert "fingertip +x" in arm.detail and len(ros.sent) == n
 
 
+@pytest.mark.parametrize("table", [-0.002, 0.002])
+def test_fingertip_floor_follows_the_measured_table(table):
+    """Measured table (robot.TABLE_PLANE): fingertips may skim it and touch it lightly, never more than 5 mm under it
+    (robot.DIG_M), wherever the box floor is; not measured: the box floor, as before."""
+    arm, state, _ = make(box=rb.DEFAULT_BOX)
+    w = robot.GRIPPER_MAX_WIDTH
+    assert "fingertip" in arm._why_outside(down(0.30, 0.0, -0.006), w)  # not measured: the box floor (-0.005)
+    robot.TABLE_PLANE = np.array([0.0, 0.0, table])
+    assert arm._why_outside(down(0.30, 0.0, table + robot.TIP_CLEAR_M), w) is None  # the planner's floor
+    assert arm._why_outside(down(0.30, 0.0, table - 0.004), w) is None  # a light touch
+    assert "fingertip" in arm._why_outside(down(0.30, 0.0, table - 0.006), w)  # digging in
+    state.q = down(0.30, 0.0, 0.03)
+    assert arm.move_j(down(0.30, 0.0, table - 0.006)) is False and arm.status()["arm_status"] == "OUTSIDE_SAFETY_BOX"
+
+
 def test_fingertips_follow_the_opening():
     arm, state, _ = make()
     q = down(0.345, 0.0, 0.05)  # far fingertip at 0.345 + opening / 2 + 1 cm

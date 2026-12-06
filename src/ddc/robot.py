@@ -42,6 +42,39 @@ GRIPPER_MAX_WIDTH = 0.098  # usable opening between the fingers, owner's ruler o
 # what touches an object gripped 1.5 cm under its top), so every height rule built on the tips moves with them.
 T_FLANGE_TCP = make_transform(translation=(0.0, 0.0, FINGERTIP_Z - 0.02))
 
+# The table, measured: base-frame plane z = a x + b y + c fitted from depth at look time (geomperception / catalog's
+# height map, the agent's floor map: occupancy.fit_plane); None until a fit had enough table. The one place the
+# fingertip floor comes from: grasp heights, the planner's too_flat, push / slide floors and RosArm's hard floor.
+# Owner 12-06 「去改吧」: skim the measured table as the teammate's rrt_grasp does (it was 5 mm over an assumed z = 0).
+TABLE_PLANE: np.ndarray | None = None
+TIP_CLEAR_M = 0.0005  # measured: the fingertips' lowest, this far over the table (light touch allowed, the force cap stays)
+TIP_CLEAR_UNMEASURED_M = 0.005  # not measured: over z = 0, the calibration's table (a few mm off)
+DIG_M = 0.005  # RosArm refuses a fingertip more than this under the measured table: a touch, never digging in
+
+
+def table_z(xy=None) -> float:
+    """Table height (m, base frame) at ``xy`` (None: under the base): the measured plane, else 0."""
+    if TABLE_PLANE is None:
+        return 0.0
+    x, y = (0.0, 0.0) if xy is None else (float(xy[0]), float(xy[1]))
+    return float(TABLE_PLANE[0] * x + TABLE_PLANE[1] * y + TABLE_PLANE[2])
+
+
+def tip_clear() -> float:
+    """How far over ``table_z`` the fingertips may go at the lowest."""
+    return TIP_CLEAR_UNMEASURED_M if TABLE_PLANE is None else TIP_CLEAR_M
+
+
+def tip_floor(xy=None) -> float:
+    """Lowest fingertip z (base frame) a planner aims for at ``xy``."""
+    return table_z(xy) + tip_clear()
+
+
+def dig_floor(xy) -> float | None:
+    """Hard floor for a fingertip at ``xy``: ``DIG_M`` under the measured table; None when not measured."""
+    return None if TABLE_PLANE is None else table_z(xy) - DIG_M
+
+
 # Gripper pointing straight down with the grasp point at (0.25, 0, 0.15) in the base frame.
 # Note: on PiPER-X every top-down pose needs joint4 near +-1.40 rad (limit 1.553) and joint5 near 0,
 # and top-down poses only exist up to roughly 0.2 m above the table (found by sampling the model).

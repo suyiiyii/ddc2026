@@ -443,7 +443,7 @@ class CatalogFastPerception(GeometryFastPerception):
             s = segment_of(frame, T, fg, bbox=box, name=e.name, confidence=CONFIDENCE) if fg is not None else None
             how = f"px {0 if fg is None else int(fg.sum())} {'depth' if s is not None else 'ray'}"
             if s is None:
-                if (loc := lift(frame, T, box, e)) is None:
+                if (loc := lift(frame, T, box, e, table_z=robot.table_z())) is None:
                     log.info("catalog %s %s: dropped at lift (%s: no depth layer, the box's ray misses the table)", k, box, how)
                     continue
                 region = box_mask((H, W), box)
@@ -454,7 +454,7 @@ class CatalogFastPerception(GeometryFastPerception):
                 log.info("catalog %s %s: dropped at keep (%s, at %s top %.3f; tcp %s, in hand %s)", k, box, how,
                          np.round(s.located.position, 3).tolist(), s.located.top_z, np.round(tcp, 3).tolist(), self.in_hand(s))
                 continue
-            top = max(s.located.top_z, e.size_m[2])  # depth reads thin rims low (a tape: 0.6 of 1.8 cm on black cloth)
+            top = max(s.located.top_z, robot.table_z(s.located.position[:2]) + e.size_m[2])  # depth reads thin rims low (a tape: 0.6 of 1.8 cm on black cloth)
             s.located = replace(s.located, position=np.array([*s.located.position[:2], top]), top_z=top,
                                 length=e.size_m[0], width=e.size_m[1])
             c = self.map.index(xyz[fg][:, :2]) if fg is not None else self.map.disc(s.located.position, min(e.size_m[:2]) / 2)

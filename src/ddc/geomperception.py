@@ -40,6 +40,7 @@ import cv2
 import numpy as np
 from scipy.ndimage import find_objects
 
+from . import robot
 from .occupancy import ELEVATED_M, HeightMap, above, arm_line, base_xyz, fit_plane, height
 from .world import APPEARANCE_SAME, GONE_STANDING, Segment, Track, YoloeFastPerception, _claimed, _hidden, _similarity, appearance, segment_of
 
@@ -84,7 +85,10 @@ class GeometryFastPerception(YoloeFastPerception):
         xyz = base_xyz(frame, T, st)
         pts = xyz.reshape(-1, 3)
         if self.plane is None:
-            self.plane = fit_plane(pts)
+            fit = fit_plane(pts)
+            self.plane = np.zeros(3) if fit is None else fit
+            if fit is not None:
+                robot.TABLE_PLANE = self.plane  # the measured table every fingertip floor reads
         h = height(xyz, self.plane, line).ravel()
         ok = ~np.isnan(h)  # no reading or the arm: unknown, not a change
         changed = self.map.update(pts[ok, :2], h[ok], frame.depth_m[::st, ::st].ravel()[ok], frame.rgb[::st, ::st].reshape(-1, 3)[ok])
@@ -94,7 +98,8 @@ class GeometryFastPerception(YoloeFastPerception):
         full = t0 - self._full_at >= FULL_EVERY_S  # the catch-all for what neither height nor colour shows
         if full and self.ids is not None:
             flat = ok & (np.abs(np.nan_to_num(h, nan=1.0)) < 0.003)  # the plane from cells confirmed flat
-            self.plane = self.plane + fit_plane(np.c_[pts[flat, :2], h[flat]])
+            if (d := fit_plane(np.c_[pts[flat, :2], h[flat]])) is not None:
+                self.plane = robot.TABLE_PLANE = self.plane + d
         if full:
             self._full_at = t0
         return bool(changed), full

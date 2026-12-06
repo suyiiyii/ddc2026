@@ -26,3 +26,13 @@ def _no_real_metis(monkeypatch):
     for k in ("METIS_API_KEY", "METIS_BASE_URL"):
         monkeypatch.delenv(k, raising=False)
 
+
+
+@pytest.fixture(autouse=True)
+def _unmeasured_table():
+    # robot.TABLE_PLANE is process state the perception layers set: each test starts with no measured table
+    from ddc import robot
+
+    robot.TABLE_PLANE = None
+    yield
+    robot.TABLE_PLANE = None

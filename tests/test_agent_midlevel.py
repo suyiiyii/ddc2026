@@ -247,7 +247,8 @@ def test_push_refuses_to_run_into_another_object(world, make_agent):
     # Pushing the yellow block (0.20, 0.20) is not what is in the way: the red one is.
     res = agent.run_tool("push", {"target": "D", "direction_deg": 180, "distance_m": 0.06, "height_m": 0.01})
     assert not res["ok"] and "太低" in res["error"] and "red" in res["error"], res
-    assert "不能低于" in agent.run_tool("pull", {"distance_m": 0.03, "height_m": 0.002})["error"]
+    assert robot.TABLE_PLANE is not None  # the look measured the table: the fingertip floor is 0.5 mm over it
+    assert "不能低于" in agent.run_tool("pull", {"distance_m": 0.03, "height_m": 0.0002})["error"]
     assert agent.run_tool("pull", {"distance_m": 0.03})["ok"]  # toward the base at the same height (10 cm)
 
 

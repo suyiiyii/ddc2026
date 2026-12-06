@@ -61,7 +61,7 @@ REASONS = {
     "too_wide": "太宽：最窄处 {width_cm} 厘米，夹爪最多夹 8.8 厘米",
     "crowded": "两边没有下手指的空隙（紧挨着 {by}）",
     "no_grip": "找不到两根手指能夹稳的部位（面都是斜的或圆的，会滑出去）",
-    "too_flat": "太薄（{height_mm} 毫米），夹爪指尖最低只能到离桌面 5 毫米",
+    "too_flat": "太薄（{height_mm} 毫米），夹爪指尖最低只能到离桌面 {floor_mm} 毫米",
     "out_of_reach": "够不着：离底座 {r_m} 米",
     "no_ik": "机械臂在这个位置和高度摆不出竖直向下的姿态",
     "no_spot": "那一带没有放得下、放下后还能再抓起来的空位",
@@ -262,7 +262,7 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
             if band.sum() < 5:
                 continue
             top = float(np.percentile(P[band, 2], 80))
-            tip = grasp_heights(top)[0] - FINGERTIP_BELOW_TCP
+            tip = grasp_heights(top, c)[0] - FINGERTIP_BELOW_TCP
             if not across:
                 band[band] = _segment(t[band], tc)  # the piece the fingers close on: a finger fits in the gaps beside it
             side = n_[band] < nc
@@ -285,8 +285,8 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
                 continue
             mid = (t0 + t1) / 2
             dt = np.abs(to - mid)
-            if tip > top - 0.001:
-                _count(died["too_flat"], [f"{top * 1000:.1f}"])
+            if tip > top - 0.001 + 1e-6:  # 1 mm of it between the fingers (grasp_heights aims for that much; float noise)
+                _count(died["too_flat"], [f"{(top - robot.table_z(c)) * 1000:.1f}"])  # over the (measured) table
                 continue
             # Anything taller than the object within the widest opening's span may be lying on it, its edge raised
             # past the part in view (clutter-2: the notebook 15-18 mm past the box's visible end): a narrower opening
@@ -314,7 +314,7 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
         if not sum(n.values()):
             return Failure("no_grip") if min_width == np.inf else Failure("too_wide", {"width_cm": round(min_width * 100, 1)})
         if n["too_flat"] >= n["crowded"]:
-            return Failure("too_flat", {"height_mm": max(died["too_flat"], key=float)})
+            return Failure("too_flat", {"height_mm": max(died["too_flat"], key=float), "floor_mm": f"{robot.tip_clear() * 1000:g}"})
         who = {k: v for k, v in {**died["covered"], **died["crowded"]}.items() if k}
         return Failure("crowded", {"by": max(who, key=who.get) if who else "旁边的东西"})
     cands.sort(key=lambda c: c.score)
@@ -328,7 +328,7 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
             continue  # alternatives must differ: a miss is retried elsewhere, not 2 mm over
         if any(np.linalg.norm(c.point[:2] - f) < 0.005 for f in fails):
             continue  # shortcut: a point infeasible at one yaw is taken as infeasible at all (reach is mostly r, z); check each yaw if it misses grips
-        grip_z, pre_z = grasp_heights(c.point[2])
+        grip_z, pre_z = grasp_heights(c.point[2], c.point[:2])
         ap = feas.top_down(c.point[:2], grip_z, c.yaw, max(pre_z, feas.ws.transit_z))
         checked += 1
         if isinstance(ap, Infeasible):

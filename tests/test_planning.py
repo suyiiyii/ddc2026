@@ -417,3 +417,21 @@ def test_place_at_047_plans_with_the_board_reach(world):
     for ws in (Workspace(), Workspace(r_max=0.42).widened()):  # (at transit 0.14 there is no IK out there: physical)
         res = plan_place(spot, 0.02, 0.0, shape, 0.0, 0.03, {}, Feasibility(world.arm.fk, ws))
         assert isinstance(res, tuple) and np.allclose(res[0], (0.47, 0.0)), res
+
+
+@pytest.mark.parametrize("table", [-0.002, 0.002])
+def test_flat_pliers_grasp_and_a_card_is_refused_on_the_measured_table(feas, table):
+    """Owner 12-06 「去改吧」: with the table measured (robot.TABLE_PLANE) the fingertip floor is 0.5 mm over it, so
+    5.6 mm flat pliers are a grasp (refused too_flat at 5 mm over an assumed z = 0, real 12-06 u005) and only things
+    under ~1.5 mm are too flat; a 1 mm card still is."""
+    from ddc.skills import FINGERTIP_BELOW_TCP
+
+    robot.TABLE_PLANE = np.array([0.0, 0.0, table])
+    pliers = plan_grasp(box(0.30, 0.0, 0.12, 0.02, z=table + 0.0056), {}, feas)
+    assert not isinstance(pliers, Failure), pliers
+    c = pliers[0]
+    assert grasp_heights(c.point[2], c.point[:2])[0] - FINGERTIP_BELOW_TCP == pytest.approx(table + 0.0028, abs=5e-4)
+    card = plan_grasp(box(0.30, 0.0, 0.085, 0.054, z=table + 0.001), {}, feas)
+    assert isinstance(card, Failure) and card.reason == "too_flat"
+    assert "1.0 毫米" in card.to_dict()["error"] and "0.5 毫米" in card.to_dict()["error"]
+    assert not isinstance(plan_grasp(box(0.30, 0.0, 0.085, 0.02, z=table + 0.0018), {}, feas), Failure)  # 1.8 mm: still a grasp

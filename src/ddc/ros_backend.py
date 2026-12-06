@@ -368,10 +368,12 @@ class ReadOnlyArm:
 
 BOX_PATH = Path("calib/ros_box.json")  # {"min": [x, y, z], "max": [x, y, z]} m, base frame
 ZONE_PATH = Path("calib/zone.json")  # copy of the owner's palm-follow zone (S100P /root/su-palm/zone.json)
-TABLE_Z = -0.008  # table height in the base frame (teammate's grasp_anything, 2026-12-05)
+TABLE_Z = -0.008  # table height in the base frame (teammate's grasp_anything, 2026-12-05): recover's floor until measured
 # First-run box for every checked point (fingertips, flange, wrist camera), in front of the base: the widened
 # standard the board ran on since 12-06 (owner 12-06: hard limits at the widened standard, "这个范围可以调大一些"). Its floor is the fingertips': the table less 3 mm (table height and calibration error; the planner
-# keeps them above it: grasp_heights >= 0.005, Workspace.min_z TCP 0.01 = tips -0.01). Until 12-06 the floor was
+# keeps them above it: grasp_heights >= 0.005, Workspace.min_z TCP 0.01 = tips -0.01). Once the table is measured
+# (robot.TABLE_PLANE) the fingertips' floor is robot.dig_floor instead: 5 mm under it, where the planner aims 0.5 mm
+# over it (owner 12-06 「去改吧」: skim the table, a light touch allowed, never digging in). Until 12-06 the floor was
 # table + 2 cm (0.012) for every point, which refused the grip of every low object (1.8 cm tall: tips at ~0.005).
 # Top 0.55: after a power cycle the arm rested with the wrist camera at z 0.457 (12-06), above the old 0.40.
 DEFAULT_BOX = (np.array([0.05, -0.45, -0.005]), np.array([0.58, 0.45, 0.55]))
@@ -386,6 +388,11 @@ CONTROL_TOPICS = ("/control/move_j", "/control/move_js", "/control/move_p", "/co
 # ddc-su-follow; plan_palm: ddc-palm-follow; grasp_anything: rrt_grasp.py).
 OWNER_UNITS = ("ddc-su-follow", "ddc-palm-follow")
 OWNER_PROCESSES = ("rrt_grasp.py", "follow.py", "palm.sh")
+
+
+def _dig(p) -> float:
+    """recover's floor for a point at ``p``: ``robot.dig_floor`` once the table is measured, else ``TABLE_Z``."""
+    return TABLE_Z if (z := robot.dig_floor(p[:2])) is None else z
 
 
 def load_box(path: Path = BOX_PATH) -> tuple[np.ndarray, np.ndarray]:
@@ -641,7 +648,7 @@ class RosArm(ReadOnlyArm):
         pts = self._points(joints, opening)
         hi = self.box[1]
         for name, p in pts.items():
-            if np.any(p < (low := self._floor(name))) or np.any(p > hi):
+            if np.any(p < (low := self._floor(name, p))) or np.any(p > hi):
                 return f"{name} {np.round(p, 3).tolist()} outside the box {np.round(low, 3).tolist()}..{hi.tolist()}"
             if math.hypot(p[0], p[1]) > MAX_RADIUS:
                 return f"{name} {math.hypot(p[0], p[1]):.3f} m from the base axis > {MAX_RADIUS}"
@@ -650,16 +657,19 @@ class RosArm(ReadOnlyArm):
                 return f"{name} outside the owner's zone: {why}"
         return None
 
-    def _floor(self, name: str) -> np.ndarray:
-        """The box's min corner for a checked point: fingertips down to the box floor, the rest ``BODY_MARGIN`` above."""
-        return self.box[0] if name.startswith("fingertip") else self.box[0] + [0.0, 0.0, BODY_MARGIN]
+    def _floor(self, name: str, p) -> np.ndarray:
+        """The box's min corner for a checked point at ``p``: fingertips down to the box floor (``robot.dig_floor``
+        under them once the table is measured), the rest ``BODY_MARGIN`` above."""
+        if not name.startswith("fingertip"):
+            return self.box[0] + [0.0, 0.0, BODY_MARGIN]
+        return self.box[0] if (z := robot.dig_floor(p[:2])) is None else np.array([*self.box[0][:2], z])
 
     def _violation(self, joints, opening: float) -> np.ndarray:
         """How far (m) each of ``_why_outside``'s points is outside the safety region, per term: box x, y, z,
         radius, and the zone for flange and camera; all 0 inside."""
         hi = self.box[1]
         pts = self._points(joints, opening)
-        v = [t for n, p in pts.items() for t in (*(np.maximum(self._floor(n) - p, 0) + np.maximum(p - hi, 0)), max(0.0, math.hypot(p[0], p[1]) - MAX_RADIUS))]
+        v = [t for n, p in pts.items() for t in (*(np.maximum(self._floor(n, p) - p, 0) + np.maximum(p - hi, 0)), max(0.0, math.hypot(p[0], p[1]) - MAX_RADIUS))]
         return np.array(v + ([self.zone.excess(pts[n]) for n in ("flange", "camera")] if self.zone else []))
 
     def _send(self, joints) -> bool:
@@ -706,8 +716,8 @@ class RosArm(ReadOnlyArm):
             why = self._why_outside(q, opening)
             if prev is not None:  # recovering (recover(): the path ends at its first point inside)
                 v = self._violation(q, opening)
-                if (low := min(p[2] for p in self._points(q, opening).values())) < TABLE_Z:
-                    why = f"recovering: a checked point at z {low:.3f} below the table"
+                if (low := next((p for p in self._points(q, opening).values() if p[2] < _dig(p)), None)) is not None:
+                    why = f"recovering: a checked point at z {low[2]:.3f} below the table"
                 elif np.any(v > prev + 1e-9 * (prev > 0)):  # a hair of float noise only on terms already outside
                     why = f"recovering: a point gets further out ({why})"
                 elif why and v.sum() >= prev.sum():

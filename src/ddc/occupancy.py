@@ -75,10 +75,10 @@ def above(h: np.ndarray, d: np.ndarray) -> np.ndarray:
         return h > np.maximum(ELEVATED_MIN_M, K_SIGMA * sigma(d))
 
 
-def fit_plane(pts: np.ndarray) -> np.ndarray:
+def fit_plane(pts: np.ndarray) -> np.ndarray | None:
     """(a, b, c) of the table plane z = a x + b y + c from points near z = 0 (the calibration puts the
     table there to within a few mm; this takes the remaining tilt and offset out). Least squares, then
-    again on the points within 3 mm of the first fit. Falls back to z = 0 without enough table."""
+    again on the points within 3 mm of the first fit. None without enough table (callers: z = 0)."""
     p = pts[np.abs(pts[:, 2]) < 0.02]
     coef = np.zeros(3)
     for tol in (None, 0.003):
@@ -86,7 +86,7 @@ def fit_plane(pts: np.ndarray) -> np.ndarray:
             p = p[np.abs(p[:, 2] - p[:, :2] @ coef[:2] - coef[2]) < tol]
         if len(p) < 500:
             log.warning("table plane: only %d table points, using z = 0 (the calibration's table)", len(p))
-            return np.zeros(3)
+            return None
         coef = np.linalg.lstsq(np.c_[p[:, :2], np.ones(len(p))], p[:, 2], rcond=None)[0]
     return coef
 

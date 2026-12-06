@@ -190,7 +190,7 @@ TOOLS += [
      {**{k: {"type": "number"} for k in ("dx", "dy", "dz", "dyaw")}, **_TILT}),
 ]
 _SHOVE = ("，沿水平方向 direction_deg（基座坐标系，0 = +x 离开底座，90 = +y）直线走 distance_m 米（常规不超过 0.10），夹爪朝向保持现在的。"
-          "height_m 可选：先竖直降 / 升到指尖离桌这么高（不低于 0.005）再走，不填保持现在的高度。降的那一段和走的那一段都要求指尖离桌面 5 毫米以上、"
+          "height_m 可选：先竖直降 / 升到指尖离桌这么高（不低于指尖下限：实测桌面上 0.0005，没测到桌面时 0.005）再走，不填保持现在的高度。降的那一段和走的那一段都要求指尖不低于这个下限、"
           "离其他物体顶面 2 厘米以上；走的那一段不算 target 这个物体（它就是被推的那个），但必须真的碰到它（指尖低于它的顶面、路径经过它）。"
           "做法：先 move_tcp / nudge 到它旁边的空地上方（离它 2 厘米以上），再调用这个工具并用 height_m 降到比它顶面低。做不到就拒绝并说明原因。")
 TOOLS += [
@@ -234,7 +234,6 @@ UNKNOWN_GRIP = "手里夹的不是 pick 拿起的物体（set_gripper 合上时�
 GRIP_SHORT_M = 0.003  # set_gripper closing that settles this much wider than asked stopped on something
 LIFT_XY_M, LIFT_DEG = 0.002, 1.0  # move_tcp / nudge this close to straight up as it is = a lift, done exactly vertical
 MAX_TURN_DEG = 45.0
-TABLE_MIN_M = 0.005  # push / slide / pull: fingertips this far over the bare table at least (as a grasp)
 FLOOR_M = 0.02  # ...fingertips at least this far over whatever is under the open gripper, along the path
 FIXED_POSES = frozenset({"ready", "park", "scan", "hand_over"})  # save_pose never overwrites them: go_home, settle, every look, the hand-over
 HALF_OPEN_M = robot.GRIPPER_MAX_WIDTH / 2  # the floor checks the fingers fully open: an opening later must not land in anything
@@ -415,7 +414,6 @@ class Agent:
     _held_shape: tuple | None = None  # (outline relative to the grip point, gripper yaw, width, grip z) of what pick took
     poses_file: Path | None = poses.DEFAULT_PATH  # save_pose writes here; None (sim): only in memory
     _hmap: HeightMap = field(default_factory=HeightMap)  # mid-level floor checks: _heights
-    _plane: np.ndarray | None = None  # its table plane, fitted on the first frame
     _free: np.ndarray | None = None  # per cell never seen: the lowest height any view saw through its column (_see_through)
     _pts_cache: dict = field(default_factory=dict)  # id -> (frame key, its 3D points): one deprojection per frame
     _pick_notes: dict = field(default_factory=dict)  # (id, world version, held) -> the planner's 能抓 / 不能抓 for the world note
@@ -1793,18 +1791,18 @@ class Agent:
         here = T[:3, 3]
         heading = np.arctan2(-here[1], -here[0]) if direction_deg is None else np.radians(float(direction_deg))  # pull: to the base
         tip = float((T[:3, :3] @ [0.0, 0.0, FINGERTIP_BELOW_TCP])[2])  # the fingertips' middle under the TCP
-        dz = 0.0 if height_m is None else float(height_m) - (here[2] + tip)
-        if height_m is not None and not float(height_m) >= TABLE_MIN_M:
-            return {"ok": False, "error": f"height_m 不能低于 {TABLE_MIN_M:.3f} 米（指尖会蹭桌面）"}
+        dz = 0.0 if height_m is None else float(height_m) + robot.table_z(here[:2]) - (here[2] + tip)  # over the measured table
+        if height_m is not None and not float(height_m) >= (clear := robot.tip_clear()) - 1e-9:
+            return {"ok": False, "error": f"height_m 不能低于 {clear:.4f} 米（指尖会蹭桌面）"}
         low = here + [0.0, 0.0, dz]
         half = 0.0 if kind == "push" else HALF_OPEN_M  # push closes the fingers first and keeps them closed
-        first = self._line(T, low, table=TABLE_MIN_M, half=half)  # straight down onto nothing, the object included
+        first = self._line(T, low, table=robot.tip_clear(), half=half)  # straight down onto nothing, the object included
         if isinstance(first, dict):
             return first
         T_low = T.copy()
         T_low[:3, 3] = low
         end = low + d * np.array([np.cos(heading), np.sin(heading), 0.0])
-        second = self._line(T_low, end, skip=k, table=TABLE_MIN_M, half=half)
+        second = self._line(T_low, end, skip=k, table=robot.tip_clear(), half=half)
         if isinstance(second, dict):
             return second
         if k is not None and (why := self._misses(k, low, end, tip, 0.0 if kind == "push" else None)) is not None:
@@ -1869,7 +1867,8 @@ class Agent:
             p = here + s * (to - here) + ((1 - s) * a + s * b).T  # the two fingertips and their middle
             axis = ((1 - s) * T[:3, 0] + s * R[:, 0])[:2]  # the fingers' closing direction, seen from above
             top, what = self._top_in(hm, self._footprint(hm, p[2, :2], axis, half), p[2, :2], skip)
-            return (None if top is None else min(p[0, 2], p[1, 2]) - top - (FLOOR_M if what else table)), top, what
+            over = min(p[0, 2], p[1, 2]) - robot.table_z(p[2, :2])  # the lower fingertip over the measured table
+            return (None if top is None else over - top - (FLOOR_M if what else table)), top, what
 
         c0, top, what = clear(0.0)
         if c0 is None or c0 < 0:
@@ -1919,9 +1918,9 @@ class Agent:
         T = T if T is not None else self.skills._T_overhead()
         xyz = base_xyz(frame, T, MAP_STRIDE)
         pts = xyz.reshape(-1, 3)
-        if self._plane is None:
-            self._plane = fit_plane(pts)
-        h = height(xyz, self._plane, line).ravel()
+        if robot.TABLE_PLANE is None:  # the fast layer had none: measure it here (the floor every fingertip check reads)
+            robot.TABLE_PLANE = fit_plane(pts)
+        h = height(xyz, self._table_plane(), line).ravel()
         # Above the fingertips right by the hand it is (most likely) the hand: arm_points misses the tilted housing / camera
         # mount. Those cells keep their last reading instead of taking the hand as an obstacle.
         tip = tcp[2, 3] + min((tcp[:3, :3] @ [d, 0.0, FINGERTIP_BELOW_TCP])[2] for d in (-HALF_OPEN_M, HALF_OPEN_M))
@@ -1934,6 +1933,11 @@ class Agent:
         if len(unseen := np.flatnonzero(np.isnan(self._hmap.height.ravel()))):  # shadows: bound them by what this view sees through
             self._free[unseen] = np.fmin(self._free[unseen], self._see_through(_cell_xy(self._hmap, unseen), frame, T))
         return self._hmap
+
+    @staticmethod
+    def _table_plane() -> np.ndarray:
+        """The measured table plane (``robot.TABLE_PLANE``), z = 0 when there is none."""
+        return np.zeros(3) if robot.TABLE_PLANE is None else robot.TABLE_PLANE
 
     @staticmethod
     def _footprint(hm, c: np.ndarray, axis: np.ndarray, half: float = HALF_OPEN_M) -> np.ndarray:
@@ -1978,7 +1982,8 @@ class Agent:
         NaN where it does not see through up to 20 cm."""
         hs = np.arange(0.005, 0.2001, 0.005)
         P = np.c_[np.repeat(xy, len(hs), axis=0), np.tile(hs, len(xy))]
-        P[:, 2] += P[:, 0] * self._plane[0] + P[:, 1] * self._plane[1] + self._plane[2]
+        plane = self._table_plane()
+        P[:, 2] += P[:, 0] * plane[0] + P[:, 1] * plane[1] + plane[2]
         Pc = transform_points(invert(T), P)
         uv = np.round(frame.intrinsics.project(Pc)).astype(int)
         H, W = frame.depth_m.shape

@@ -239,3 +239,40 @@ def test_closed_on_nothing_with_noise_force_is_empty(world, skills, monkeypatch)
     _log_gripper_and_lifts(world, monkeypatch, status={"gripper_width": 0.0005, "gripper_force": -0.15})
     assert not skills.grasp((0.30, 0.18, 0.01), 0.03, 0.0)
     assert not skills.holding
+
+
+def test_fingertip_floor_is_the_measured_table():
+    """Owner 12-06 「去改吧」: the fingertips' lowest is the measured table + 0.5 mm (robot.TABLE_PLANE), not 5 mm over
+    an assumed z = 0; it moves with the measurement, under the object where the plane tilts."""
+    from ddc.skills import FINGERTIP_BELOW_TCP, grasp_heights
+
+    tip = lambda top, xy=(0.30, 0.0): grasp_heights(top, xy)[0] - FINGERTIP_BELOW_TCP
+    assert tip(0.003) == pytest.approx(0.005)  # not measured: 5 mm over z = 0, as before
+    for table in (-0.002, 0.002):
+        robot.TABLE_PLANE = np.array([0.0, 0.0, table])
+        assert tip(table + 0.0008) == pytest.approx(table + robot.TIP_CLEAR_M)
+        assert tip(table + 0.0056) == pytest.approx(table + 0.0028)  # flat pliers: half their height, over the table
+    robot.TABLE_PLANE = np.array([0.01, 0.0, -0.002])  # tilted: 1 mm at x 0.30
+    assert tip(0.0018) == pytest.approx(0.001 + robot.TIP_CLEAR_M)
+
+
+def test_flat_pliers_are_gripped_on_the_measured_table(tmp_path):
+    """A flat 5.6 mm tall thing (real 12-06 u005: flat 斜口钳 refused too_flat): with the table measured the fingertips
+    go 2.8 mm over it and lift it (unmeasured, at 5 mm over z = 0, they close on nothing: sim, 12-06)."""
+    from ddc.sim.scene import SceneConfig, SimObject
+    from ddc.sim.world import SimWorld
+
+    w = SimWorld(SceneConfig(objects=[SimObject("red_block", "box", (0.012, 0.05, 0.0028), (0.85, 0.15, 0.15, 1), (0.30, 0.0))],
+                             depth_noise=False))
+    try:
+        w.settle(0.3)
+        cam = w.cameras["overhead"]
+        sk = Skills(w.arm, cam, cam.true_pose(), ColorDetector(), wrist=w.cameras["wrist"],
+                    poses=poses.load(tmp_path / "poses.json"), workspace=Workspace(r_max=0.42, transit_z=0.14))
+        robot.TABLE_PLANE = np.zeros(3)  # the sim table, measured
+        loc = sk.find("red").located
+        assert grasp(sk, loc)
+        w.settle(0.5)
+        assert w.object_pose("red_block")[2, 3] > 0.05  # lifted and still held
+    finally:
+        w.close()
