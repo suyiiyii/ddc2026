@@ -141,7 +141,8 @@ class AlldayrecMemory:
         lines = []
         for day in (today, today - dt.timedelta(days=1)):
             for c in sorted(self._fetch("/api/conversations", {"date": day.isoformat()}), key=lambda c: c["start"], reverse=True):
-                if "我" not in (c.get("participants") or []):
+                # A conversation still in progress has no id or participants yet: the recent-window transcript covers it.
+                if c.get("id") and "我" not in (c.get("participants") or []):
                     s = c.get("summary") or {}
                     lines.append(f"- {c['start'][5:10]}（{_ago(c['start'][:10], today)}）{c['start'][11:16]} {'、'.join(c.get('participants') or [])}"
                                  f"「{s.get('title') or '无标题'}」{s.get('summary') or ''}")

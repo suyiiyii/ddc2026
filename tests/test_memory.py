@@ -117,7 +117,8 @@ def test_while_i_was_away_lists_whole_conversations_without_me():
                    rows_for("2026-12-05", ("13:22:10", "骆知遥", "新刀头温度别超过三百五十度"), ("13:23:06", "骆知遥", "就这些"))),
             "participants": ["S1", "骆知遥"]}
     mine = {**conv("c6", "2026-12-05T15:00:22.000", "备料", "我回来了"), "participants": ["我", "骆知遥"]}
-    api = {"/api/conversations": lambda p: [left, mine] if p["date"] == "2026-12-05" else [], "/api/conversation/c5": lambda p: left}
+    live = {"start": "2026-12-05T16:00:00.000", "end": "2026-12-05T16:05:00.000", "state": "draft", "sentences": 3}  # in progress, no id (real 12-06)
+    api = {"/api/conversations": lambda p: [left, mine, live] if p["date"] == "2026-12-05" else [], "/api/conversation/c5": lambda p: left}
     mem, _ = make(now, {}, api)
     out = mem("我不在的时候有人交代什么吗")
     assert "12-05（昨天）13:20 S1、骆知遥「借探头」" in out and "13:22:10 骆知遥：新刀头温度别超过三百五十度" in out and "就这些" in out
