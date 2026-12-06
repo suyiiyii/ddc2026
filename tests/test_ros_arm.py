@@ -302,7 +302,8 @@ def test_box_refuses_before_anything_is_sent():
     arm, state, ros = make()
     state.q = down(0.25, 0.0, 0.06)
     assert arm.move_j(down(0.25, 0.0, 0.03)) is True
-    assert arm.move_j(down(0.25, 0.0, 0.005)) is False  # fingertips 1.3 cm above the table: below the first-run 2 cm
+    assert arm.move_j(down(0.25, 0.0, 0.005)) is True  # fingertips 1.3 cm above the table: a low object's grip
+    assert arm.move_j(down(0.25, 0.0, rb.TABLE_Z - 0.005)) is False  # 5 mm into the table
     assert arm.status()["arm_status"] == "OUTSIDE_SAFETY_BOX" and "fingertip" in arm.detail
     n = len(ros.sent)
     assert arm.move_j(down(0.37, 0.0, 0.05)) is False  # its far fingertip, 5 cm past the flange, crosses x 0.40
@@ -366,6 +367,19 @@ def test_default_region_holds_the_usual_poses():
         assert arm._why_outside(q, robot.GRIPPER_MAX_WIDTH) is None
     for s in np.linspace(0, 1, 21):  # and the way from rest to ready
         assert arm._why_outside(now + s * (robot.READY_JOINTS - now), 0.08) is None
+
+
+@pytest.mark.parametrize("top_z", [rb.TABLE_Z + 0.018, 0.018])  # 1.8 cm tall on the real table; on z = 0
+def test_picking_a_low_object_stays_inside_the_default_box(top_z):
+    from ddc.skills import FINGERTIP_BELOW_TCP, grasp_heights
+
+    grip, hover = (z - FINGERTIP_BELOW_TCP for z in grasp_heights(top_z))  # fingertip heights
+    assert grip < rb.TABLE_Z + 0.02  # what the old box floor refused
+    arm, state, ros = make(state=FakeState(q=down(0.30, 0.05, hover)))  # normal reach, fingers open 8 cm
+    assert arm.move_l(rb.fk(down(0.30, 0.05, grip))) is True, arm.detail
+    assert arm.set_gripper(0.0) is True, arm.detail
+    assert arm.move_l(rb.fk(down(0.30, 0.05, hover))) is True, arm.detail
+    assert arm.move_j(robot.READY_JOINTS) is True, arm.detail
 
 
 # -- IK moves --------------------------------------------------------------------------------------
