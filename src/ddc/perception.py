@@ -91,7 +91,7 @@ class ColorDetector:
 
 @dataclass
 class Located:
-    position: np.ndarray  # base-frame point at the centre of the object's top surface (m)
+    position: np.ndarray  # base-frame centre of the object's top-face footprint (m): a ring's is in its hole
     top_z: float  # height of the top surface above the table (m)
     n_points: int  # depth pixels used
     # Top-face footprint from PCA of the top points: extent along its long and short axes (m) and
@@ -99,6 +99,7 @@ class Located:
     length: float = 0.0
     width: float = 0.0
     grasp_yaw: float = 0.0
+    aim: np.ndarray | None = None  # a top-face point on the object itself (not in a ring's hole or a U's gap): where to aim a grip
 
 
 def locate(
@@ -162,9 +163,9 @@ def locate(
     top_z = float(np.percentile(pts[:, 2], 80))
     on_top = pts[:, 2] >= top_z - 0.01  # points on (or near) the top face
     top = pts[on_top]
-    xy = _inside_point(us[on_top], vs[on_top], top[:, :2], (H, W))
-    length, width, yaw = _footprint(top[:, :2])
-    return Located(np.array([xy[0], xy[1], top_z]), top_z, len(pts), length, width, yaw)
+    aim = _inside_point(us[on_top], vs[on_top], top[:, :2], (H, W))
+    length, width, yaw, c = _footprint(top[:, :2])
+    return Located(np.array([c[0], c[1], top_z]), top_z, len(pts), length, width, yaw, np.array([aim[0], aim[1], top_z]))
 
 
 def _inside_point(us, vs, xy, shape) -> np.ndarray:
@@ -184,13 +185,17 @@ def _inside_point(us, vs, xy, shape) -> np.ndarray:
     return cand[np.argmin(np.linalg.norm(cand - c, axis=1))]
 
 
-def _footprint(xy: np.ndarray) -> tuple[float, float, float]:
-    """(length, width, yaw of the short axis in [-pi/2, pi/2)) of a 2D point set."""
+def _footprint(xy: np.ndarray) -> tuple[float, float, float, np.ndarray]:
+    """(length, width, yaw of the short axis in [-pi/2, pi/2), centre) of a 2D point set: the extents and the
+    middle of its bounding rectangle along the PCA axes (the middle, not the mean: where more of an object shows
+    on one side, the mean leans that way)."""
     if len(xy) < 3:
-        return 0.0, 0.0, 0.0
-    c = xy - xy.mean(0)
-    _, vecs = np.linalg.eigh(np.cov(c.T))  # ascending: vecs[:, 0] is the short axis
-    ext = [float(np.ptp(c @ vecs[:, i])) for i in (1, 0)]
+        return 0.0, 0.0, 0.0, (xy.mean(0) if len(xy) else np.zeros(2))
+    m = xy.mean(0)
+    _, vecs = np.linalg.eigh(np.cov((xy - m).T))  # ascending: vecs[:, 0] is the short axis
+    proj = (xy - m) @ vecs
+    ext = [float(np.ptp(proj[:, i])) for i in (1, 0)]
+    centre = m + vecs @ ((proj.max(0) + proj.min(0)) / 2)
     yaw = float(np.arctan2(vecs[1, 0], vecs[0, 0]))
     yaw = (yaw + np.pi / 2) % np.pi - np.pi / 2  # fingers are symmetric: yaw and yaw+pi are equal
-    return ext[0], ext[1], yaw
+    return ext[0], ext[1], yaw, centre

@@ -14,7 +14,7 @@ from ddc.interfaces import CameraIntrinsics, RGBDFrame
 from ddc.occupancy import HeightMap, arm_line, arm_points, base_xyz, fit_plane, height
 from ddc.perception import Detection, Located
 from ddc.skills import Workspace
-from ddc.world import MISS_LIMIT, Segment, WorldModel
+from ddc.world import MISS_LIMIT, Segment, WorldModel, YoloeFastPerception
 from ddc.yoloe import ONNX_PATH
 
 K = CameraIntrinsics(320, 240, 300.0, 300.0, 159.5, 119.5)
@@ -26,10 +26,11 @@ TABLE = (230, 200, 160)
 
 class Bench:
     """Boxes (x0, x1, y0, y1, height, rgb) and discs (cx, cy, r, height, rgb) on a table seen from straight above;
-    ``holes``: pixel boxes with no depth."""
+    ``rings``: (cx, cy, r_out, r_in, height, rgb), tapes with the table showing through the hole; ``holes``: pixel
+    boxes with no depth."""
 
     def __init__(self, *boxes):
-        self.boxes, self.holes = list(boxes), []
+        self.boxes, self.holes, self.rings = list(boxes), [], []
         v, u = np.mgrid[0 : K.height, 0 : K.width].astype(float)
         self.ray_x, self.ray_y = -(v - K.cy) / K.fy, -(u - K.cx) / K.fx  # base xy per metre of depth, minus the camera
 
@@ -40,9 +41,15 @@ class Bench:
         for b in sorted(self.boxes, key=lambda b: b[-2]):  # higher ones last: they hide lower ones
             m = self.pixels(*b[:-1])
             depth[m], rgb[m] = CAM_Z - b[-2], b[-1]
+        for r in self.rings:
+            m = self.ring(*r[:-1])
+            depth[m], rgb[m] = CAM_Z - r[-2], r[-1]
         for v0, v1, u0, u1 in self.holes:
             depth[v0:v1, u0:u1] = 0.0
         return RGBDFrame(rgb, depth, K, 0.0)
+
+    def ring(self, cx, cy, r_out, r_in, h) -> np.ndarray:
+        return self.pixels(cx, cy, r_out, h) & ~self.pixels(cx, cy, r_in, h)
 
     def pixels(self, *shape) -> np.ndarray:
         """Pixels of a box (x0, x1, y0, y1, height) or a disc (cx, cy, r, height)."""
@@ -281,3 +288,93 @@ def test_geometry_layer_finds_the_real_scene_and_keeps_it_after_the_arm_moves():
         assert len(objs) <= len(rig.world.cfg.objects)  # and no phantoms (arm pieces, fragments)
     finally:
         rig.close()
+
+
+# -- rings and what the arm put down: position is the footprint's centre, a put-down object is a known shape ------
+TAPE = (0.0325, 0.02, 0.019)  # r_out, r_in, height of a roll of tape
+BLACK, YELLOW = (25, 25, 25), (220, 190, 40)
+SCISSORS = (0.26, 0.40, -0.03, 0.0275, 0.03)  # a tall thing the tape goes flush against
+
+
+def _both(bench, merge=False):
+    """Fast layer of each kind over ``bench``; YOLOE sees every box and ring (``merge``: the ring and the box it touches
+    as one mask, as it did with the tapes put down next to the scissors, owner console 2026-12-06)."""
+
+    def dets():
+        ms = [bench.pixels(*b[:-1]) for b in bench.boxes] + [bench.ring(*r[:-1]) for r in bench.rings]
+        if merge[0] and len(ms) > 1:
+            ms = [ms[0] | ms[-1], *ms[1:-1]]
+        return [Detection(str(i), (0, 0, 1, 1), 0.5 - 0.01 * i, m) for i, m in enumerate(ms)]
+
+    merge = [merge]
+    det = SimpleNamespace(infer=lambda rgb: dets())
+    return merge, {"geometry": GeometryFastPerception(WorldModel(), bench, SimpleNamespace(infer=lambda rgb: []), T_DOWN, Arm(), Workspace()),
+                   "yoloe": YoloeFastPerception(WorldModel(), bench, det, T_DOWN, Arm(), Workspace())}
+
+
+def _annulus(cx, cy, r_out, r_in, step=0.003):
+    g = np.mgrid[-r_out : r_out + 1e-9 : step, -r_out : r_out + 1e-9 : step].reshape(2, -1).T
+    return g[(np.hypot(*g.T) <= r_out) & (np.hypot(*g.T) >= r_in)] + (cx, cy)
+
+
+@pytest.mark.parametrize("kind", ["geometry", "yoloe"])
+def test_ring_position_is_its_centre_and_the_aim_is_on_it(kind):
+    bench = Bench()
+    bench.rings = [(0.32, 0.06, *TAPE, BLACK)]
+    fp = _both(bench)[1][kind]
+    (k,) = fp.step()
+    loc = fp.world.get(k).located
+    assert np.linalg.norm(loc.position[:2] - (0.32, 0.06)) < 0.005
+    assert TAPE[1] - 0.003 < np.linalg.norm(loc.aim[:2] - (0.32, 0.06)) < TAPE[0] + 0.003  # a grip aims at the tape, not the hole
+
+
+@pytest.mark.parametrize("kind", ["geometry", "yoloe"])
+def test_ring_put_down_flush_against_a_tall_object_stays_itself(kind):
+    """The arm puts a tape down touching the scissors: one standing region (geometry), one YOLOE mask over both
+    (yoloe). The tape's known shape keeps it its own object at its spot."""
+    bench = Bench((*SCISSORS, YELLOW))
+    bench.rings = [(0.30, -0.12, *TAPE, BLACK)]
+    merge, layers = _both(bench)
+    fp, w = layers[kind], layers[kind].world
+    ids = fp.step()
+    tape = min(ids, key=lambda i: np.linalg.norm(w.get(i).position[:2] - (0.30, -0.12)))
+    scissors = next(i for i in ids if i != tape)
+    w.hold(tape)
+    bench.rings = []
+    fp.step()
+    at = (0.33, 0.06)  # flush against the scissors' edge (y 0.0275)
+    bench.rings = [(*at, *TAPE, BLACK)]
+    merge[0] = True
+    w.release(tape, np.array([at[0], at[1] - 0.026, TAPE[2]]), outline=_annulus(*at, *TAPE[:2]))
+    np.testing.assert_allclose(w.get(tape).position[:2], at, atol=0.003)
+    for _ in range(MISS_LIMIT + 2):
+        fp.step()
+    assert {t.id for t in w.objects()} == {tape, scissors}
+    assert np.linalg.norm(w.get(tape).position[:2] - at) < 0.01
+
+
+@pytest.mark.parametrize("kind", ["geometry", "yoloe"])
+def test_ring_pushed_two_cm_keeps_its_id(kind):
+    bench = Bench((*SCISSORS, YELLOW))
+    bench.rings = [(0.30, -0.12, *TAPE, BLACK)]
+    fp = _both(bench)[1][kind]
+    ids = set(fp.step())
+    bench.rings = [(0.30, -0.10, *TAPE, BLACK)]  # nudged 2 cm by the fingers
+    for _ in range(MISS_LIMIT + 2):
+        fp.step()
+    assert {t.id for t in fp.world.objects()} == ids
+    tape = min(fp.world.objects(), key=lambda t: t.located.top_z)
+    assert np.linalg.norm(tape.position[:2] - (0.30, -0.10)) < 0.005
+
+
+def test_yoloe_piece_goes_once_the_whole_is_segmented_but_a_missed_object_stays():
+    bench = Bench((*SCISSORS, YELLOW), (0.30, 0.34, -0.15, -0.11, 0.03, RED))
+    box = bench.pixels(0.30, 0.34, -0.15, -0.11, 0.03)
+    halves = [bench.pixels(0.26, 0.33, -0.03, 0.0275, 0.03), bench.pixels(0.33, 0.40, -0.03, 0.0275, 0.03)]
+    dets = [Detection("a", (0, 0, 1, 1), 0.5, halves[0]), Detection("b", (0, 0, 1, 1), 0.4, halves[1]), Detection("c", (0, 0, 1, 1), 0.3, box)]
+    fp = YoloeFastPerception(WorldModel(), bench, SimpleNamespace(infer=lambda rgb: list(dets)), T_DOWN, Arm(), Workspace())
+    assert len(fp.step()) == 3  # the scissors in two pieces
+    dets[:] = [Detection("s", (0, 0, 1, 1), 0.5, halves[0] | halves[1])]  # whole again; the box's score dips
+    for _ in range(MISS_LIMIT + 1):
+        fp.step()
+    assert len(fp.world.objects()) == 2  # the piece left with the whole, the box is still standing there

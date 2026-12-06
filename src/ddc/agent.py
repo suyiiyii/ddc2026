@@ -993,12 +993,14 @@ class Agent:
             self._failed_where.add(where)  # the leftover put-down will not try the same place again
             return self._failed("没放下")
         self._last = k
-        self._held_shape = None
+        shape, self._held_shape = self._held_shape, None
         if isinstance(target, str):  # into the tool box: no longer on the table
             self.world.release(k, None)
             return {"ok": True, "id": k}
-        self.world.release(k, target)
-        out = {"ok": True, "id": k, "position_m": [round(float(v), 3) for v in target]}
+        turn = yaw - shape[1]  # its outline turned with the gripper, around the grip point
+        R = np.array([[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]])
+        self.world.release(k, target, outline=shape[0] @ R.T + target[:2])
+        out = {"ok": True, "id": k, "position_m": [round(float(v), 3) for v in self.world.tracks[k].position]}
         if note:
             out["note"] = note
         return out

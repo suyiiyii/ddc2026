@@ -387,7 +387,8 @@ def test_user_zone_is_an_area_but_exact_spots_are_not(make_agent):
 
     agent.skills.release_at = release_at
     res = agent.run_tool("place", {"where": "user"})
-    assert res["ok"] and len(tries) == 2 and 0.025 < np.linalg.norm(tries[1] - tries[0]) < 0.06
+    # Spots 2.5 cm or more apart; the grip point sits ~1 cm off the block's middle and turns with the gripper.
+    assert res["ok"] and len(tries) == 2 and 0.015 < np.linalg.norm(tries[1] - tries[0]) < 0.06
     assert tries[1][0] > 0.3  # still in the user zone
     assert agent.run_tool("pick", {"target": res["id"]})["ok"]
     tries.clear()
@@ -612,7 +613,8 @@ def test_full_user_zone_says_where_it_went_instead(make_agent):
     assert agent.run_tool("pick", {"target": "红色方块"})["ok"]
     zone = agent._grid((0, 0), user=True)
     board = Segment(Located(np.array([*zone, 0.01]), 0.01, 100, 0.40, 0.14, 0.0), (0, 0, 1, 1), None, np.zeros(14), area=1e-3)
-    agent.world.observe([board], "t", full=False)  # a board across the whole user zone
+    with agent.world.changed:  # a board across the whole user zone (observe would take it for the green block it covers)
+        agent.world._add(board, "t", 0.0)
     res = agent.run_tool("place", {"where": "user"})
     assert res["ok"] and res["note"].startswith("用户区已满，改放在桌面")
     # Past the zone: nearest the user's seat first, not the zone's centre (that ring reached as far to the arm's side

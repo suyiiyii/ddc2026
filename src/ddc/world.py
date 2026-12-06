@@ -22,14 +22,16 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import cv2
 import numpy as np
 
 from . import robot
+from .geometry import transform_points
 from .interfaces import RGBDFrame
-from .perception import Detection, Located, locate
+from .occupancy import ELEVATED_M
+from .perception import Detection, Located, _footprint, locate
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +42,7 @@ OCCLUDED = 0.5  # a mask below this share of the object's last full area is part
 EVENTS_KEPT = 500  # world events kept in memory for the agent's history tool (world.jsonl has them all)
 MISS_LIMIT = 3  # full observations without an object before it is gone
 HELD_Z = 0.10  # a top surface this high is in the gripper, not on the table
+GONE_STANDING = 0.15  # footprint seen with less than this share still standing: the object left
 FAST_SCORE = 0.25  # YOLOE score threshold of the fast layer (scripts/eval_perception.py --score to compare)
 
 
@@ -87,6 +90,7 @@ class Track:
     frame_seq: int = -1  # world.frame_seq of the frame its mask came from
     confirmed: bool = False  # inspect() saw it again close up
     asked_turn: int | None = None  # Agent turn in which pick first answered need_confirm
+    footprint: np.ndarray | None = None  # (N, 2) base xy it covers, as the arm put it down (release); a fresh view replaces it
 
     @property
     def position(self) -> np.ndarray:
@@ -172,6 +176,8 @@ class WorldModel:
                 # the arm hiding most of a tool leaves a piece far from its centre.
                 if out[i] is not None or t is None or d > max(ASSOC_M, math.hypot(t.located.length, t.located.width) / 2 + 0.01):
                     continue
+                if t.footprint is not None and not _same_size(t, segs[i]):
+                    continue  # we put it down and know its size: a segment much bigger or smaller is something else (a mask over it and a neighbour)
                 s = segs[i]
                 if t.present or _alike(t, s):
                     out[i] = k
@@ -238,6 +244,7 @@ class WorldModel:
         if _occluded(t, s, hidden) and not (back or force):
             return  # partly hidden (the arm in front of it): keep the geometry from the full view
         t.located, t.bbox, t.mask, t.area, t.appearance, t.frame_seq = s.located, s.bbox, s.mask, s.area, s.appearance, self.frame_seq
+        t.footprint = None
         if s.crop is not None and (t.pending or t.crop is None):
             t.crop = s.crop
         if s.name is not None:
@@ -280,22 +287,43 @@ class WorldModel:
             self.held, self.held_from = tid, t.position.copy()
             self._emit("held", t)
 
-    def release(self, tid: str, position: np.ndarray | None) -> None:
-        """The arm put ``tid`` down with its top-centre at ``position``; None = off the bench (tool box).
-        No renaming: we moved it ourselves; the fast layer's next frame confirms the spot."""
+    def release(self, tid: str, at: np.ndarray | None, outline: np.ndarray | None = None) -> None:
+        """The arm put ``tid`` down, letting go at ``at`` (the grip point, on its top); None = off the bench (tool
+        box). ``outline``: the base xy its footprint covers there (the shape it was picked with, moved as the gripper
+        moved). That is a fact, not a guess: its position is the outline's centre, its grip point ``at``, and the
+        outline stands for it (known occupancy, a segmentation seed) until a view of it replaces it. Without an
+        outline ``at`` is its new position. No renaming: we moved it ourselves."""
         with self._lock:
             t = self.tracks.get(tid)
             self.held = self.held_from = None
             if t is None:
                 return
-            if position is None:
+            if at is None:
                 t.present = False
                 self._emit("gone", t, source="place")
                 return
-            t.located.position = np.asarray(position, float).copy()
+            at = np.asarray(at, float).copy()
+            if outline is not None and len(outline) >= 3:
+                length, width, yaw, c = _footprint(outline)
+                t.located = replace(t.located, position=np.array([c[0], c[1], at[2]]), length=length, width=width, grasp_yaw=yaw, aim=at)
+                t.footprint = np.asarray(outline, float)
+            else:
+                t.located = replace(t.located, position=at)
+                t.footprint = None
             t.present, t.missed, t.last_seen = True, 0, time.time()
             t.mask = None  # it was drawn where the object used to be; the next frame brings the new one
             self._emit("placed", t)
+
+
+def footprint_xy(t: Track, step: float = 0.005) -> np.ndarray:
+    """(N, 2) base xy that ``t`` covers: the outline it was put down with, else its footprint rectangle (length x
+    width around its position, along its axes) on a ``step`` grid."""
+    if t.footprint is not None:
+        return t.footprint
+    loc = t.located
+    a = np.array([np.cos(loc.grasp_yaw), np.sin(loc.grasp_yaw)])  # short axis
+    s, l = np.meshgrid(np.arange(-loc.width / 2, loc.width / 2 + 1e-9, step), np.arange(-loc.length / 2, loc.length / 2 + 1e-9, step))
+    return loc.position[:2] + s.reshape(-1, 1) * a + l.reshape(-1, 1) * np.array([-a[1], a[0]])
 
 
 def _occluded(t: Track, s: Segment, hidden: Callable[[Track], bool] | None) -> bool:
@@ -312,9 +340,12 @@ def _similarity(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.minimum(a, b).sum())
 
 
+def _same_size(t: Track, s: Segment) -> bool:
+    return 0.6 < (t.located.length + 1e-3) / (s.located.length + 1e-3) < 1.6
+
+
 def _alike(t: Track, s: Segment) -> bool:
-    size = (t.located.length + 1e-3) / (s.located.length + 1e-3)
-    return _similarity(t.appearance, s.appearance) >= APPEARANCE_SAME and 0.6 < size < 1.6
+    return _similarity(t.appearance, s.appearance) >= APPEARANCE_SAME and _same_size(t, s)
 
 
 def appearance(rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
@@ -421,10 +452,38 @@ class FastPerception:
         frame, masks = self.read()
         T = self.T() if callable(self.T) else self.T
         segs = self.segments(frame, masks, T)
-        ids = self.world.observe(segs, source=f"{self.name}@{frame.timestamp:.2f}", frame=frame, hidden=lambda t: _hidden(t, frame, T), T_base_cam=T)
+        claimed = np.zeros(frame.depth_m.shape, bool)
+        for s in segs:
+            if s.mask is not None:
+                claimed |= s.mask
+        ids = self.world.observe(segs, source=f"{self.name}@{frame.timestamp:.2f}", frame=frame, hidden=lambda t: _hidden(t, frame, T),
+                                 absent=lambda t: self.vacated(t, frame, T, claimed), T_base_cam=T)
         self._last = time.monotonic()
         self.seconds = self._last - t0
         return ids
+
+    @staticmethod
+    def vacated(t: Track, frame: RGBDFrame, T: np.ndarray, claimed: np.ndarray) -> bool:
+        """``t`` (missing from this frame's segments) has left: its footprint is in view and what stands there (over
+        half its height) is gone or belongs to this frame's other segments (``claimed`` pixels: a piece YOLOE once
+        split off its whole). A low score is not leaving: it stays. Nor is one the arm put down (``Track.footprint``,
+        a known whole object) that a neighbour's mask swallowed. Unseen (no depth, out of view) keeps it too; a flat
+        object (only colour shows it) counts as missing whenever it is not segmented."""
+        top = t.located.top_z
+        if top < 2 * ELEVATED_M:
+            return True
+        xy = footprint_xy(t)
+        p = transform_points(np.linalg.inv(T), np.c_[xy, np.full(len(xy), top)])
+        p = p[p[:, 2] > 0]
+        H, W = frame.depth_m.shape
+        uv = np.round(frame.intrinsics.project(p)).astype(int).reshape(-1, 2)
+        uv = uv[(uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)]
+        uv = uv[frame.depth_m[uv[:, 1], uv[:, 0]] > 0]
+        if len(uv) < 0.5 * len(xy):
+            return False
+        z = transform_points(T, frame.intrinsics.deproject(uv[:, 0], uv[:, 1], frame.depth_m[uv[:, 1], uv[:, 0]]))[:, 2]
+        free = (z > top / 2) & (t.footprint is not None or ~claimed[uv[:, 1], uv[:, 0]])
+        return float(free.mean()) < GONE_STANDING
 
     def maybe_step(self) -> list[str] | None:
         """``step()`` unless it ran within ``period`` s; None when skipped."""

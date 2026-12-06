@@ -20,7 +20,7 @@ OBJECTS = [("red_block", "red"), ("green_block", "green"), ("yellow_block", "yel
 
 
 def grasp(skills, loc):
-    return skills.grasp(loc.position, loc.width, loc.grasp_yaw)
+    return skills.grasp(loc.aim, loc.width, loc.grasp_yaw)
 
 
 @pytest.mark.parametrize("name,colour", OBJECTS)

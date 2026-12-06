@@ -32,7 +32,7 @@ from . import robot
 from .feasibility import Approach, Feasibility, Infeasible, wrap
 from .geometry import transform_points
 from .skills import FINGERTIP_BELOW_TCP, MAX_GRASP_WIDTH, RELEASE_MARGIN_M, grasp_heights, release_height
-from .world import Track
+from .world import Track, footprint_xy
 
 FINGER_W = 0.015  # finger pad width across the closing direction
 FINGER_T = 0.012  # finger thickness along the closing direction
@@ -109,16 +109,14 @@ class GraspCandidate:
 # -- points of objects ------------------------------------------------------------------------
 def track_points(t: Track, frame, T_base_cam: np.ndarray, frame_seq: int) -> np.ndarray:
     """Base-frame 3D points of an object: its mask over the depth frame when the mask is from that
-    frame, else a 5 mm grid over its footprint rectangle at its top height. Table points a mask spills onto
-    (YOLOE masks run a few pixels past the edge; sim 2026-12-06: a 6.5 cm tape came out 10 cm long) are dropped."""
+    frame, else its footprint (``world.footprint_xy``: the outline the arm put it down with, or its rectangle)
+    at its top height. Table points a mask spills onto (YOLOE masks run a few pixels past the edge; sim
+    2026-12-06: a 6.5 cm tape came out 10 cm long) are dropped."""
     if t.mask is not None and frame is not None and t.frame_seq == frame_seq and t.mask.shape == frame.depth_m.shape:
         if (P := mask_points(t.mask, frame, T_base_cam)) is not None:
             return P
-    loc = t.located
-    a = np.array([np.cos(loc.grasp_yaw), np.sin(loc.grasp_yaw)])  # short axis
-    s, l = np.meshgrid(np.arange(-loc.width / 2, loc.width / 2 + 1e-9, 0.005), np.arange(-loc.length / 2, loc.length / 2 + 1e-9, 0.005))
-    xy = loc.position[:2] + s.reshape(-1, 1) * a + l.reshape(-1, 1) * np.array([-a[1], a[0]])
-    return np.column_stack([xy, np.full(len(xy), loc.top_z)])
+    xy = footprint_xy(t)
+    return np.column_stack([xy, np.full(len(xy), t.located.top_z)])
 
 
 def mask_points(mask: np.ndarray, frame, T_base_cam: np.ndarray) -> np.ndarray | None:

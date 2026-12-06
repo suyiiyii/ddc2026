@@ -36,7 +36,7 @@ import numpy as np
 from scipy.ndimage import find_objects
 
 from .occupancy import ELEVATED_M, HeightMap, above, arm_line, base_xyz, fit_plane, height
-from .world import APPEARANCE_SAME, Segment, Track, YoloeFastPerception, _hidden, _similarity, appearance, segment_of
+from .world import APPEARANCE_SAME, GONE_STANDING, Segment, Track, YoloeFastPerception, _hidden, _similarity, appearance, segment_of
 
 MIN_OBJECT_M2 = 1.5e-4  # a standing region smaller than 1.5 cm² is noise (a depth speck, a cable edge)...
 SMALL_OBJECT_M2 = 0.3e-4  # ...unless it is 0.3 cm² or more and a YOLOE mask is about it (a screw, a nut)
@@ -45,7 +45,6 @@ FULL_EVERY_S = 10.0  # a full pass at least this often, changed or not
 GAP_FILL_PX = 6  # depth holes inside / beside an object (edges, sensor blobs) join it up to this far
 SEED_SHARE = 0.5  # a YOLOE mask seeds a region when this share of its standing pixels lies in it
 FLAT_SHARE = 0.3  # a YOLOE mask with fewer standing pixels than this is a flat object, if it lies on the table
-GONE_STANDING = 0.15  # footprint seen with less than this share still standing: the object left
 VALLEY_M = 0.003  # the boundary between two pieces this far below both their tops: two things
 STEP_M = 0.015  # tops this far apart: two things
 NECK = 0.35  # boundary shorter than this times the smaller piece's size (sqrt of its area): two things touching
@@ -254,12 +253,15 @@ class GeometryFastPerception(YoloeFastPerception):
         return [m]  # one object after all: the whole region (watershed lines included)
 
     def _cells(self, t: Track, exact: bool = False) -> np.ndarray:
-        """``t``'s footprint cells; a 1 cm disc at its position when it was put down elsewhere since (release)
-        or has none, or nothing then with ``exact`` (no seed from a guess)."""
+        """``t``'s footprint cells: as last seen, or, put down elsewhere since, the outline the arm put it down
+        with (``Track.footprint``: its known shape, a seed like a seen one); without either a 1 cm disc at its
+        position, or nothing with ``exact`` (no seed from a guess)."""
         cells, at = self.footprint.get(t.id, (None, None))
-        if cells is None or np.linalg.norm(at[:2] - t.position[:2]) > 0.01:
-            return np.zeros(0, int) if exact else self.map.disc(t.position, 0.01)
-        return cells
+        if cells is not None and np.linalg.norm(at[:2] - t.position[:2]) <= 0.01:
+            return cells
+        if t.footprint is not None:
+            return self.map.cells(t.footprint)
+        return np.zeros(0, int) if exact else self.map.disc(t.position, 0.01)
 
     def _still_there(self, cells: np.ndarray) -> bool:
         seen = cells[self.map.seen.ravel()[cells]]

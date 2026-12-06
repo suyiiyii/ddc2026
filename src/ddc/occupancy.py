@@ -25,6 +25,7 @@ from functools import lru_cache
 import logging
 
 import numpy as np
+from scipy.ndimage import binary_dilation
 
 from . import robot
 from .interfaces import RGBDFrame
@@ -210,6 +211,13 @@ class HeightMap:
         h, s = self.height.ravel()[cells], self.sigma.ravel()[cells]
         with np.errstate(invalid="ignore"):
             return h > np.maximum(ELEVATED_MIN_M, K_SIGMA * np.nan_to_num(s))
+
+    def cells(self, xy: np.ndarray) -> np.ndarray:
+        """Flat cell indices that points ``xy`` (N, 2) fall in, grown by one cell (sparse points leave gaps)."""
+        idx = self.index(np.asarray(xy, float))
+        m = np.zeros(self.height.size, bool)
+        m[idx[idx >= 0]] = True
+        return np.flatnonzero(binary_dilation(m.reshape(self.shape)))
 
     def disc(self, xy, r: float) -> np.ndarray:
         """Flat cell indices within ``r`` of ``xy``."""

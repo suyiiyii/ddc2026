@@ -79,7 +79,7 @@ def test_find_and_point_with_calibrated_extrinsics(world):
 
 
 def test_locate_aims_inside_a_u_shaped_mask():
-    """Pliers seen from above are a U: the centroid lies in the gap between the handles (task G)."""
+    """Pliers seen from above are a U: the centre lies in the gap between the handles (task G): aim elsewhere."""
     from ddc.interfaces import CameraIntrinsics, RGBDFrame
     from ddc.perception import Detection, locate
 
@@ -90,8 +90,10 @@ def test_locate_aims_inside_a_u_shaped_mask():
     mask[50:150, 60:76] = mask[50:150, 124:140] = mask[134:150, 60:140] = True
     depth = np.where(mask, 0.47, 0.5).astype(np.float32)
     loc = locate(Detection("", (60, 50, 140, 150), 1.0, mask), RGBDFrame(np.zeros((200, 200, 3), np.uint8), depth, intr, 0.0), T)
+    u, v = intr.project(np.array([[loc.aim[0], -loc.aim[1], 0.5 - loc.top_z]]))[0]
+    assert mask[round(v), round(u)], (u, v)  # a grip aims at the pliers...
     u, v = intr.project(np.array([[loc.position[0], -loc.position[1], 0.5 - loc.top_z]]))[0]
-    assert mask[round(v), round(u)], (u, v)
+    assert abs(u - 99.5) < 1.5 and abs(v - 99.5) < 1.5  # ...their position is the middle of their footprint, in the gap
     assert abs(loc.top_z - 0.03) < 2e-3
 
 

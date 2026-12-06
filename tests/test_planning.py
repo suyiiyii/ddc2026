@@ -45,7 +45,7 @@ def test_grasp_at_a_yaw_joint6_cannot_reach(world, tmp_path):
     sk = Skills(world.arm, cam, cam.true_pose(), ColorDetector(), poses=poses.load(tmp_path / "p.json"))
     loc = sk.find("red").located
     yaw = np.arctan2(loc.position[1], loc.position[0]) - np.pi / 2 - 3.05
-    assert sk.grasp(loc.position, loc.width, yaw)
+    assert sk.grasp(loc.aim, loc.width, yaw)
     world.settle(0.3)
     assert world.object_pose("red_block")[2, 3] > 0.06
 
