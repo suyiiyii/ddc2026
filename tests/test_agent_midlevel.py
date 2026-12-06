@@ -74,7 +74,7 @@ def test_move_limits_and_the_obstacle_floor(world, make_agent):
     assert not far["ok"] and "桌面" in far["error"]
     np.testing.assert_allclose(agent.skills.tcp_pose()[:3, 3], here - [0, 0, 0.09], atol=0.003)  # the refused one did not move
     agent.skills.go_pose("park")
-    assert "竖直朝下" in agent.run_tool("nudge", {"dx": 0.01})["error"]
+    assert "偏离竖直" in agent.run_tool("nudge", {"dx": 0.01})["error"]
 
 
 def test_move_outside_the_workspace_says_why(make_agent):
@@ -158,3 +158,38 @@ def test_queries_and_the_gripper_leave_the_arm_where_it_is(world, make_agent):
     here = ready_and_looked(agent)
     agent.handle("张开夹爪到 5 厘米")
     np.testing.assert_allclose(agent.skills.tcp_pose()[:3, 3], here, atol=0.003)  # not parked
+
+
+def test_tool_angles_round_trip():
+    from ddc.geometry import top_down_rotation
+    from ddc.skills import tool_angles, tool_rotation
+
+    for a in [(0.3, 0.0, 0.0), (1.2, 0.4, -0.3), (-2.5, -0.5, 0.2)]:
+        np.testing.assert_allclose(tool_angles(tool_rotation(*a)), a, atol=1e-9)
+    np.testing.assert_allclose(tool_rotation(0.7), top_down_rotation(0.7))
+
+
+def test_tilt_and_roll_within_30_degrees(world, make_agent):
+    agent = make_agent(Script())
+    here = ready_and_looked(agent)
+    assert "30 度" in agent.run_tool("nudge", {"tilt": 25, "roll": 25})["error"]  # 35 deg off vertical together
+    res = agent.run_tool("nudge", {"dz": 0.01, "tilt": 20})
+    assert res["ok"], res
+    st = agent.run_tool("get_state", {})
+    assert abs(st["tilt_deg"] - 20) < 1.5 and abs(st["roll_deg"]) < 1.5 and not st["pointing_down"]
+    np.testing.assert_allclose(st["tcp_m"], here + [0, 0, 0.01], atol=0.005)
+    assert agent.run_tool("nudge", {"roll": -15})["ok"]  # tilt kept, roll added: 25 deg off vertical
+    assert agent.run_tool("move_tcp", {"x": here[0], "y": here[1], "z": here[2], "tilt": 0, "roll": 0})["ok"]
+    assert agent.run_tool("get_state", {})["pointing_down"]
+
+
+def test_the_floor_counts_the_lower_tilted_fingertip(world, make_agent):
+    agent = make_agent(Script())
+    ready_and_looked(agent)
+    assert agent.run_tool("set_gripper", {"width_m": robot.GRIPPER_MAX_WIDTH})["ok"]
+    assert agent.run_tool("nudge", {"dz": -0.05})["ok"]
+    tip = agent.run_tool("get_state", {})["fingertip_m"][2]
+    down = agent.run_tool("nudge", {"dz": 0.022 - tip})  # fingertips 2.2 cm over the bare table: fine upright
+    assert down["ok"], down
+    res = agent.run_tool("nudge", {"tilt": 25})  # a finger 4.9 cm out drops ~2 cm: under the floor
+    assert not res["ok"] and "桌面" in res["error"]

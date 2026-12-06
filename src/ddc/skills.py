@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from . import poses, robot
 from .feasibility import Approach, Feasibility, Infeasible
@@ -16,6 +17,17 @@ from .perception import SCAN_QUERY, Detection, Detector, Located, locate
 from .real.arm import ArmError
 
 FINGERTIP_BELOW_TCP = robot.FINGERTIP_Z - robot.T_FLANGE_TCP[2, 3]  # fingertips are this far below the TCP
+
+
+def tool_rotation(yaw: float, tilt: float = 0.0, roll: float = 0.0) -> np.ndarray:
+    """Tool orientation: ``top_down_rotation(yaw)``, then tilted about the tool's own y (``tilt``, pitch) and x (``roll``), rad."""
+    return top_down_rotation(yaw) @ Rotation.from_euler("YX", [tilt, roll]).as_matrix()
+
+
+def tool_angles(R: np.ndarray) -> tuple[float, float, float]:
+    """(yaw, tilt, roll) of ``tool_rotation`` for a tool orientation ``R``, rad."""
+    z, y, x = Rotation.from_matrix(np.diag([1.0, -1.0, -1.0]) @ R).as_euler("ZYX")  # flip @ Rz(yaw) @ flip = Rz(-yaw)
+    return float(-z), float(y), float(x)
 
 
 MAX_GRASP_WIDTH = robot.GRIPPER_MAX_WIDTH - 0.01  # leave 1 cm for aiming error
@@ -151,10 +163,14 @@ class Skills:
         T_flange = make_transform(top_down_rotation(yaw), xyz) @ invert(robot.T_FLANGE_TCP)
         return (self.arm.move_l if line else self.arm.move_p)(T_flange)
 
-    def move_line(self, xyz, yaw: float) -> bool:
-        """An action of its own (the agent's move_tcp / nudge): a straight top-down TCP move, refusal cleared first."""
+    def move_line(self, xyz, yaw: float, tilt: float = 0.0, roll: float = 0.0) -> bool:
+        """An action of its own (the agent's move_tcp / nudge / push...): a straight TCP move (``move_l``) to ``xyz`` with
+        the tool at ``tool_rotation(yaw, tilt, roll)``, refusal cleared first; outside the workspace refused, as move_tcp."""
         self._refused = self.infeasible = None
-        return self.move_tcp(xyz, yaw, line=True)
+        xyz = np.asarray(xyz, float)
+        if not self.ws.contains_xy(xyz) or xyz[2] < self.ws.min_z:
+            return self._refuse()
+        return self.arm.move_l(make_transform(tool_rotation(yaw, tilt, roll), xyz) @ invert(robot.T_FLANGE_TCP))
 
     def go_pose(self, name: str) -> bool:
         """Joint move to a taught pose, rising to transit height first so it never sweeps the table."""

@@ -19,15 +19,17 @@ from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
+from scipy.spatial import cKDTree
 
 from . import planning, poses, robot
 from .drawers import DrawerSkills
 from .manipulator import Manipulator
 from .perception import SCAN_QUERY, Detection
 from .runlog import MOTION_TOOLS, RunLog
-from .skills import FINGERTIP_BELOW_TCP, FindResult, Skills
+from .skills import FINGERTIP_BELOW_TCP, FindResult, Skills, tool_angles, tool_rotation
 from .vlm import Transport, _http_post, numbered
 from .geometry import invert, transform_points
+from .occupancy import CELL_M, X_RANGE, Y_RANGE
 from .world import FastPerception, mosaic, Segment, Track, WorldModel, _alike, appearance, bbox_of, box_mask, metric_area, segment_of
 
 log = logging.getLogger(__name__)
@@ -115,7 +117,7 @@ READONLY = f"""
 # Mid-level tools (主人 12-06 via the hardware session: the agent's tools were too high-level, "move the arm to a
 # state"): state, small straight TCP moves, the gripper, named poses, two perception queries. Read-only: the queries.
 TOOLS += [
-    ("get_state", ("查机械臂现在的状态：TCP（夹爪抓取点）和指尖的基座坐标（米）、夹爪朝向 yaw（度）、是否竖直朝下、夹爪开口（厘米）和力、"
+    ("get_state", ("查机械臂现在的状态：TCP（夹爪抓取点）和指尖的基座坐标（米）、夹爪朝向 yaw / tilt / roll（度）、是否竖直朝下、夹爪开口（厘米）和力、"
      "手里有没有东西、arm_status、是否已接管（null = 不适用）、正在哪个命名位姿（不在任何位姿时为 null）。只查不动。"), {}),
 ]
 TOOLS += [
@@ -124,12 +126,14 @@ TOOLS += [
     ("grasp_options", ("列出规划层给某个物体算出的可行抓法（抓取点、物体在指间的宽度、张开宽度、夹爪 yaw、接近方式），按 pick 会试的顺序；"
      "一个都没有时返回 reason 和 suggestion（被压着、太宽、太薄、够不着……）。只查不动。"), {"target": TARGET}),
 ]
-_MOVE = "；一次最多平移 10 厘米、转 45 度，更远分几次调用。走直线，夹爪竖直朝下；路径上指尖要比下面的东西（或桌面）高 2 厘米以上，否则拒绝并说明原因。"
+_MOVE = ("；tilt（绕夹爪自身 y 轴前后倾）、roll（绕自身 x 轴侧倾）度可选，不填保持现在的，0 = 竖直朝下，合起来最多偏离竖直 30 度。"
+         "一次最多平移 10 厘米、转 45 度，更远分几次调用。走直线；路径上较低那根指尖要比下面的东西（或桌面）高 2 厘米以上，否则拒绝并说明原因。")
+_TILT = {"tilt": {"type": "number", "description": "可选：前后倾，度"}, "roll": {"type": "number", "description": "可选：侧倾，度"}}
 TOOLS += [
     ("move_tcp", "把 TCP（夹爪抓取点，get_state 的 tcp_m）直线移到基座坐标 (x, y, z) 米，yaw 度可选（不填保持现在的朝向）" + _MOVE,
-     {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "yaw": {"type": "number", "description": "可选：夹爪 yaw，度"}}),
+     {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "yaw": {"type": "number", "description": "可选：夹爪 yaw，度"}, **_TILT}),
     ("nudge", "从现在的位置相对移动 TCP：dx、dy、dz 米（基座坐标轴），dyaw 度（都可选，不填为 0）" + _MOVE,
-     {k: {"type": "number"} for k in ("dx", "dy", "dz", "dyaw")}),
+     {**{k: {"type": "number"} for k in ("dx", "dy", "dz", "dyaw")}, **_TILT}),
 ]
 TOOLS += [
     ("set_gripper", ("把夹爪开到 width_m 米（0 = 合上，最大 0.098），force_n 牛可选（夹紧力，真机限制在 0.5 到 1.5）。返回动作后实测开口；"
@@ -148,7 +152,8 @@ MAX_TURN_DEG = 45.0
 FLOOR_M = 0.02  # ...fingertips at least this far over whatever is under the open gripper, along the path
 FIXED_POSES = frozenset({"ready", "park", "scan"})  # save_pose never overwrites them: go_home, settle and every look use them
 PROBE_R_M = 0.01  # height_at: highest point within this radius
-DOWN_TOL_DEG = 10.0  # get_state pointing_down; move_tcp / nudge refuse from a tilted pose (scan, park)
+DOWN_TOL_DEG = 10.0  # get_state pointing_down
+MAX_TILT_DEG = 30.0  # move_tcp / nudge v1: the tool at most this far off straight down (and refused from a pose tilted more: scan, park)
 # name_confidence of a name that came from resolve: the pick prompt gives no confidence, so stay under
 # CONFIDENT and let pick's confirm path (inspect / ask) run; names below it may be overwritten by resolve.
 RESOLVED_CONFIDENCE = 0.4
@@ -1236,7 +1241,8 @@ class Agent:
         q = arm.joint_angles()
         w, f = st.get("gripper_width"), st.get("gripper_force")
         return {"ok": True, "tcp_m": [round(float(v), 3) for v in T[:3, 3]], "fingertip_m": [round(float(v), 3) for v in tip],
-                "yaw_deg": round(float(np.degrees(self.skills._yaw())), 1), "pointing_down": self._pointing_down(T),
+                **dict(zip(("yaw_deg", "tilt_deg", "roll_deg"), (round(float(v), 1) for v in np.degrees(tool_angles(T[:3, :3]))))),
+                "pointing_down": self._pointing_down(T),
                 "gripper_width_cm": None if w is None else round(w * 100, 1), "gripper_force_n": None if f is None else round(float(f), 2),
                 "holding": bool(st["holding"]), "held": self.world.held, "arm_status": st["arm_status"],
                 "taken_over": getattr(arm, "_taken", None),  # RosArm only: sim / read-only have no take-over
@@ -1264,56 +1270,83 @@ class Agent:
              "yaw_deg": round(float(np.degrees(c.approach.yaw if c.approach else c.yaw)), 1), "approach": "竖直向下，抓完竖直抬起",
              "why_ok": "两根手指的落点有空隙、上面没压着东西、整条下抓和抬起的线机械臂都够得着", "source": c.source} for c in plan]}
 
-    def _t_move_tcp(self, x, y, z, yaw=None) -> dict:
-        return self._move_line(np.array([x, y, z], float), None if yaw is None else float(yaw))
+    def _t_move_tcp(self, x, y, z, yaw=None, tilt=None, roll=None) -> dict:
+        return self._move_line(np.array([x, y, z], float), yaw, tilt, roll)
 
-    def _t_nudge(self, dx=0.0, dy=0.0, dz=0.0, dyaw=0.0) -> dict:
-        return self._move_line(self.skills.tcp_pose()[:3, 3] + np.array([dx, dy, dz], float),
-                               float(np.degrees(self.skills._yaw())) + float(dyaw))
+    def _t_nudge(self, dx=0.0, dy=0.0, dz=0.0, dyaw=0.0, tilt=None, roll=None) -> dict:
+        T = self.skills.tcp_pose()
+        return self._move_line(T[:3, 3] + np.array([dx, dy, dz], float), np.degrees(tool_angles(T[:3, :3])[0]) + float(dyaw), tilt, roll)
 
-    def _move_line(self, xyz: np.ndarray, yaw_deg: float | None) -> dict:
-        """move_tcp / nudge: the v1 limits and the obstacle floor checked here, then ``Skills.move_line`` (the arm's own
+    def _move_line(self, xyz: np.ndarray, yaw=None, tilt=None, roll=None) -> dict:
+        """move_tcp / nudge: checked by ``_line`` (limits, obstacle floor), then ``Skills.move_line`` (the arm's own
         checks: workspace, and on RosArm the box / zone, speed, tracking, take-over)."""
-        if not np.all(np.isfinite(xyz)) or (yaw_deg is not None and not np.isfinite(yaw_deg)):
-            return {"ok": False, "error": "坐标不是有效数字"}
         if (why := self._unseen()) is not None:  # faults, e-stop, take-over: the arm's own checks refuse the move
             return why
-        T = self.skills.tcp_pose()
-        if not self._pointing_down(T):
-            return {"ok": False, "error": "夹爪现在不是竖直朝下（比如在扫描位或收起位），微调会让手腕大幅转动：先 go_pose ready 再移"}
-        here, yaw_now = T[:3, 3], float(np.degrees(self.skills._yaw()))
-        yaw_deg = yaw_now if yaw_deg is None else yaw_deg
-        step, turn = float(np.linalg.norm(xyz - here)), (yaw_deg - yaw_now + 180.0) % 360.0 - 180.0
+        line = self._line(self.skills.tcp_pose(), xyz, yaw, tilt, roll)
+        return line if isinstance(line, dict) else self._go(line)
+
+    def _line(self, T: np.ndarray, xyz, yaw=None, tilt=None, roll=None, skip: str | None = None, table: float = FLOOR_M):
+        """The straight TCP move from pose ``T`` to ``xyz`` with the tool at (yaw, tilt, roll) degrees (None: as now), as
+        (xyz, yaw, tilt, roll) in rad for ``Skills.move_line``, or the tool's error answer: v1 limits (10 cm, 45 deg turn,
+        30 deg off vertical) and the obstacle floor (``_floor``; ``skip`` / ``table`` as there)."""
+        xyz = np.asarray(xyz, float)
+        now = np.degrees(tool_angles(T[:3, :3]))
+        want = np.array([now[i] if v is None else float(v) for i, v in enumerate((yaw, tilt, roll))])
+        if not np.all(np.isfinite(xyz)) or not np.all(np.isfinite(want)):
+            return {"ok": False, "error": "坐标或角度不是有效数字"}
+        if (off := self._off_vertical(T[:3, :3])) > MAX_TILT_DEG + 1.0:
+            return {"ok": False, "error": f"夹爪现在偏离竖直 {off:.0f} 度（比如在扫描位或收起位），直线移动会让手腕大幅转动：先 go_pose ready 再移"}
+        R = tool_rotation(*np.radians(want))
+        if (off := self._off_vertical(R)) > MAX_TILT_DEG + 1e-6:
+            return {"ok": False, "error": f"夹爪最多偏离竖直 {MAX_TILT_DEG:.0f} 度，这次要 {off:.0f} 度"}
+        step, turn = float(np.linalg.norm(xyz - T[:3, 3])), (want[0] - now[0] + 180.0) % 360.0 - 180.0
         if step > MAX_STEP_M + 1e-6:
             return {"ok": False, "error": f"一次最多平移 {MAX_STEP_M * 100:.0f} 厘米，这次要 {step * 100:.1f} 厘米：分几次调用"}
         if abs(turn) > MAX_TURN_DEG + 1e-6:
             return {"ok": False, "error": f"一次最多转 {MAX_TURN_DEG:.0f} 度，这次要 {abs(turn):.0f} 度：分几次调用"}
-        if (why := self._floor(here, xyz)) is not None:
+        if (why := self._floor(T, xyz, R, skip, table)) is not None:
             return {"ok": False, "error": why}
-        if not self.skills.move_line(xyz, np.radians(yaw_now + turn)):
-            out = self._failed("没能移过去")
-            if detail := getattr(self.skills.arm, "detail", ""):
-                out["detail"] = detail  # RosArm: which check refused (box, zone, tracking...)
-            return out
+        return xyz, *np.radians([now[0] + turn, want[1], want[2]])
+
+    def _go(self, *lines) -> dict:
+        """Drive the checked ``_line`` moves one after the other; the first refusal is the answer."""
+        for xyz, yaw, tilt, roll in lines:
+            if not self.skills.move_line(xyz, yaw, tilt, roll):
+                out = self._failed("没能移过去")
+                if detail := getattr(self.skills.arm, "detail", ""):
+                    out["detail"] = detail  # RosArm: which check refused (box, zone, tracking...)
+                return out
         self._pointed = True  # the pose is the answer: settle does not park
         return {"ok": True, "tcp_m": [round(float(v), 3) for v in self.skills.tcp_pose()[:3, 3]]}
 
-    def _floor(self, here: np.ndarray, to: np.ndarray) -> str | None:
-        """Why the straight line ``here`` -> ``to`` (TCP) takes the fingertips under ``FLOOR_M`` over what lies below
-        the open gripper, else None. Starting lower than that (just after a grasp), it may not go any lower."""
+    @staticmethod
+    def _off_vertical(R: np.ndarray) -> float:
+        """Degrees between the tool axis and straight down."""
+        return float(np.degrees(np.arccos(np.clip(-R[2, 2], -1.0, 1.0))))
+
+    def _floor(self, T: np.ndarray, to: np.ndarray, R: np.ndarray, skip: str | None = None, table: float = FLOOR_M) -> str | None:
+        """Why the straight TCP line from pose ``T`` to ``to`` (tool turning to ``R``) takes the lower fingertip under
+        ``FLOOR_M`` over what lies below the gripper's span, or under ``table`` over the bare table, else None. ``skip``:
+        an object the move acts on (push), left out. Starting lower than that (just after a grasp), it may not go lower.
+        shortcut: the tool turn is interpolated linearly in the fingertip offsets (not slerp); fine within 45 deg."""
         w = self.skills.arm.status().get("gripper_width")
-        r = (robot.GRIPPER_MAX_WIDTH if w is None else w) / 2 + planning.FINGER_T
+        half = (robot.GRIPPER_MAX_WIDTH if w is None else w) / 2
+        r = half + planning.FINGER_T
+        tips = lambda M: M @ np.array([[half, 0.0, FINGERTIP_BELOW_TCP], [-half, 0.0, FINGERTIP_BELOW_TCP], [0.0, 0.0, FINGERTIP_BELOW_TCP]]).T
+        a, b, here = tips(T[:3, :3]), tips(R), T[:3, 3]
 
-        def clear(p):
-            top, what = self._top_at(p[:2], r)
-            return p[2] - FINGERTIP_BELOW_TCP - top, top, what
+        def clear(s):
+            p = here + s * (to - here) + (1 - s) * a.T + s * b.T  # the two fingertips and their middle
+            top, what = self._top_at(p[2, :2], r, skip)
+            return min(p[0, 2], p[1, 2]) - top - (FLOOR_M if what else table), top, what
 
-        need = min(FLOOR_M, clear(here)[0])
+        need = min(0.0, clear(0.0)[0])
         for s in np.linspace(0.0, 1.0, max(2, int(np.ceil(np.linalg.norm(to - here) / 0.01)) + 1))[1:]:
-            c, top, what = clear(here + s * (to - here))
+            c, top, what = clear(s)
             if c < need - 1e-4:
-                return (f"太低了：路径上指尖会到{what or '桌面'}（顶面离桌 {top * 100:.1f} 厘米）上方 {c * 100:.1f} 厘米，"
-                        f"至少要 {FLOOR_M * 100:.0f} 厘米；先查 height_at，抬高一点再移")
+                floor = FLOOR_M if what else table
+                return (f"太低了：路径上指尖会到{what or '桌面'}（顶面离桌 {top * 100:.1f} 厘米）上方 {(c + floor) * 100:.1f} 厘米，"
+                        f"至少要 {floor * 100:.1f} 厘米；先查 height_at，抬高一点再移")
         return None
 
     def _t_set_gripper(self, width_m, force_n=None) -> dict:
@@ -1359,16 +1392,22 @@ class Agent:
             return {"ok": False, "error": "还没看过整张桌面，不知道哪里有东西：先 look（query 不填）"}
         return None
 
-    def _top_at(self, xy: np.ndarray, r: float) -> tuple[float, str | None]:
-        """Highest top (m above the table, base z) within ``r`` of ``xy``: the objects' points (not the held one) and,
-        with the geometry fast layer, its height map; and what it is (None: the bare table)."""
+    def _top_at(self, xy: np.ndarray, r: float, skip: str | None = None) -> tuple[float, str | None]:
+        """Highest top (m above the table, base z) within ``r`` of ``xy``: the objects' points (not the held one, nor
+        ``skip``) and, with the geometry fast layer, its height map (minus cells within 1 cm of ``skip``'s points); and
+        what it is (None: the bare table)."""
         top, what = 0.0, None
         if (hm := self.world.occupancy) is not None:
-            h = hm.height.ravel()[hm.disc(xy, r)]
+            cells = hm.disc(xy, r)
+            if skip is not None and (t := self.world.get(skip)) is not None and len(cells):
+                i, j = np.divmod(cells, hm.shape[1])
+                c = np.c_[X_RANGE[0] + (i + 0.5) * CELL_M, Y_RANGE[0] + (j + 0.5) * CELL_M]
+                cells = cells[cKDTree(self._points(t)[:, :2]).query(c)[0] > 0.01]
+            h = hm.height.ravel()[cells]
             if np.isfinite(h).any() and (m := float(np.nanmax(h))) > top:
                 top, what = m, "桌上的东西（高度图）"
         for t in self.world.objects():
-            if t.id == self.world.held:
+            if t.id in (self.world.held, skip):
                 continue
             P = self._points(t)
             near = np.hypot(P[:, 0] - xy[0], P[:, 1] - xy[1]) <= r
