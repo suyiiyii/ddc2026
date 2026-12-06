@@ -1247,3 +1247,9 @@ def test_xsl_pick_refuses_an_item_inside_the_clear_box(make_agent, fake, monkeyp
     assert r["ok"] is False and "透明零件盒里" in r["error"] and not lent
     pos["剥线钳"] = (0.16, -0.064, 0.01)  # on the table beside it
     assert agent.run_tool("pick_into_box", {"object": "剥线钳", "box": "工作区"})["ok"] and lent
+    lent.clear()
+    del pos["剥线钳"]  # merged into the box by the look: 「透明零件盒（也可能是剥线钳）」
+    box = SimpleNamespace(id="C", position=np.array(pos["透明零件盒"]), attributes={"also_maybe": ["剥线钳"]})
+    monkeypatch.setattr(agent, "_fresh", lambda obj: [box] if obj == "透明零件盒" else [])
+    r = agent.run_tool("pick_into_box", {"object": "剥线钳", "box": "工作区"})
+    assert r["ok"] is False and "透明零件盒里" in r["error"] and not lent

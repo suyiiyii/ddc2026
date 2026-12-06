@@ -1823,7 +1823,7 @@ class Agent:
         if getattr(self, "_xsl", False) and "工作区" in box and self._in_work_zone(object):
             return {"ok": True, "summary": f"{object}已经在工作区了，没有再搬"}
         if getattr(self, "_xsl", False) and _no_containers() and self._in_clear_box(object):
-            return {"ok": False, "error": f"{object}在透明零件盒里，今晚不从盒里拿（主人定的）"}
+            return {"ok": False, "error": f"{object}可能在透明零件盒里，今晚不从盒里拿（主人定的）"}
         if getattr(self, "_xsl", False) and (far := self._too_far(object)):  # 12-07 06:40: r 0.53 m, box cut at the top, torque spike
             return {"ok": False, "error": f"{object}离机械臂太远了（约 {far * 100:.0f} 厘米），够不稳，挪近一点再叫我拿"}
         if getattr(self, "_xsl", False) and _no_containers() and "工作区" not in box:  # 12-07 05:5x: only the work zone in front of the user
@@ -1883,8 +1883,11 @@ class Agent:
         """12-07 06:5x: 「剥线钳」 inside the clear parts box (look z 0.044) — his grasp hit the box. Every ``obj`` of the last
         look lies within IN_BOX_M of a seen 透明零件盒 and is raised (z > IN_BOX_Z_M); no box seen: not judged."""
         hits, boxes = self._fresh(obj), self._fresh("透明零件盒")
-        if not hits or not boxes:
+        if not boxes:
             return False
+        if not hits:  # 06:5x: the look merged it into the box, 「透明零件盒（也可能是剥线钳）」
+            maybe = [n for b in boxes for n in (getattr(b, "attributes", None) or {}).get("also_maybe") or ()]
+            return any(obj in n or n in obj for n in maybe)
         inside = [any(np.hypot(*(np.asarray(t.position[:2]) - np.asarray(b.position[:2]))) <= IN_BOX_M for b in boxes)
                   and float(t.position[2]) > IN_BOX_Z_M for t in hits]
         self.runlog.event("in_box_check", object=obj, inside=inside)
