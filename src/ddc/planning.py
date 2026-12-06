@@ -427,6 +427,8 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
             if isinstance(ap, Approach):
                 return xy, ap, spot
             last = ap or last
+    if checked >= max_checks:  # spots left unchecked may keep the 1 cm: "only close calls" would not be true
+        return Failure("no_spot", {"why": last.reason} if last else {})
     # Nowhere keeps the 1 cm: the closest calls, least risky first, each spot once and 2 cm apart.
     opts = []
     for (g, who), spot, t, xy in sorted(tight, key=lambda c: -round(c[0][0], 3)):
