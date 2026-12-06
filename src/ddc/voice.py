@@ -1,8 +1,9 @@
 """Speech in and out for the assistant (Alibaba Bailian / DashScope).
 
 ASR: qwen-audio-3.1-asr-flash-streaming over WebSocket (same as alldayrec); ~1.6 s from end of
-audio to final text for a 4 s command. TTS: qwen-audio-3.1-tts-flash over HTTP, ~0.8 s for a short
-reply. ``Listener`` streams the mic continuously (the server splits sentences); push-to-talk is the
+audio to final text for a 4 s command. TTS: qwen-audio-3.1-tts-flash over HTTP SSE, PCM piped to the
+player as it streams in (~0.8 s to the first sound); ``Speaker`` queues segments and synthesises the next
+while one plays. ``Listener`` streams the mic continuously (the server splits sentences); push-to-talk is the
 fallback for a noisy hall: Enter to start, Enter to stop.
 
 Env: DASHSCOPE_API_KEY (ASR), DDC_TTS_API_KEY (falls back to DASHSCOPE_API_KEY),
@@ -11,9 +12,9 @@ DDC_AUDIO_IN / DDC_AUDIO_OUT (ALSA device, e.g. plughw:1,0 for the USB card; `ar
 
 from __future__ import annotations
 
+import base64
 import collections
-import functools
-import io
+import contextlib
 import json
 import logging
 import os
@@ -21,13 +22,11 @@ import platform
 import queue
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
-import wave
 
 ASR_MODEL = "qwen-audio-3.1-asr-flash-streaming"
 ASR_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
@@ -82,56 +81,128 @@ def transcribe(pcm: bytes, rate: int = RATE) -> str:
     return "".join(texts).strip()
 
 
-@functools.lru_cache(maxsize=32)  # acks like "好，我找一下" repeat: synthesize once
-def synthesize(text: str) -> bytes:
-    """Text -> WAV bytes (16 kHz mono)."""
-    body = {"model": TTS_MODEL, "input": {"text": text, "voice": TTS_VOICE, "format": "wav", "sample_rate": RATE}}
+_cache: dict[str, bytes] = {}  # acks like "好，我找一下" repeat: synthesize once (the 32 newest)
+
+
+def synthesize(text: str):
+    """Text -> 16 kHz s16le mono PCM pieces, yielded as the server streams them (SSE; the first ~0.7 s after the call)."""
+    if text in _cache:
+        yield _cache[text]
+        return
+    body = {"model": TTS_MODEL, "input": {"text": text, "voice": TTS_VOICE, "format": "pcm", "sample_rate": RATE}}
     req = urllib.request.Request(TTS_URL, data=json.dumps(body).encode(), headers={
-        "Authorization": f"Bearer {_key('DDC_TTS_API_KEY', 'DASHSCOPE_API_KEY')}", "Content-Type": "application/json"})
+        "Authorization": f"Bearer {_key('DDC_TTS_API_KEY', 'DASHSCOPE_API_KEY')}", "Content-Type": "application/json",
+        "X-DashScope-SSE": "enable"})
+    pieces = []
     with urllib.request.urlopen(req, timeout=20) as r:
-        url = json.load(r)["output"]["audio"]["url"]
-    with urllib.request.urlopen(url, timeout=20) as r:
-        return r.read()
+        for line in r:
+            if not line.startswith(b"data:"):
+                continue
+            m = json.loads(line[5:])
+            if m.get("code"):
+                raise RuntimeError(f"tts: {m.get('code')}: {m.get('message')}")
+            if pcm := base64.b64decode(((m.get("output") or {}).get("audio") or {}).get("data") or ""):
+                pieces.append(pcm)
+                yield pcm
+    if pieces:
+        if len(_cache) >= 32:
+            del _cache[next(iter(_cache))]
+        _cache[text] = b"".join(pieces)
 
 
-def pad_silence(wav: bytes, secs: float = 0.2) -> bytes:
-    """Append ``secs`` of silence to a PCM wav; returns the input unchanged if it is not one.
+def player_command() -> list[str]:
+    """Command that plays 16 kHz s16le mono PCM from stdin as it arrives."""
+    if platform.system() == "Darwin":
+        return ["ffmpeg", "-loglevel", "error", "-f", "s16le", "-ar", str(RATE), "-ch_layout", "mono", "-i", "pipe:0", "-f", "audiotoolbox", "-"]
+    dev = os.environ.get("DDC_AUDIO_OUT")
+    return ["aplay", "-q", *(["-D", dev] if dev else []), "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-t", "raw"]
 
-    The Jieli USB speakerphone (4c4a:4155) mutes its mic while it plays sound and stays muted if the
-    playback stream closes mid-sound, which would deafen the always-on listener after we speak.
+
+def play(pieces) -> None:
+    """Pipe PCM pieces to the player as they come; the player starts with the first piece.
+
+    Ends with 0.2 s of silence: the Jieli USB speakerphone (4c4a:4155) mutes its mic while it plays sound and stays
+    muted if the playback stream closes mid-sound, which would deafen the always-on listener after we speak.
     """
+    p = None
     try:
-        with wave.open(io.BytesIO(wav)) as r:
-            p, frames = r.getparams(), r.readframes(r.getnframes())
-        out = io.BytesIO()
-        with wave.open(out, "wb") as w:
-            w.setparams(p)
-            w.writeframes(frames + bytes(int(p.framerate * secs) * p.sampwidth * p.nchannels))
-        return out.getvalue()
-    except (wave.Error, EOFError):
-        return wav
+        for pcm in pieces:
+            if p is None:
+                p = subprocess.Popen(player_command(), stdin=subprocess.PIPE)
+            p.stdin.write(pcm)
+    finally:
+        if p is not None:
+            with contextlib.suppress(BrokenPipeError):
+                p.stdin.write(bytes(int(RATE * 0.2) * 2))
+                p.stdin.close()
+            p.wait()
 
 
-def play(wav: bytes) -> None:
-    with tempfile.NamedTemporaryFile(suffix=".wav") as f:
-        f.write(pad_silence(wav))
-        f.flush()
-        if platform.system() == "Darwin":
-            cmd = ["afplay", f.name]
-        else:
-            cmd = ["aplay", "-q"] + (["-D", os.environ["DDC_AUDIO_OUT"]] if os.environ.get("DDC_AUDIO_OUT") else []) + [f.name]
-        subprocess.run(cmd, check=False)
+def speak(text: str, pieces=None) -> None:
+    """Best effort: ``pieces`` (default: synthesize(text)) played as they arrive; no audio at all -> macOS `say`, else print only."""
+    heard = False
 
+    def counted():
+        nonlocal heard
+        for pcm in synthesize(text) if pieces is None else pieces:
+            heard = True
+            yield pcm
 
-def speak(text: str) -> None:
-    """Best effort: cloud TTS, else macOS `say`, else print only."""
     try:
-        play(synthesize(text))
+        play(counted())
     except Exception as e:  # noqa: BLE001 - never let speech break the assistant
-        if platform.system() == "Darwin" and shutil.which("say"):
+        if heard:
+            log.warning("tts cut short: %s", e)
+        elif platform.system() == "Darwin" and shutil.which("say"):
             subprocess.run(["say", "-v", "Tingting", text], check=False)
         else:
             print(f"(tts failed: {e})")
+
+
+class Speaker:
+    """Says text segments in order, one at a time. A segment's synthesis starts as it is queued, so segment N+1 is
+    synthesised while N plays. ``clear()`` drops the segments not yet started (the one playing finishes).
+    ``on_busy(True)`` is called before each segment and ``on_busy(False)`` once the queue runs dry (mute the mic).
+    """
+
+    def __init__(self, on_busy=None):
+        self.on_busy = on_busy or (lambda busy: None)
+        self._q: queue.Queue = queue.Queue()
+        threading.Thread(target=self._run, name="speaker", daemon=True).start()
+
+    def say(self, text: str) -> None:
+        buf: queue.Queue = queue.Queue()
+        threading.Thread(target=self._fetch, args=(text, buf), daemon=True).start()
+        self._q.put((text, buf))
+
+    def clear(self) -> None:
+        with contextlib.suppress(queue.Empty):
+            while True:
+                self._q.get_nowait()
+
+    @staticmethod
+    def _fetch(text: str, buf: queue.Queue) -> None:
+        try:
+            for pcm in synthesize(text):
+                buf.put(pcm)
+        except Exception as e:  # noqa: BLE001 - handed to speak(), which falls back
+            buf.put(e)
+        buf.put(None)
+
+    @staticmethod
+    def _drain(buf: queue.Queue):
+        while (pcm := buf.get()) is not None:
+            if isinstance(pcm, Exception):
+                raise pcm
+            yield pcm
+
+    def _run(self) -> None:
+        while True:
+            text, buf = self._q.get()
+            self.on_busy(True)
+            speak(text, self._drain(buf))
+            if self._q.empty():
+                self.on_busy(False)
 
 
 def record_command() -> list[str]:

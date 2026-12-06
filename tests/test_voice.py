@@ -21,39 +21,71 @@ def test_record_command_per_platform(monkeypatch):
     monkeypatch.setattr(voice.platform, "system", lambda: "Darwin")
     monkeypatch.delenv("DDC_AUDIO_IN")
     assert voice.record_command()[:1] == ["ffmpeg"] and ":0" in voice.record_command()
+    assert voice.player_command()[-3:] == ["-f", "audiotoolbox", "-"]
+    monkeypatch.setattr(voice.platform, "system", lambda: "Linux")
+    monkeypatch.setenv("DDC_AUDIO_OUT", "plughw:1,0")
+    assert voice.player_command() == ["aplay", "-q", "-D", "plughw:1,0", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw"]
 
 
 def test_missing_key_is_clear(monkeypatch):
     monkeypatch.delenv("DDC_TTS_API_KEY", raising=False)
     monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
     with pytest.raises(RuntimeError, match="DDC_TTS_API_KEY"):
-        voice.synthesize("你好")
+        next(voice.synthesize("你好"))
 
 
 @pytest.mark.skipif(not os.environ.get("DDC_LIVE"), reason="network round trip; set DDC_LIVE=1 and keys")
 def test_tts_asr_round_trip():
-    import io
-    import wave
-
-    wav = voice.synthesize("帮我把螺丝刀递给我")
-    pcm = wave.open(io.BytesIO(wav)).readframes(10**9)
-    text = voice.transcribe(pcm)
-    assert "螺丝刀" in text
+    pieces = list(voice.synthesize("帮我把螺丝刀递给我"))
+    assert len(pieces) > 1  # streamed, not one blob
+    assert "螺丝刀" in voice.transcribe(b"".join(pieces))
+    assert list(voice.synthesize("帮我把螺丝刀递给我")) == [b"".join(pieces)]  # a repeat comes from the cache
 
 
-def test_pad_silence_appends_zeros():
-    import io
-    import wave
+def test_play_streams_pieces_and_ends_with_silence(monkeypatch, tmp_path):
+    out = tmp_path / "played"
+    monkeypatch.setattr(voice, "player_command", lambda: [sys.executable, "-c", f"import shutil,sys; shutil.copyfileobj(sys.stdin.buffer, open({str(out)!r}, 'wb'))"])
+    voice.play(iter([b"\x01\x02" * 10, b"\x03\x04"]))
+    assert out.read_bytes() == b"\x01\x02" * 10 + b"\x03\x04" + bytes(6400)  # Jieli: never close mid-sound
+    out.unlink()
+    voice.play(iter([]))
+    assert not out.exists()  # no audio, no player: the card stays free
 
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as w:
-        w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000)
-        w.writeframes(b"\x01\x02" * 1600)
-    with wave.open(io.BytesIO(voice.pad_silence(buf.getvalue(), 0.2))) as r:
-        assert (r.getframerate(), r.getnchannels(), r.getsampwidth()) == (16000, 1, 2)
-        frames = r.readframes(r.getnframes())
-    assert frames[:3200] == b"\x01\x02" * 1600 and frames[3200:] == bytes(6400)
-    assert voice.pad_silence(b"not a wav") == b"not a wav"
+
+def test_speaker_plays_in_order_one_at_a_time_and_clears(monkeypatch, capsys):
+    log, gate, busy = [], threading.Event(), []
+
+    def synthesize(text):
+        log.append(f"synth {text}")
+        if text == "坏":
+            raise RuntimeError("down")
+        yield text.encode()
+
+    def play(pieces):
+        pieces = iter(pieces)
+        first = next(pieces)  # the player starts with the first piece
+        log.append(f"start {first.decode()}")
+        if first == "一".encode():
+            gate.wait(5)  # slow playback: what queues meanwhile is synthesised, not played
+        log.append(f"end {(first + b''.join(pieces)).decode()}")
+
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    monkeypatch.setattr(voice, "play", play)
+    monkeypatch.setattr(voice.platform, "system", lambda: "Linux")
+    sp = voice.Speaker(busy.append)
+    sp.say("一")
+    assert wait_for(lambda: "start 一" in log)
+    for t in ("二", "三", "四"):
+        sp.say(t)
+    assert wait_for(lambda: {"synth 二", "synth 三", "synth 四"} <= set(log))  # N+1.. synthesised while N plays
+    assert "start 二" not in log  # never two at once
+    sp.clear()  # 二..四 not started: dropped; 一 finishes
+    sp.say("五")
+    gate.set()
+    assert wait_for(lambda: "end 五" in log and busy[-1] is False)
+    assert [e for e in log if not e.startswith("synth")] == ["start 一", "end 一", "start 五", "end 五"]
+    sp.say("坏")
+    assert wait_for(lambda: "(tts failed: down)" in capsys.readouterr().out)  # no audio at all: the text still shows
 
 
 def test_recording_failure_is_loud(monkeypatch):

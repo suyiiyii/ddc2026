@@ -21,7 +21,9 @@ Voice: the page's hold-to-talk button (or the space bar) records on the machine 
 like typed text, and "停" heard while the arm works e-stops it before the button is released (only a supplement:
 it needs the button held, the network and the ASR; the page's e-stop button and the hardware e-stop are the
 e-stops). Replies are
-spoken through DDC_AUDIO_OUT (page toggle, on by default); the mic hears silence while we speak. With
+spoken through DDC_AUDIO_OUT (page toggle, on by default) segment by segment (``on_speech_chunk``), each streamed to
+the speaker as it is synthesised; a new utterance or the e-stop drops the segments not yet started. The mic hears
+silence while we speak. With
 ALLDAYREC_UPLOAD_URL and ALLDAYREC_UPLOAD_TOKEN set, the mic stays on and everything it hears (push-to-talk
 included, with ~0.3 s before the press) goes up to alldayrec as device DDC-S100P.
 """
@@ -54,14 +56,13 @@ BANNERS = {"sim": ("仿真 · MBA", "sim"), "ros-readonly": ("真机 · S100P ·
 
 
 class Console:
-    def __init__(self, build, speak=None):
-        """``build()`` -> Agent, called inside the worker thread; ``speak(text)`` voices replies (None: no TTS)."""
+    def __init__(self, build, tts: bool = False):
+        """``build()`` -> Agent, called inside the worker thread; ``tts``: voice replies (voice.Speaker)."""
         self._build = build
-        self.speak = speak
-        self.tts = speak is not None  # page toggle
-        self.speaking = False
-        self._voice: threading.Thread | None = None  # the preface being spoken
         self.mic = voice.Mic()
+        self.speaker = voice.Speaker(self._speaking) if tts else None
+        self.tts = tts  # page toggle
+        self.speaking = False
         self.ptt: voice.PushToTalk | None = None  # the press in progress
         self._ptt_lock = threading.Lock()
         self.inbox: queue.Queue[str] = queue.Queue()
@@ -196,6 +197,8 @@ class Console:
                 self.busy = False
                 continue
             self._watched()  # resubscribe before the agent looks
+            if self.speaker:
+                self.speaker.clear()  # a new utterance: the last one's unspoken segments are stale
             self.emit("user", text=text)
             t0 = time.monotonic()
             try:
@@ -208,32 +211,28 @@ class Console:
                 self.emit("summary", text=agent.summary["text"])
             self.busy = False
             self._grab(force=True)
-            if self._voice:
-                self._voice.join()  # the preface first: the two never overlap
-                self._voice = None
-            if self.tts and self.speak:
-                self._spoken(reply)
+            self.on_speech_chunk(reply)  # after the preface, never over it: one queue
 
-    def _spoken(self, text: str) -> None:
-        self.speaking = True
-        self.mic.muted.set()
-        try:
-            self.speak(text)
-        finally:
-            self.mic.muted.clear()
-            self.speaking = False
+    def on_speech_chunk(self, text: str) -> None:
+        """Queue one segment to be spoken (in order, never overlapping); text only while the page toggle is off."""
+        if self.tts and self.speaker:
+            self.speaker.say(text)
+
+    def _speaking(self, busy: bool) -> None:
+        self.speaking = busy
+        self.mic.muted.set() if busy else self.mic.muted.clear()
 
     def _preface(self, text: str) -> None:
         """The agent's line before its first tool: shown as the robot's, spoken in the background so the tools start at once."""
         self.emit("preface", text=text)
-        if self.tts and self.speak:
-            self._voice = threading.Thread(target=self._spoken, args=(text,), daemon=True)
-            self._voice.start()
+        self.on_speech_chunk(text)
 
     # -- called from HTTP threads ------------------------------------------------------------------
     def estop(self) -> None:
         if self.agent is not None:
             self.agent.m.stop()
+            if self.speaker:
+                self.speaker.clear()
             self.emit("estop")
 
     def resume(self) -> bool:
@@ -327,7 +326,7 @@ class Console:
         return {"ready": True, "readonly": bool(getattr(a, "readonly", False)), "busy": self.busy, "halted": bool(a.skills.arm.halted),
                 "arm_status": a.skills.arm.status()["arm_status"], "holding": w.held is not None, "objects": objects, "version": w.version,
                 "cameras_paused": self._paused, "global_cam": getattr(a.skills.overhead, "name", "overhead"),
-                "tts": self.tts if self.speak else None, "speaking": self.speaking, "listening": ptt.partial if (ptt := self.ptt) else None}
+                "tts": self.tts if self.speaker else None, "speaking": self.speaking, "listening": ptt.partial if (ptt := self.ptt) else None}
 
     def events_after(self, after: int) -> list[dict]:
         with self._lock:
@@ -577,7 +576,7 @@ def main(argv=None) -> int:
 
         return build_agent(open_rig(args.backend, scene=args.scene, seed=args.seed, table=args.table, confirm_motion=args.i_am_at_estop), args.perception, runlog=RunLog.create())
 
-    console = Console(build, speak=voice.speak)
+    console = Console(build, tts=True)
     if platform.system() == "Linux" and not os.environ.get("DDC_AUDIO_IN"):
         log.warning("DDC_AUDIO_IN unset: arecord records from the default card (card 0), not the USB card; set e.g. plughw:1,0 (`arecord -l`)")
     log.info("voice: capture %s, playback %s", " ".join(voice.record_command()), os.environ.get("DDC_AUDIO_OUT") or "default device")

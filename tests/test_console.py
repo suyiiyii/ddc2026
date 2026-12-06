@@ -50,8 +50,8 @@ class FakeAgent:
         return ""
 
 
-def serve(token=None, build=FakeAgent, backend="sim"):
-    console = Console(build)
+def serve(token=None, build=FakeAgent, backend="sim", tts=False):
+    console = Console(build, tts=tts)
     threading.Thread(target=console.run, daemon=True).start()
     console.ready.wait(5)
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(console, token, backend))
@@ -302,7 +302,8 @@ def fake_voice(monkeypatch, words):
 def test_push_to_talk_goes_to_the_agent_and_the_reply_is_spoken(monkeypatch):
     asr = fake_voice(monkeypatch, "桌上有什么")
     spoken = []
-    console = Console(FakeAgent, speak=spoken.append)
+    fake_tts(monkeypatch, lambda text: spoken.append(text))
+    console = Console(FakeAgent, tts=True)
     threading.Thread(target=console.run, daemon=True).start()
     console.ready.wait(5)
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(console, None))
@@ -381,6 +382,14 @@ def test_no_press_while_speaking(monkeypatch):
         assert "正在播报" in json.load(e)["error"]
 
 
+def fake_tts(monkeypatch, on_play):
+    """voice.synthesize yields the text's bytes; voice.play calls ``on_play(text)``."""
+    from ddc import voice
+
+    monkeypatch.setattr(voice, "synthesize", lambda text: iter([text.encode()]))
+    monkeypatch.setattr(voice, "play", lambda pieces: on_play(b"".join(pieces).decode()))
+
+
 def test_preface_is_spoken_at_once_and_the_reply_after_it(monkeypatch):
     log, go = [], threading.Event()
 
@@ -396,20 +405,49 @@ def test_preface_is_spoken_at_once_and_the_reply_after_it(monkeypatch):
             go.wait(5)  # slow TTS: must not hold the arm
         log.append((f"end {text}", time.monotonic()))
 
-    console = Console(PrefaceAgent, speak=speak)
+    fake_tts(monkeypatch, speak)
+    console = Console(PrefaceAgent, tts=True)
     threading.Thread(target=console.run, daemon=True).start()
     console.ready.wait(5)
     console.inbox.put("把红色胶带拿给我")
     assert wait_for(lambda: any(e[0] == "tool" for e in log))
+    assert wait_for(lambda: any(e["kind"] == "reply" for e in console.events))  # the agent is not held by the voice
     time.sleep(0.2)
     assert not any(e[0].startswith("start 给你") for e in log)  # the reply waits for the preface
     go.set()
     assert wait_for(lambda: any(e[0] == "end 给你了。" for e in log))
     steps = [e[0] for e in log]
-    assert steps == ["start 好的，我把红胶带拿给你。", "tool", "end 好的，我把红胶带拿给你。", "start 给你了。", "end 给你了。"]
+    assert [e for e in steps if e != "tool"] == ["start 好的，我把红胶带拿给你。", "end 好的，我把红胶带拿给你。", "start 给你了。", "end 给你了。"]
+    assert steps.index("tool") < steps.index("end 好的，我把红胶带拿给你。")  # the tool did not wait for the voice
     assert all(e[2] for e in log if e[0].startswith("start"))  # mic muted while either plays
     assert [e["kind"] for e in console.events if e["kind"] in ("preface", "reply")] == ["preface", "reply"]
     console.tts, log[:] = False, []
     console.inbox.put("再来")
     assert wait_for(lambda: sum(e["kind"] == "preface" for e in console.events) == 2 and sum(e["kind"] == "reply" for e in console.events) == 2)
     assert [e[0] for e in log] == ["tool"]  # toggle off: text only
+
+
+def test_a_new_utterance_or_the_estop_drops_unspoken_segments(monkeypatch):
+    played, go = [], threading.Event()
+
+    def play(text):
+        played.append(text)
+        if text == "一":
+            go.wait(5)
+
+    fake_tts(monkeypatch, play)
+    console, base = serve(tts=True)
+    for t in ("一", "二", "三"):
+        console.on_speech_chunk(t)
+    assert wait_for(lambda: played == ["一"] and console.speaking and console.mic.muted.is_set())
+    req(base + "/api/estop", {})
+    console.on_speech_chunk("四")
+    go.set()
+    assert wait_for(lambda: played == ["一", "四"] and not console.speaking and not console.mic.muted.is_set())
+    go.clear()
+    console.on_speech_chunk("一")
+    console.on_speech_chunk("五")
+    assert wait_for(lambda: played[-1] == "一")
+    req(base + "/api/say", {"text": "再来"})  # a new utterance: 五 is stale; its reply is spoken
+    go.set()
+    assert wait_for(lambda: played == ["一", "四", "一", "收到：再来"])
