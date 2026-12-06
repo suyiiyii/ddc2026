@@ -613,8 +613,11 @@ class Agent:
         for attempt in range(1, 4):  # the planner's candidates, best first; a miss looks again and moves on
             self._close_up(seen)
             plan = self._grasp_plan(seen, n=3 + len(tried))
+            fresh = [] if isinstance(plan, planning.Failure) else [
+                c for c in plan if all(np.linalg.norm(c.point[:2] - q.point[:2]) > 0.01 for q in tried)]  # a miss: elsewhere
+            # after a miss the grasp network's grips first (planning.plan_grasp lists them only as retries)
             cand = plan if isinstance(plan, planning.Failure) else next(
-                (c for c in plan if all(np.linalg.norm(c.point[:2] - q.point[:2]) > 0.01 for q in tried)), None)  # a miss: elsewhere
+                (c for c in fresh if c.source == "net" and tried), None) or next(iter(fresh), None)
             if not isinstance(cand, planning.GraspCandidate):
                 self._record("pick", target, False, loc.position)
                 return {**self._why(cand), **({"attempts": attempt - 1} if attempt > 1 else {})} if cand else {

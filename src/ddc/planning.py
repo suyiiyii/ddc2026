@@ -95,6 +95,7 @@ class GraspCandidate:
     score: float  # lower is better
     approach: Approach | None = None
     open_w: float | None = None  # how wide the gripper opens before closing on it (m): the widest its landing spots have room for
+    source: str = "geometry"  # or "net": a grasp-network seed (grasp_net)
 
 
 # -- points of objects ------------------------------------------------------------------------
@@ -205,7 +206,7 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
     """Up to ``n`` feasible grip candidates for the object made of ``pts`` (base frame, N x 3), best first;
     ``others``: id -> points of every other object (obstacles for the fingers, may lie on top).
     ``source``: (pts, others) -> a hint (``grasp_net.Hint``: extra seeds, keep the grid or not, final
-    score) or None; default ``candidate_source`` (the grasp network if DDC_GRASP_NET is set), ``False`` = geometry only."""
+    score, order) or None; default ``candidate_source`` (the grasp network's grips as retries), ``False`` = geometry only."""
     if (k := covered_by(pts, others)) is not None:
         return Failure("covered", {"by": k})
     hint = None
@@ -231,10 +232,10 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
     g = np.vstack([g, centroid]) if np.linalg.norm(P[:, :2] - centroid, axis=1).min() < 0.004 else g
     cands, min_width = [], np.inf
     died = {"covered": {}, "crowded": {}, "too_flat": {}}  # why grips that fit the fingers were dropped: reason -> {who: count}
-    groups = [(yaw, g, False) for yaw in YAWS] if hint is None or hint.grid else []
-    groups += [(yaw, centroid[None], True) for yaw in YAWS] if _in_hole(P[:, :2], centroid) else []  # across the whole ring
-    groups += [(yaw, np.array([xy]), False) for xy, yaw in (hint.seeds if hint else [])]  # network grips go through the same checks
-    for yaw, cs, across in groups:
+    groups = [(yaw, g, False, "geometry") for yaw in YAWS] if hint is None or hint.grid else []
+    groups += [(yaw, centroid[None], True, "geometry") for yaw in YAWS] if _in_hole(P[:, :2], centroid) else []  # across the whole ring
+    groups += [(yaw, np.array([xy]), False, "net") for xy, yaw in (hint.seeds if hint else [])]  # network grips go through the same checks
+    for yaw, cs, across, src in groups:
         a, b = np.array([np.cos(yaw), np.sin(yaw)]), np.array([-np.sin(yaw), np.cos(yaw)])
         t, n_ = P[:, :2] @ a, P[:, :2] @ b
         to, no = O[:, :2] @ a, O[:, :2] @ b
@@ -290,7 +291,7 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
             score = np.linalg.norm(p - centroid) / 0.02 + width / MAX_GRASP_WIDTH - min(top, 0.03) / 0.03  # near the centroid, narrow, tall
             if hint is not None:
                 score = hint.score(p, yaw, score)
-            cands.append(GraspCandidate(np.array([p[0], p[1], top]), float(width), float(yaw), float(score), open_w=float(open_w)))
+            cands.append(GraspCandidate(np.array([p[0], p[1], top]), float(width), float(yaw), float(score), open_w=float(open_w), source=src))
     if not cands:
         n = {r: sum(d.values()) for r, d in died.items()}
         if n["covered"] and not n["too_flat"] + n["crowded"]:  # every grip the fingers fit has something lying on it
@@ -302,6 +303,8 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
         who = {k: v for k, v in {**died["covered"], **died["crowded"]}.items() if k}
         return Failure("crowded", {"by": max(who, key=who.get) if who else "旁边的东西"})
     cands.sort(key=lambda c: c.score)
+    if hint is not None:
+        cands = hint.order(cands)
     out, fails, checked = [], [], 0
     for c in cands:
         if len(out) >= n or checked >= MAX_CHECKS:
@@ -407,4 +410,4 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
 
 from . import grasp_net  # noqa: E402
 
-candidate_source = grasp_net.candidate_source  # None (geometry only) unless DDC_GRASP_NET names a grasp network
+candidate_source = grasp_net.candidate_source  # geometry's best first, the grasp network's grips as retries; DDC_GRASP_NET=off: geometry only

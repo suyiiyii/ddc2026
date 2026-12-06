@@ -134,6 +134,70 @@ class _PixelView:
         return np.array([u, v], float)
 
 
+def look(rig, T):
+    """Overhead frame with the arm parked, ground-truth masks: base-frame points per object name."""
+    frame, masks, names = rig.cameras["overhead"].read_segmented(names=True)
+    wm, segs, kept = WorldModel(), [], []
+    for m_, n_ in zip(masks, names):
+        if (s := segment_of(frame, T, m_, name=n_, with_crop=False)) is not None:
+            segs.append(s)
+            kept.append(n_)
+    ids = wm.observe(segs, "gt", frame=frame)
+    return frame, {n_: track_points(wm.get(k), frame, T, wm.frame_seq) for n_, k in zip(kept, ids)}
+
+
+def retry_trial(rig, sk, T, name, var, nets) -> dict:
+    """``Agent.pick``'s loop: up to 3 attempts, each planning n = 3 + tried and taking the first candidate more
+    than 1 cm from every tried one; after a miss park, look again, plan again. Lifted >= 3 cm (true pose) = done."""
+    w = rig.world
+    tried, plan_s, rec = [], 0.0, dict(target=name, variant=var, irregular=any(k in name for k in IRREGULAR), tape="tape" in name)
+    s_start = w.time
+    for attempt in range(1, 4):
+        if attempt > 1:
+            sk.go_pose("park")
+        frame, pts = look(rig, T)
+        if name not in pts:
+            rec["stop"] = "gone"
+            break
+        P, others = pts[name], {k: v for k, v in pts.items() if k != name}
+        t0 = time.perf_counter()
+        if var == "geom":
+            src = False
+        else:
+            view_kind, mk, use = var.split("-")
+            if view_kind == "top":
+                allP, allC = gn.frame_points(frame, T)
+                v = gn.topdown(allP, allC, P[:, :2].mean(0), gn.view_size(P), obj_pts=P)
+            else:
+                v = gn.topdown(np.concatenate([P, *others.values()]), None, P[:, :2].mean(0), gn.view_size(P), obj_pts=P)
+            h = gn.hint(nets[mk], v, use)
+            src = lambda *_: h  # noqa: E731
+        plan = plan_grasp(P, others, sk.feas, 3 + len(tried), source=src)
+        plan_s += time.perf_counter() - t0
+        if isinstance(plan, Failure):
+            cand = plan
+        else:  # as Agent.pick: an untried one; after a miss the network's first if any
+            fresh = [c for c in plan if all(np.linalg.norm(c.point[:2] - q.point[:2]) > 0.01 for q in tried)]
+            cand = next((c for c in fresh if c.source == "net" and tried), None) or next(iter(fresh), None)
+        if not hasattr(cand, "point"):
+            rec["stop"] = getattr(cand, "reason", "no_untried")
+            break
+        tried.append(cand)
+        z0 = w.object_pose(name)[2, 3]
+        held = sk.grasp(cand.point, cand.width, cand.yaw)
+        if w.object_pose(name)[2, 3] - z0 >= LIFT_M:
+            rec.update(success_at=attempt)
+            break
+        if held:  # took something else: put it back, as the agent does
+            sk.release_at(cand.point)
+        elif sk.holding:
+            rec["stop"] = "held_not_lifted"
+            break
+    rec.setdefault("success_at", None)
+    rec.update(tried=[c.source for c in tried], plan_s=round(plan_s, 3), sim_s=round(w.time - s_start, 1))
+    return rec
+
+
 def summary(paths) -> None:
     """Markdown table per variant: success overall / irregular objects / the rest, planning time."""
     recs = [json.loads(line) for p in paths for line in open(p)]
@@ -166,6 +230,8 @@ def main(argv=None):
     ap.add_argument("--targets", nargs="+")
     ap.add_argument("--out")
     ap.add_argument("--list", action="store_true", help="print the targets (not covered) and stop")
+    ap.add_argument("--retry", action="store_true", help="the agent's pick loop: up to 3 attempts, looking again after a miss "
+                    "(variants: geom, pts-jd-USE, top-jd-USE)")
     a = ap.parse_args(argv)
     variants = a.variants or ["geom"] + [f"{v}-{m}-net" for v in ("top", "wrist", "crop") for m in MODELS]
     nets = {k: gn.GraspNet(gn.MODELS / f) for k, f in MODELS.items() if any(f"-{k}-" in v for v in variants)}
@@ -199,6 +265,18 @@ def main(argv=None):
     print(f"{a.scene} seed={a.seed} rot={a.rot}: targets {targets}", file=sys.stderr, flush=True)
     if a.list:
         print(" ".join(targets))
+        return rig.close()
+    if a.retry:
+        with open(a.out, "a") as out:
+            for name in targets:
+                for var in variants:
+                    snap.restore(sk)
+                    rig.cameras["overhead"]._rng = np.random.default_rng(0)  # the same depth noise for every variant's first look
+                    rec = retry_trial(rig, sk, T, name, var, nets)
+                    rec.update(scene=a.scene, seed=a.seed, rot=a.rot)
+                    out.write(json.dumps(rec) + "\n")
+                    out.flush()
+                    print(name, var, rec["success_at"], rec["tried"], file=sys.stderr, flush=True)
         return rig.close()
     with open(a.out, "a") as out:
         for name in targets:

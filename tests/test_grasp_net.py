@@ -131,7 +131,7 @@ def test_rescore_picks_the_networks_yaw_near_the_middle_only(feas):
     assert abs(net[0].point[1]) < 0.012, net[0].point
 
 
-def test_source_failure_and_missing_model_fall_back_to_geometry(feas, monkeypatch):
+def test_source_failure_and_missing_model_fall_back_to_geometry(feas, monkeypatch, tmp_path):
     pts = bar(0.30, 0.0, 0.02, 0.06)
 
     def boom(*_):
@@ -139,26 +139,38 @@ def test_source_failure_and_missing_model_fall_back_to_geometry(feas, monkeypatc
 
     geo = plan_grasp(pts, {}, feas, 1, source=False)
     assert isinstance(plan_grasp(pts, {}, feas, 1, source=boom), list)
-    for env in ("off", None):  # unset is off too: the network did not beat geometry (grasp_net docstring)
+    for env in ("off", str(tmp_path / "missing.onnx")):
         monkeypatch.setattr(gn, "_net", None)
         monkeypatch.setattr(gn, "_failed", False)
-        if env:
-            monkeypatch.setenv("DDC_GRASP_NET", env)
-        else:
-            monkeypatch.delenv("DDC_GRASP_NET", raising=False)
+        monkeypatch.setenv("DDC_GRASP_NET", env)
         assert gn.candidate_source(pts, {}) is None
     same = plan_grasp(pts, {}, feas, 1)
     np.testing.assert_allclose(same[0].point, geo[0].point)
 
 
+def test_fallback_keeps_geometrys_first_grip_and_lists_the_networks_next(feas):
+    """Fallback: the first candidate is geometry's best (tapes and boxes unchanged on the first try); the
+    network's seeds follow, for Agent.pick to try after a miss; the other geometric ones last."""
+    pts = bar(0.30, 0.0, 0.02, 0.08)
+    geo = plan_grasp(pts, {}, feas, 3, source=False)
+    q = np.ones((gn.N, gn.N), np.float32)
+    h = _fake_hint([(np.array([0.30, 0.03]), 0.0), (np.array([0.30, -0.03]), 0.0)], grid=True, quality=q)
+    h.first = 1
+    plan = plan_grasp(pts, {}, feas, 4, source=lambda *_: h)
+    assert [c.source for c in plan] == ["geometry", "net", "net", "geometry"]
+    np.testing.assert_allclose(plan[0].point, geo[0].point)
+    assert plan[0].yaw == geo[0].yaw and abs(abs(plan[1].point[1]) - 0.03) < 0.006
+
+
 @pytest.mark.skipif(not HAVE_MODEL, reason="models/ has no grasp net (scripts/fetch_grasp_net_onnx.sh)")
-def test_opt_in_source_runs_the_model(feas, monkeypatch):
-    monkeypatch.setenv("DDC_GRASP_NET", gn.DEFAULT_MODEL)
+def test_default_source_is_the_networks_fallback(feas, monkeypatch):
+    monkeypatch.delenv("DDC_GRASP_NET", raising=False)
     monkeypatch.setattr(gn, "_net", None)
     monkeypatch.setattr(gn, "_failed", False)
     pts = bar(0.30, 0.0, 0.02, 0.08)
     h = gn.candidate_source(pts, {"B": bar(0.30, 0.08, 0.03, 0.03, z=0.04)})
-    assert isinstance(h, gn.Hint) and h.view.maps[0].shape == (gn.N, gn.N)
-    assert h.grid and not h.seeds  # re-ranks geometry's own candidates
-    plan = plan_grasp(pts, {}, feas, 2)
-    assert isinstance(plan, list) and np.linalg.norm(plan[0].point[:2] - (0.30, 0.0)) <= gn.NEAR_MIDDLE_M + 0.005  # the model's choice, near the middle
+    assert isinstance(h, gn.Hint) and h.view.maps[0].shape == (gn.N, gn.N) and h.first == 1 and h.seeds
+    geo = plan_grasp(pts, {}, feas, 1, source=False)
+    plan = plan_grasp(pts, {}, feas, 3)
+    np.testing.assert_allclose(plan[0].point, geo[0].point)
+    assert plan[0].source == "geometry" and "net" in [c.source for c in plan]
