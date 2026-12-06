@@ -389,3 +389,91 @@ def test_sim_keeps_its_own_drawer_tools(make_agent, fake):
     sim = make_agent(Script())  # no drawer box, no lend: never the teammate's flow
     assert sim.run_tool("open_drawer", {"drawer": "右上"})["error"] == "未启用抽屉模式"
     assert sim.run_tool("drawer_lookup", {"query": ""})["error"] == "未启用抽屉模式"
+
+
+# -- tidy_desk, 工作区, thin grips (12-07) -----------------------------------------------------------
+
+TIDY_1207 = Path(__file__).parent / "data/xsl-tidy-result-1207.json"  # read-only copy of his tidy_result.json, 12-07 02:06 (grid, 8 moves)
+
+
+def test_tidy_command_and_timeout(fake, tmp_path):
+    sh = str(tmp_path / "grasp_anything/task.sh")
+    assert teammate.tidy_cmd() == [sh, "tidy", "--layout", "line", "--max-items", "4"]
+    assert teammate.tidy_cmd("grid", "20") == [sh, "tidy", "--layout", "grid", "--max-items", "8"]
+    assert teammate.tidy_cmd(None, 0)[-1] == "4" and teammate.tidy_cmd("line", -3)[-1] == "1"
+    for bad in ("--skip-scan", "circle"):
+        with pytest.raises(ValueError):
+            teammate.tidy_cmd(bad)
+    assert teammate.tidy_timeout(4) == 240 and teammate.tidy_timeout(None) == 240 and teammate.tidy_timeout(99) == 420
+
+
+def test_tidy_verdict_with_partial_failures(tmp_path):
+    p, since = tmp_path / "t.json", time.time() - 1
+    p.write_text(TIDY_1207.read_text())
+    r = teammate.tidy_result(0, since, p)
+    assert r["ok"] and r["summary"] == "整理桌面：挪成功 7 / 8 件，用时 106 秒（grid 版式）"
+    assert r["failed"] == [{"label": "crayon", "error": json.loads(TIDY_1207.read_text())["results"][6]["error"]}]
+    assert "TORQUE_SPIKE" in r["failed"][0]["error"] and r["items"].count("tape") == 3 and len(r["items"]) == 8
+    assert r["grip_unconfirmed"] == ["tape", "tape", "crayon"]  # contacted=false: maybe nothing was picked
+    assert "没有写出" in teammate.tidy_result(0, time.time() + 5, p)["error"]  # an older run's file
+    assert "超过 240 秒" in teammate.tidy_result(None, since, p, timeout=240)["error"]
+    assert "退出码 2" in teammate.tidy_result(2, since, p)["error"]
+    d = json.loads(TIDY_1207.read_text())
+    p.write_text(json.dumps({**d, "results": [{**x, "ok": False, "error": "e"} for x in d["results"]]}))
+    r = teammate.tidy_result(0, since, p)
+    assert not r["ok"] and len(r["failed"]) == 8 and "一件都没" in r["error"]
+    p.write_text(json.dumps({**d, "action": "plan"}))  # a plan-tidy preview is not a tidy
+    assert not teammate.tidy_result(0, since, p)["ok"]
+    p.write_text(json.dumps({**d, "planned_moves": [], "results": []}))
+    assert teammate.tidy_result(0, since, p)["ok"]
+
+
+def test_estop_kills_tidy(fake):
+    fake(sleep=30)
+    arm, state, ros = make()
+    threading.Timer(0.3, arm.stop).start()
+    t0 = time.monotonic()
+    assert arm.lend(teammate.tidy_cmd(), 60, settle=0.01) != 0
+    assert time.monotonic() - t0 < 5 and arm.halted and ros.calls[-1] == ("/emergency_stop", None)
+
+
+def test_agent_tidy_desk_uses_its_own_timeout(make_agent, fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(teammate, "TIDY_JSON", tmp_path / "tidy.json")
+    agent = make_agent(Script())
+    calls = []
+
+    def lend(cmd, timeout, on_line=None):
+        calls.append((cmd, timeout))
+        (tmp_path / "tidy.json").write_text(TIDY_1207.read_text())
+        return 0
+
+    agent.skills.arm.lend = lend
+    agent._perceive = lambda why, **k: None
+    try:
+        assert "tidy_desk" in names(agent) and "整理桌面" in agent._prompt()[0] and "工作区" in agent._prompt()[0]
+        r = agent.run_tool("tidy_desk", {})
+        assert r["ok"] and calls == [([str(tmp_path / "grasp_anything/task.sh"), "tidy", "--layout", "line", "--max-items", "4"], 240.0)]
+        agent.run_tool("tidy_desk", {"layout": "work_zone", "max_items": 6})
+        assert calls[-1][0][3] == "work_zone" and calls[-1][1] == 60 + 45 * 6
+        agent.skills.arm.lend = lambda cmd, timeout, on_line=None: None  # timed out
+        assert "超过 240 秒" in agent.run_tool("tidy_desk", {})["error"]
+    finally:
+        del agent.skills.arm.lend
+        agent.__dict__.pop("_perceive", None)
+
+
+def test_work_zone_and_a_thin_grip(fake, tmp_path):
+    """His 手机 into 工作区 (12-07 02:0x plan.json): the gripper closed at 3.8 mm, which the old 3 mm floor passed only just."""
+    assert teammate.pick_cmd("手机", "工作区")[-1] == "工作区"
+    p, since = tmp_path / "plan.json", time.time() - 1
+    phone = {"action": "pick-place", "query": "手机", "destination_box": {"mode": "work_zone_7cm", "label": "工作区"},
+             "execution": {"gripper_close": {"actual_m": 0.0038, "contacted": True}, "total_time_s": 22.36}}
+    p.write_text(json.dumps(phone))
+    r = teammate.pick_result(0, since, p)
+    assert r["ok"] and r["summary"] == "已把手机放进工作区，用时 22 秒"
+    phone["execution"]["gripper_close"]["actual_m"] = 0.0025
+    p.write_text(json.dumps(phone))
+    assert teammate.pick_result(0, since, p)["ok"] and teammate.MIN_GRIP_M == 0.002
+    phone["execution"]["gripper_close"]["actual_m"] = 0.0015
+    p.write_text(json.dumps(phone))
+    assert "没夹住" in teammate.pick_result(0, since, p)["error"]

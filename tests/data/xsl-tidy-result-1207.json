@@ -1,0 +1,352 @@
+{
+  "action": "tidy",
+  "layout": "grid",
+  "align": "x",
+  "table_z_m": -0.0031,
+  "objects_detected": [
+    {
+      "id": 1,
+      "label": "crayon",
+      "source": "yoloe",
+      "center_3d_m": [
+        0.1889,
+        0.0583,
+        0.0081
+      ],
+      "size_cm": [
+        1.1,
+        8.4
+      ],
+      "height_cm": 1.1,
+      "yaw_deg": 8.3
+    },
+    {
+      "id": 2,
+      "label": "crayon",
+      "source": "yoloe",
+      "center_3d_m": [
+        0.383,
+        -0.0508,
+        0.0084
+      ],
+      "size_cm": [
+        1.2,
+        8.2
+      ],
+      "height_cm": 1.2,
+      "yaw_deg": -82.8
+    },
+    {
+      "id": 3,
+      "label": "object",
+      "source": "depth_cluster",
+      "center_3d_m": [
+        0.1966,
+        -0.1254,
+        0.0454
+      ],
+      "size_cm": [
+        2.9,
+        7.7
+      ],
+      "height_cm": 4.9,
+      "yaw_deg": -75.6
+    },
+    {
+      "id": 4,
+      "label": "envelope",
+      "source": "yoloe",
+      "center_3d_m": [
+        0.2266,
+        -0.1028,
+        0.015
+      ],
+      "size_cm": [
+        4.3,
+        7.3
+      ],
+      "height_cm": 1.8,
+      "yaw_deg": -69.4
+    },
+    {
+      "id": 5,
+      "label": "object",
+      "source": "depth_cluster",
+      "center_3d_m": [
+        0.4053,
+        -0.1537,
+        0.0208
+      ],
+      "size_cm": [
+        1.5,
+        6.0
+      ],
+      "height_cm": 2.4,
+      "yaw_deg": 79.0
+    },
+    {
+      "id": 6,
+      "label": "tape",
+      "source": "yoloe",
+      "center_3d_m": [
+        0.3451,
+        0.0664,
+        0.0141
+      ],
+      "size_cm": [
+        5.3,
+        5.5
+      ],
+      "height_cm": 1.7,
+      "yaw_deg": 5.9
+    },
+    {
+      "id": 7,
+      "label": "tape",
+      "source": "yoloe",
+      "center_3d_m": [
+        0.3123,
+        -0.1306,
+        0.0236
+      ],
+      "size_cm": [
+        4.4,
+        4.7
+      ],
+      "height_cm": 2.7,
+      "yaw_deg": -62.9
+    },
+    {
+      "id": 8,
+      "label": "tape",
+      "source": "yoloe",
+      "center_3d_m": [
+        0.2343,
+        0.1444,
+        0.0232
+      ],
+      "size_cm": [
+        4.2,
+        4.5
+      ],
+      "height_cm": 2.6,
+      "yaw_deg": -68.2
+    }
+  ],
+  "planned_moves": [
+    {
+      "obj_id": 3,
+      "label": "object",
+      "from_xy_m": [
+        0.1966,
+        -0.1254
+      ],
+      "to_xy_m": [
+        0.21,
+        -0.0337
+      ],
+      "is_staging": false
+    },
+    {
+      "obj_id": 4,
+      "label": "envelope",
+      "from_xy_m": [
+        0.2266,
+        -0.1028
+      ],
+      "to_xy_m": [
+        0.21,
+        -0.108
+      ],
+      "is_staging": false
+    },
+    {
+      "obj_id": 5,
+      "label": "object",
+      "from_xy_m": [
+        0.4053,
+        -0.1537
+      ],
+      "to_xy_m": [
+        0.31,
+        0.1205
+      ],
+      "is_staging": false
+    },
+    {
+      "obj_id": 6,
+      "label": "tape",
+      "from_xy_m": [
+        0.3451,
+        0.0664
+      ],
+      "to_xy_m": [
+        0.31,
+        0.0411
+      ],
+      "is_staging": false
+    },
+    {
+      "obj_id": 7,
+      "label": "tape",
+      "from_xy_m": [
+        0.3123,
+        -0.1306
+      ],
+      "to_xy_m": [
+        0.31,
+        -0.0414
+      ],
+      "is_staging": false
+    },
+    {
+      "obj_id": 8,
+      "label": "tape",
+      "from_xy_m": [
+        0.2343,
+        0.1444
+      ],
+      "to_xy_m": [
+        0.31,
+        -0.1185
+      ],
+      "is_staging": false
+    },
+    {
+      "obj_id": 1,
+      "label": "crayon",
+      "from_xy_m": [
+        0.1889,
+        0.0583
+      ],
+      "to_xy_m": [
+        0.21,
+        0.1103
+      ],
+      "is_staging": false
+    },
+    {
+      "obj_id": 2,
+      "label": "crayon",
+      "from_xy_m": [
+        0.383,
+        -0.0508
+      ],
+      "to_xy_m": [
+        0.21,
+        0.0383
+      ],
+      "is_staging": false
+    }
+  ],
+  "plan_image": "/run/ddc-tidy-desk/tidy_plan.jpg",
+  "results": [
+    {
+      "move": 1,
+      "obj_id": 3,
+      "label": "object",
+      "ok": true,
+      "grip_close": {
+        "start_m": 0.0773,
+        "target_m": 0.0,
+        "actual_m": 0.0577,
+        "contacted": true,
+        "force_n": 0.8,
+        "elapsed_s": 0.68
+      }
+    },
+    {
+      "move": 2,
+      "obj_id": 4,
+      "label": "envelope",
+      "ok": true,
+      "grip_close": {
+        "start_m": 0.0758,
+        "target_m": 0.0,
+        "actual_m": 0.0505,
+        "contacted": true,
+        "force_n": 0.8,
+        "elapsed_s": 0.77
+      }
+    },
+    {
+      "move": 3,
+      "obj_id": 5,
+      "label": "object",
+      "ok": true,
+      "grip_close": {
+        "start_m": 0.0943,
+        "target_m": 0.0,
+        "actual_m": 0.0634,
+        "contacted": true,
+        "force_n": 0.8,
+        "elapsed_s": 0.84
+      }
+    },
+    {
+      "move": 4,
+      "obj_id": 6,
+      "label": "tape",
+      "ok": true,
+      "grip_close": {
+        "start_m": 0.0781,
+        "target_m": 0.0,
+        "actual_m": 0.0142,
+        "contacted": false,
+        "force_n": 0.8,
+        "elapsed_s": 1.04
+      }
+    },
+    {
+      "move": 5,
+      "obj_id": 7,
+      "label": "tape",
+      "ok": true,
+      "grip_close": {
+        "start_m": 0.0849,
+        "target_m": 0.0,
+        "actual_m": 0.0547,
+        "contacted": true,
+        "force_n": 0.8,
+        "elapsed_s": 0.85
+      }
+    },
+    {
+      "move": 6,
+      "obj_id": 8,
+      "label": "tape",
+      "ok": true,
+      "grip_close": {
+        "start_m": 0.0834,
+        "target_m": 0.0,
+        "actual_m": 0.0045,
+        "contacted": false,
+        "force_n": 0.8,
+        "elapsed_s": 1.08
+      }
+    },
+    {
+      "move": 7,
+      "obj_id": 1,
+      "label": "crayon",
+      "ok": false,
+      "error": "Overload detected during execution (TORQUE_SPIKE(joint3 dT=11.96Nm > 10.5Nm, T=-8.01Nm)); safely retracted."
+    },
+    {
+      "move": 8,
+      "obj_id": 2,
+      "label": "crayon",
+      "ok": true,
+      "grip_close": {
+        "start_m": 0.0625,
+        "target_m": 0.0,
+        "actual_m": 0.0037,
+        "contacted": false,
+        "force_n": 0.8,
+        "elapsed_s": 0.8
+      }
+    }
+  ],
+  "after_image": "/run/ddc-tidy-desk/tidy_after.jpg",
+  "total_time_s": 105.72
+}

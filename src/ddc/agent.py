@@ -175,7 +175,7 @@ DRAWER_TOOLS = [
     ("close_drawer", "重放当前抽屉的关合示教。手里拿着东西时先递出去。完成轨迹不等于传感器确认位置。", {"drawer": "当前抽屉编号，如 r1c2"}),
 ]
 DRAWER_TOOL_NAMES = frozenset({"pick", "place", "recall"})
-TEAMMATE_TOOLS = frozenset({"pick_into_box", "put_into_drawer"})  # teammate.tools(), real arm only
+TEAMMATE_TOOLS = frozenset({"pick_into_box", "put_into_drawer", "tidy_desk"})  # teammate.tools(), real arm only
 # On the real arm these names run the teammate's drawer flow / read his memory (teammate.tools()), not our replay
 TEAMMATE_DRAWER = frozenset({"open_drawer", "close_drawer", "drawer_lookup"})
 # Read-only backend (the teammate's stack drives the arm): look, never move.
@@ -1685,7 +1685,12 @@ class Agent:
     def _t_put_into_drawer(self, object: str, drawer: str) -> dict:
         return self._lend("put_into_drawer", teammate.put_cmd(object, drawer), teammate.put_result, object, drawer)
 
-    def _lend(self, name: str, cmd: list[str], judge, obj: str, where: str) -> dict:
+    def _t_tidy_desk(self, layout: str = "line", max_items=4) -> dict:
+        t = teammate.tidy_timeout(max_items)
+        return self._lend("tidy_desk", teammate.tidy_cmd(layout, max_items), lambda code, since: teammate.tidy_result(code, since, timeout=t),
+                          "桌面", layout or "line", timeout=t)
+
+    def _lend(self, name: str, cmd: list[str], judge, obj: str, where: str, timeout: float = teammate.TIMEOUT_S) -> dict:
         """Run one of the teammate's flows with the arm lent to it (``RosArm.lend``), judge its result, then look again."""
         if self.m.state()["holding"]:
             return {"ok": False, "error": "手里还拿着东西，先用 place 放下再用这个工具"}
@@ -1699,7 +1704,7 @@ class Agent:
             tail[:] = (tail + [text])[-15:]
 
         with self._quiet():
-            code = arm.lend(cmd, teammate.TIMEOUT_S, on_line=line)
+            code = arm.lend(cmd, timeout, on_line=line)
         dt = round(time.monotonic() - t0, 1)
         self.runlog.event("lend", name=name, cmd=cmd, code=code, seconds=dt, tail=tail)
         if arm.halted:

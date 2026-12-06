@@ -22,7 +22,9 @@ from . import robot
 ROOT = Path(os.environ.get("DDC_XSL_ROOT", "/root/agx_arm_ws"))
 RUN = Path(os.environ.get("DDC_XSL_RUN", "/run"))
 TIMEOUT_S = 150.0  # pick-place ~30 s, put + close ~75 s (12-06)
-MIN_GRIP_M = 0.003  # gripper still this open after closing: it holds something (he does not check)
+# gripper still this open after closing: it holds something (he does not check). 2 mm, not 3: his 手机 closed at 3.8 mm
+# (12-07); his tidy run had 3.7-4.5 mm with contacted=false (likely empty), so a thin object and a miss overlap here
+MIN_GRIP_M = 0.002
 FINGER_TOL_M = 0.002
 # The fork (it has a FORK.md) writes its results under /run/ddc-xsl-fork/{grasp-anything,put-in-drawer}/, his own copy
 # under /run/ddc-{grasp-anything,put-in-drawer}/ (12-06 fork 62999ec)
@@ -32,11 +34,16 @@ PUT_JSON = Path("/run/ddc-xsl-fork/put-in-drawer/result.json") if _FORK else RUN
 # pull (open) writes it twice: once after planning, before any motion, then with ``execution`` at the end of a success;
 # push (close) writes it only after planning, so a close is judged from drawers_state.json instead (drawer_pull.py 12-07)
 PULL_JSON = Path("/run/ddc-xsl-fork/drawer-pull/plan.json") if _FORK else RUN / "ddc-drawer-pull/plan.json"
+# tidy_desk.py hard-codes /run/ddc-tidy-desk (the fork has no tidy_desk.py, 12-07); written at the end even when moves failed
+TIDY_JSON = Path("/run/ddc-tidy-desk/tidy_result.json")
+TIDY_LAYOUTS = ("line", "grid", "work_zone")
+TIDY_MAX = 8  # his default --max-items
 DRAWERS = ("左上", "右上")  # the ones he has run, when his drawers_state.json cannot be read
 
 PROMPT = ("\n- 真机上用户要把东西「放进盒子」时用 pick_into_box，「放进抽屉」时用 put_into_drawer：这是队友的整套流程，"
           "自己找物体、抓取、避障放进去，要 30 到 80 秒，期间不要再调别的工具。参数写中文描述，不是 look 清单的编号。"
-          "「拿给我」「放到桌上某处」「放到某物旁边」仍用 pick / place。"
+          "box 写「工作区」就放到桌上记录好的工作区。「拿给我」「放到桌上某处」「放到某物旁边」仍用 pick / place。"
+          "\n- 真机上「整理桌面」「把桌上东西摆整齐」用 tidy_desk：很慢（每件十几到三十秒），调用前先说一句短话，期间不要再调别的工具。"
           "\n- 真机上「开抽屉」「看看抽屉里有什么」用 open_drawer（拉开并俯视看里面，之后抽屉一直开着，用户不要了就 close_drawer 关上），"
           "「关抽屉」用 close_drawer；「X 放在哪个抽屉」「某抽屉里有什么」先用 drawer_lookup 查记忆（不动臂），记忆可能过时，用户要确认再 open_drawer。")
 
@@ -57,8 +64,11 @@ def drawer_names() -> list[str]:
 def tools() -> list[tuple]:
     drawers = "、".join(drawer_names())
     return [
-        ("pick_into_box", "把桌上的一个物体抓起来放进桌上的一个敞口盒子里（队友的流程，约 30 秒）。返回是否成功、用时；没夹住东西算失败。",
-         {"object": "要抓的物体，中文描述，如 黄色大笔、ddc积木（不是编号）", "box": "放进的盒子，中文描述，如 白色小盒子（不是编号）"}),
+        ("pick_into_box", "把桌上的一个物体抓起来放进桌上的一个敞口盒子里，或放到工作区（队友的流程，约 30 秒）。返回是否成功、用时；没夹住东西算失败。",
+         {"object": "要抓的物体，中文描述，如 黄色大笔、ddc积木（不是编号）", "box": "放进的盒子，中文描述，如 白色小盒子（不是编号）；写「工作区」放到桌上记录好的工作区"}),
+        ("tidy_desk", "整理桌面：俯视找出桌上的东西，逐件抓起、摆正、按版式排整齐（队友的流程，每件十几到三十秒）。返回挪成功几件、失败的是哪件和原因、找到了哪些东西。",
+         {"layout": {"type": "string", "enum": list(TIDY_LAYOUTS), "description": "可选：line 排成一行（默认）、grid 排成网格、work_zone 摆到工作区"},
+          "max_items": {"type": "integer", "description": f"可选：最多整理几件，默认 4，最多 {TIDY_MAX}"}}),
         ("put_into_drawer", f"把桌上的一个物体放进柜子的某个抽屉并关上（队友的流程：拉开、放入、关上，约 75 秒）。现有抽屉：{drawers}。返回是否成功、用时和放之前抽屉里有什么。",
          {"object": "要放的物体，中文描述，如 积木玩具（不是编号）", "drawer": f"抽屉名：{drawers} 之一"}),
         ("open_drawer", f"拉开柜子的某个抽屉并俯视看里面有什么（队友的流程，要几十秒，期间不要再调别的工具）。抽屉之后一直开着，要关用 close_drawer。现有抽屉：{drawers}。"
@@ -113,6 +123,22 @@ def pull_cmd(drawer: str) -> list[str]:
 
 def push_cmd(drawer: str) -> list[str]:
     return [str(ROOT / "drawer_pull/task.sh"), "push", _drawer(drawer)]
+
+
+def tidy_cmd(layout: str = "line", max_items=4) -> list[str]:
+    layout = layout or "line"
+    if layout not in TIDY_LAYOUTS:
+        raise ValueError(f"layout 只能是 {'、'.join(TIDY_LAYOUTS)}：{layout!r}")
+    return [str(ROOT / "grasp_anything/task.sh"), "tidy", "--layout", layout, "--max-items", str(tidy_items(max_items))]
+
+
+def tidy_items(max_items) -> int:
+    return min(max(int(float(max_items or 4)), 1), TIDY_MAX)
+
+
+def tidy_timeout(max_items) -> float:
+    """Scan + return 60 s, 45 s an item (his 12-07 run: 8 moves in 106 s, but a failed plan or overload retract is slower)."""
+    return 60.0 + 45.0 * tidy_items(max_items)
 
 
 def _items(insp: dict) -> list[dict]:
@@ -207,9 +233,33 @@ def lookup(query: str = "") -> dict:
     return {"ok": True, "found": hits, "drawers": {h["drawer"]: drawers[h["drawer"]] for h in hits}, "note": note}
 
 
-def _why(code: int | None, d: dict | None) -> str:
+def tidy_result(code: int | None, since: float, path: Path | None = None, timeout: float = TIMEOUT_S) -> dict:
+    d = _fresh(path or TIDY_JSON, since)
+    if code != 0 or d is None or d.get("action") != "tidy":
+        hint = "；桌上一件都没找到时他也不写结果" if code == 0 and d is None else ""
+        return {"ok": False, "error": "队友的整理桌面流程没有完成" + _why(code, d, timeout) + hint}
+    found = [o.get("label") for o in d.get("objects_detected") or []]
+    moves, results = d.get("planned_moves") or [], d.get("results") or []
+    if not moves:
+        return {"ok": True, "summary": "桌上的东西不用挪", "items": found}
+    good = [r for r in results if r.get("ok")]
+    t = d.get("total_time_s") or 0
+    out = {"ok": bool(good), "summary": f"整理桌面：挪成功 {len(good)} / {len(moves)} 件，用时 {t:.0f} 秒（{d.get('layout')} 版式）",
+           "seconds": t, "items": found, "moved": [r.get("label") for r in good]}
+    if failed := [{"label": r.get("label"), "error": r.get("error")} for r in results if not r.get("ok")]:
+        out["failed"] = failed
+    # his ok = the motions ran; contacted=false means the gripper closed without a stall (may have picked nothing)
+    if unsure := [r.get("label") for r in good if (r.get("grip_close") or {}).get("contacted") is False]:
+        out["grip_unconfirmed"] = unsure
+        out["note"] = "grip_unconfirmed 里的几件夹爪合上时没测到接触，可能没夹起来、还在原处，看一眼再说"
+    if not good:
+        out["error"] = "一件都没挪成功"
+    return out
+
+
+def _why(code: int | None, d: dict | None, timeout: float = TIMEOUT_S) -> str:
     if code is None:
-        return f"（超过 {TIMEOUT_S:g} 秒，已中止）"
+        return f"（超过 {timeout:g} 秒，已中止）"
     if code != 0:
         return f"（退出码 {code}）"
     return "（没有写出这次的结果文件）" if d is None else "（结果里缺字段）"
