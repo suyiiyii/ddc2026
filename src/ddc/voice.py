@@ -35,7 +35,7 @@ TTS_URL = "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthe
 TTS_VOICE = os.environ.get("DDC_TTS_VOICE", "longanhuan_v3.1")
 RATE = 16000
 # What the ASR makes of "小臂" / "小 B" (seen live: 小B; matched after dropping spaces and lowercasing): the one table
-WAKE_WORDS = ("小臂", "小b", "小比", "小碧", "小必", "小贝", "小背", "小笔", "小毕", "晓b")
+WAKE_WORDS = ("小臂", "小b", "小比", "小碧", "小必", "小贝", "小背", "小笔", "小毕", "晓b", "小度", "小弟", "小迪", "小d")  # 12-06 17:4x real arm: 小B was heard as 小度 / 小弟
 log = logging.getLogger(__name__)
 
 
