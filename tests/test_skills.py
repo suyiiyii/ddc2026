@@ -53,14 +53,17 @@ def test_grasp_guards(skills):
 def test_release_is_judged_with_the_fingers_lifted_clear(world, skills):
     """Pliers (real-owner, 2026-12-06): the fingers stopped short of the opening down on the table, pinned on the
     pliers already lying there, so "not put down", and the agent went back empty-handed to put them down again.
-    Up and clear, the fingers open fully: put down. Still short up there: it came up between them."""
+    1 cm up the fingers open fully: put down. Still short all the way up: it came up between them."""
+    from ddc.skills import release_height
+
     red = skills.find("red").located
     assert grasp(skills, red)
     held, status = skills._held_w, world.arm.status
+    low = release_height(red.top_z) + 0.005
 
-    def pinned_low():  # fingers read as on the object whenever the TCP is within 3 cm of the table
+    def pinned_low():  # fingers read as on the object only at the depth it is let go at
         st = status()
-        return {**st, "gripper_width": held} if skills.tcp_pose()[2, 3] < 0.03 + red.top_z else st
+        return {**st, "gripper_width": held} if skills.tcp_pose()[2, 3] < low else st
 
     world.arm.status = pinned_low
     assert skills.release_at((0.33, -0.22, red.top_z)) and not skills.holding

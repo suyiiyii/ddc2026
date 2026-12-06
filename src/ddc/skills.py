@@ -253,25 +253,41 @@ class Skills:
             # Anything else (no IK, e-stop, still far above) is a real failure.
             if self.arm.status()["arm_status"] != "NORMAL" or self.tcp_pose()[2, 3] - down > 0.03:
                 return False
-        self._open()
+        released = self._let_go(yaw)
         self.arm.move_j(ap.above)
-        return self._open()
+        return released and self._clear()
 
     def _release_at_pose(self, name: str) -> bool:
         if not self.go_pose(name):
             return False
-        self._open()
+        released = self._let_go(self._yaw())
         here = self.tcp_pose()[:3, 3]
         self.move_tcp((here[0], here[1], self.ws.transit_z), self._yaw(), line=True)  # back out of the box
-        return self._open()
+        return released and self._clear()
+
+    def _let_go(self, yaw: float) -> bool:
+        """Open where the object was set down. Fingers short of the opening there are pinned on it lying on the
+        table (sim: pliers, judged "not put down" though they were) or still hold it: 1 cm up, then judge with them
+        clear (``_clear``), so a held object drops 1 cm, not from the hover height. False = still holding.
+        The ROS backend notices no stall opening: a pinned open there waits out its 3 s timeout."""
+        if self._open():
+            return True
+        here = self.tcp_pose()[:3, 3]
+        return self.move_tcp((here[0], here[1], here[2] + 0.01), yaw, line=True) and self._clear()
+
+    def _clear(self) -> bool:
+        """Off the table, open all the way (nothing to sweep up there) and judge: an object between the fingers
+        stops them centimetres short of it, past the gripper's few mm of noise. Halfway from the width they held
+        it at to fully open is the line. False = still holding."""
+        self.arm.set_gripper(robot.GRIPPER_MAX_WIDTH)
+        w = self.arm.status().get("gripper_width")
+        self.holding = w is None or w < (getattr(self, "_held_w", 0.0) + robot.GRIPPER_MAX_WIDTH) / 2
+        return not self.holding
 
     def _open(self) -> bool:
         """Open to the fingers' width on the object + ``RELEASE_MARGIN_M`` (no need to go all the way: the planner
         checked that sweep; a fixed half-open gripper kept squeezing anything wider than 5 cm, so the object rode
-        back up), and check the fingers got there; False = still holding. Callers let go, back off upwards and
-        open again: only that second reading counts. Fingers stopped short down there may be pinned on an object
-        already lying on the table (sim: pliers, judged "not put down" though they were); up here, short of
-        the opening means it came up between them."""
+        back up), and check the fingers got there; False = still holding (or pinned: ``_let_go``)."""
         held = getattr(self, "_held_w", 0.0)
         self.arm.set_gripper(min(held + RELEASE_MARGIN_M, robot.GRIPPER_MAX_WIDTH) if held else robot.GRIPPER_MAX_WIDTH)
         w = self.arm.status().get("gripper_width")

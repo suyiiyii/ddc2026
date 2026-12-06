@@ -435,6 +435,46 @@ def test_place_on_a_side_of_the_reference(make_agent):
     assert far["ok"] is False and far["reason"] == "out_of_reach"
 
 
+def test_across_a_long_reference_is_over_its_short_axis(make_agent):
+    """Review 12-06: across = a reflection through the centre sent a tape picked near one end of the 19 cm scissors
+    past their other end. A long reference is crossed over its short axis, toward the side the object was not on."""
+    from ddc.perception import Located
+    from ddc.world import Segment
+
+    agent = make_agent(Script())
+    agent.world.tracks.clear()
+    scissors = Segment(Located(np.array([0.30, 0.0, 0.015]), 0.015, 100, 0.19, 0.06, 0.0), (0, 0, 1, 1), None, np.zeros(14), area=1e-3)
+    agent.world.observe([scissors], "t", full=False)  # long along y: x 0.27-0.33, y -0.095-0.095
+    sid = agent.world.objects()[0].id
+    for origin in ([0.24, 0.08], [0.27, 0.14], [0.36, -0.13]):  # off the centre line near an end; past an end; far side
+        spots = agent._where(f"next_to：{sid}：另一边", "Z", np.array([*origin, 0.02]))[0]
+        far_side = 1 if origin[0] < 0.30 else -1
+        assert len(spots) and (far_side * (spots[:, 0] - 0.30) >= 0.03 - 1e-9).all(), origin
+    assert agent._where(f"next_to:{sid}:另一边", "Z", np.array([0.30, 0.14, 0.02]))["ok"] is False  # straight off its end
+    assert (agent._where(f"next_to:{sid}:右边", "Z", np.array([0.2, 0, 0.02]))[0][:, 1] >= 0.095 - 1e-9).all()  # 左边 / 右侧
+
+
+def test_a_side_partly_out_of_reach_says_out_of_reach_and_goes_back(make_agent):
+    """The far side of the scissors at x 0.37: a 2 cm strip in reach, the block does not fit in it. That is out of
+    reach, not "full"; the put-down then takes it back where it was, not somewhere new."""
+    from ddc.perception import Located
+    from ddc.world import Segment
+
+    agent = make_agent(Script())
+    assert agent.run_tool("pick", {"target": "红色方块"})["ok"]
+    held, origin = agent.world.held, agent.world.held_from.copy()
+    for k in [k for k in agent.world.tracks if k != held]:  # the scissors where the green block is: the model only
+        del agent.world.tracks[k]
+    scissors = Segment(Located(np.array([0.37, 0.0, 0.015]), 0.015, 100, 0.19, 0.06, 0.0), (0, 0, 1, 1), None, np.zeros(14), area=1e-3)
+    agent.world.observe([scissors], "t", full=False)
+    sid = next(t.id for t in agent.world.objects() if t.id != held)
+    res = agent.run_tool("place", {"where": f"next_to:{sid}:另一边"})
+    assert res["ok"] is False and res["reason"] == "out_of_reach", res
+    agent._settle("", "放到剪刀另一边")
+    assert agent.log[-1].action == "place:back" and agent.log[-1].ok
+    assert np.linalg.norm(agent.world.get(held).position[:2] - origin[:2]) < 0.03
+
+
 def test_place_lets_go_at_the_grip_height(make_agent):
     """Let go as high as the fingers gripped it, not at the object's top-centre (the grip may sit lower)."""
     agent = make_agent(Script())

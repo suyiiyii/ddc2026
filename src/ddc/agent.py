@@ -97,9 +97,6 @@ GRID = {"左上": (-1, -1), "上": (0, -1), "右上": (1, -1), "左": (-1, 0), "
 # user zone, a strip along the image bottom edge; plain X is X on the whole-table grid.
 USER_ZONE_M = 0.08  # user-zone centre: this far image-down of the table grid centre
 USER_ROW_M = 0.035  # row pitch inside the (shallow) user zone; columns keep GRID_STEP_M
-# shortcut: the user's seat is this far image-down of the spot asked for (the person across the table, facing the
-# arm), not measured off the overhead view; measure it on the rig if spots at the table's sides come out wrong.
-SEAT_M = 0.30
 # 抓前近景复检: fingertips this high over the object's top put it mid-image ~19 cm under the wrist camera (its axis
 # crosses the tool axis ~12 cm past the fingertips); lower ones are fallbacks, as for inspect().
 CLOSE_UP_M = (0.12, 0.09, 0.06)
@@ -111,6 +108,7 @@ CLOSE_AREA = (0.6, 1.5)
 ID = re.compile(r"[A-Z]\d*")  # a scene id as look() hands them out (see _letter)
 # next_to:编号:方位 — None: across the reference from where the held object was picked; else (right, down) in the
 # overhead image, as GRID. 我这边 = image bottom (people sit there), 机械臂那边 = image top.
+ELONGATED = 1.5  # length / width past which "across" a reference means over its short axis
 SIDES = {"另一边": None, "另一侧": None, "对面": None, "左": (-1, 0), "右": (1, 0), "上": (0, -1), "下": (0, 1), "我这边": (0, 1), "机械臂那边": (0, -1)}
 USER_WORDS = ("user", "me", "我", "我的", "我这里", "我这边", "我面前", "给我")
 # Why an L1 action failed: state()["arm_status"] (pyAgxArm names) in words the model can pass on.
@@ -209,6 +207,7 @@ class Agent:
     _asked_where: str | None = None  # this utterance: the last place the model asked for (where to put a leftover)
     _pointed: bool = False  # this utterance ended pointing at something: leave the arm there
     _stopped: bool = False  # a tool asked to stop: nothing more may move
+    _beyond: dict | None = None  # this place: the out_of_reach failure for the part of a side out of reach
     _held_shape: tuple | None = None  # (outline relative to the grip point, gripper yaw, width, grip z) of what pick took
     _pts_cache: dict = field(default_factory=dict)  # id -> (frame key, its 3D points): one deprojection per frame
     _pick_notes: dict = field(default_factory=dict)  # (id, frame_seq, held) -> the planner's 能抓 / 不能抓 for the world note
@@ -335,7 +334,9 @@ class Agent:
             t = self.world.get(k)
             name = t.name if t is not None and t.name else "东西"
             res: dict = {}
-            for where in dict.fromkeys(w for w in (self._asked_where, "user", "back") if w and w not in self._failed_where):
+            # A side of something that did not work: put it back where it was, not somewhere new (review 12-06).
+            rest = ("back", "user") if (self._asked_where or "").replace("：", ":").count(":") >= 2 else ("user", "back")
+            for where in dict.fromkeys(w for w in (self._asked_where, *rest) if w and w not in self._failed_where):
                 if (why := self._fault()) is not None:
                     return reply + f"（机械臂报{why}，我没有再动，手里还拿着{name}。）"
                 res = self._auto("place", {"where": where, "auto": True}, lambda: self.run_tool("place", {"where": where}))
@@ -775,7 +776,7 @@ class Agent:
         if not self.m.state()["holding"] or self.world.held is None:
             return {"ok": False, "error": "手里没有东西，先 pick"}
         k, origin = self.world.held, self.world.held_from
-        self._asked_where = where
+        self._asked_where, self._beyond = where, None
         target = self._where(where, k, origin)
         if isinstance(target, dict):  # e.g. that side of it out of reach: the robot log says so too
             self._failed_where.add(where)
@@ -791,7 +792,7 @@ class Agent:
                 if isinstance(res, dict):
                     self._failed_where.add(where)
                     self._record(f"place:{where}", k, False)
-                    return res
+                    return self._beyond if self._beyond and res.get("reason") != "out_of_reach" else res
                 target, spot, yaw = res
                 if (ok := self.m.release_at(target, yaw=yaw)) or self.m.state()["arm_status"] != "NO_SOLUTION":
                     break
@@ -839,7 +840,7 @@ class Agent:
     def _where(self, where: str, held: str, origin: np.ndarray) -> tuple[np.ndarray, np.ndarray | None] | str | dict:
         """``place`` target: candidate spots for the planner (N x 2, preferred first, plus the user-zone part
         of them for an area, else None), a taught slot name, or an error."""
-        w = where.lower()
+        w = where.replace("：", ":").lower()
         if w in USER_WORDS:
             xy = self._grid((0, 0), user=True)
         elif w == "back":
@@ -847,7 +848,7 @@ class Agent:
         elif w.startswith("slot"):
             return where if where in self.skills.poses else {"ok": False, "error": f"没有示教过 {where}", "slots": self._slots()}
         elif w.startswith("next_to:"):
-            _, ref_id, *side = where.replace("：", ":").split(":", 2)
+            _, ref_id, *side = w.split(":", 2)
             ref = self.world.get(ref_id.strip().upper())
             if ref is None:
                 return {"ok": False, "error": f"不认识 {where}，先 look 拿编号"}
@@ -867,11 +868,12 @@ class Agent:
         g = self._table()
         if not _is_area(where):
             return np.vstack([xy, g[np.argsort(np.linalg.norm(g - xy, axis=1))]]), None
-        # Near the user means in the user zone: its spots nearest first, then the rest of the table nearest the
-        # user's seat first. Not nearest the zone's centre: that ring reaches as far towards the arm as towards the
-        # user (real-owner: the RDK box that did not fit went to the arm's side).
+        # Near the user means in the user zone: its spots nearest first, then the rest of the table nearest the table
+        # edge people sit at (the overhead image's bottom) first, row by row, each row from straight ahead of xy out.
+        # Not nearest the zone's centre: that ring reaches as far towards the arm as towards the user (real-owner:
+        # the RDK box that did not fit went to the arm's side).
         right, down = self._user_axes()
-        table = np.vstack([xy, g[np.argsort(np.linalg.norm(g - (xy + SEAT_M * down), axis=1))]])
+        table = np.vstack([xy, g[np.lexsort((np.abs((g - xy) @ right), -np.round((g - xy) @ down / PLACE_STEP_M)))]])
         a, b = np.meshgrid(np.arange(-1.5, 1.51, 0.1) * GRID_STEP_M, np.arange(-1.5, 1.51, 0.25) * USER_ROW_M)
         zone = self._grid((0, 0), user=True) + a.reshape(-1, 1) * right + b.reshape(-1, 1) * down
         zone = np.vstack([xy, zone[np.argsort(np.linalg.norm(zone - xy, axis=1))]])
@@ -886,13 +888,21 @@ class Agent:
         """Spots on one ``side`` of ``ref`` (``SIDES``), nearest it first: the middle past its far edge that way, at
         most 45 deg (or its own half-width) off straight across. Only there: that side out of reach or full is an
         honest failure (the planner's), never another side (主人 12-06「放到剪刀另一边」went next to it, same side)."""
+        if side not in SIDES and side[:-1] in SIDES and side[-1] in "边侧":  # 左边, 右侧
+            side = side[:-1]
         if side not in SIDES:
             return {"ok": False, "error": f"看不懂方位 {side!r}：用 {'、'.join(SIDES)}"}
-        c = ref.located.position[:2]
+        loc = ref.located
+        c = loc.position[:2]
         if SIDES[side] is None:  # across it from where the held object was picked
             d = c - origin[:2]
-            if np.linalg.norm(d) < 0.01:
-                return {"ok": False, "error": f"手里的东西原来就在 {ref.id} 上，说不清哪边是另一边：换成 左/右/上/下"}
+            if loc.length > ELONGATED * loc.width:
+                # Long (scissors 19 cm): across means over its short axis, toward the side the object was not on. c -
+                # origin is a reflection through its centre: from near one end it pointed past the other end.
+                a = np.array([np.cos(loc.grasp_yaw), np.sin(loc.grasp_yaw)])
+                d = a * np.sign(d @ a) if abs(d @ a) >= 0.01 else np.zeros(2)  # straight off one end: no side to cross to
+            if np.linalg.norm(d) < 0.01 or not np.isfinite(d).all():
+                return {"ok": False, "error": f"手里的东西原来就在 {ref.id} 上或正对着它的一端，说不清哪边是另一边：换成 左/右/上/下"}
         else:
             right, down = self._user_axes()
             d = SIDES[side][0] * right + SIDES[side][1] * down
@@ -905,11 +915,11 @@ class Agent:
         g = g[(along >= far) & (off <= np.maximum(along, half))]
         g = g[np.argsort(np.linalg.norm(g - c, axis=1))]
         reach = np.array([self.skills.ws.contains_xy(q) for q in g], bool)
-        # None of that side in reach: say so (the planner would only see the reachable rest and call it full).
-        if reach.any():
-            return g[reach], None
-        return self._why(planning.Failure("out_of_reach", {"r_m": round(float(np.hypot(*g[0])), 3) if len(g) else None,
-                                                           "suggestion": f"告诉用户{ref.name or ref.id}的{side}机械臂够不着，问放到哪里"}))
+        beyond = None if reach.all() else self._why(planning.Failure("out_of_reach", {
+            "r_m": round(float(np.hypot(*g[~reach][0])), 3), "suggestion": f"告诉用户{ref.name or ref.id}的{side}机械臂够不着，问放到哪里"}))
+        # Part of that side out of reach and nothing fits in the rest: that is "out of reach", not "full" (place()).
+        self._beyond = beyond
+        return (g[reach], None) if reach.any() else beyond
 
     def _grid(self, cell: tuple[int, int], user: bool = False) -> np.ndarray:
         """Centre of a 3x3 grid cell over the whole table, or over the user zone (``user``), laid out
