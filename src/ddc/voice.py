@@ -8,7 +8,7 @@ fallback for a noisy hall: Enter to start, Enter to stop.
 
 With VOLCENGINE_TTS_API_KEY / _SPEAKER_ID / _RESOURCE_ID set, TTS is Doubao's bidirectional streaming TTS
 (the team's cloned voice) on one kept-open WebSocket instead; VOLCENGINE_TTS_MODEL (default seed-tts-2.0-omni,
-empty for a 1.0 voice) picks the model.
+empty for a 1.0 voice) picks the model; _SPEECH_RATE (default 30) and _HINT (a spoken-style hint) set the pace.
 
 Env: DASHSCOPE_API_KEY (ASR), DDC_TTS_API_KEY (falls back to DASHSCOPE_API_KEY),
 DDC_AUDIO_IN / DDC_AUDIO_OUT (ALSA device, e.g. plughw:1,0 for the USB card; `arecord -l`).
@@ -140,9 +140,14 @@ def _volc_synthesize(text: str):
     """Doubao bidirectional TTS (cloned voice): first audio ~0.3 s after the text on a warm connection."""
     global _volc_ws
     with _volc_lock:
-        params = {"speaker": _key("VOLCENGINE_TTS_SPEAKER_ID"), "audio_params": {"format": "pcm", "sample_rate": RATE}}
-        if model := os.environ.get("VOLCENGINE_TTS_MODEL", "seed-tts-2.0-omni"):  # cloned 2.0 voice; owner 12-07 picked omni by ear
+        # owner 12-07 picked by ear: omni, speech_rate +30 plus a "speak faster" hint (omni alone sounded real but slow)
+        rate = int(os.environ.get("VOLCENGINE_TTS_SPEECH_RATE", "30"))
+        params = {"speaker": _key("VOLCENGINE_TTS_SPEAKER_ID"),
+                  "audio_params": {"format": "pcm", "sample_rate": RATE, "speech_rate": rate}}
+        if model := os.environ.get("VOLCENGINE_TTS_MODEL", "seed-tts-2.0-omni"):  # empty for a cloned 1.0 voice
             params["model"] = model
+        if hint := os.environ.get("VOLCENGINE_TTS_HINT", "语速快一点，干脆利落"):
+            params["additions"] = json.dumps({"context_texts": [hint]}, ensure_ascii=False)
         for attempt in (0, 1):
             fresh, done, got = _volc_ws is None, False, False
             try:

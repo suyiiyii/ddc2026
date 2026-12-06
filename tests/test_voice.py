@@ -351,6 +351,7 @@ def test_volc_keeps_one_connection_and_reconnects_once(monkeypatch):
     assert list(voice.synthesize("二")) == [b"ab", b"cd"] and len(conns) == 1  # kept open: one connection, two sessions
     assert conns[0].sent == [1, 100, 200, 102, 100, 200, 102]
     assert conns[0].params["model"] == "seed-tts-2.0-omni" and conns[0].params["text"] == "二"
+    assert conns[0].params["audio_params"]["speech_rate"] == 30 and "语速快一点" in conns[0].params["additions"]
     conns[0].dead = True  # the server dropped the idle connection
     assert list(voice.synthesize("三")) == [b"ab", b"cd"] and len(conns) == 2 and conns[0].closed
     g = voice.synthesize("四")
