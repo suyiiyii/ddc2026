@@ -87,18 +87,15 @@ def test_tape_is_gripped_across_its_middle_with_a_clean_hole(feas):
     best = plan[0]
     assert np.linalg.norm(best.point[:2] - [0.25, -0.10]) < 0.003, best.point
     assert best.width == pytest.approx(0.065, abs=0.004)
-    # A candidate source that replaces the grid (grasp network) still gets the ring's middle from geometry.
-    class OffMiddle:  # seeds on the wall only, no grid, geometry's own ranking
-        seeds, grid = [(np.array([0.25, -0.074]), 0.0)], False
-
-        def score(self, p, yaw, score):
-            return score
+    # With grasp-network seeds on the wall (tried first after a miss) the ring's middle is still among geometry's.
+    class OnTheWall:
+        seeds = [(np.array([0.25, -0.074]), np.pi / 2)]
 
         def order(self, cands):
-            return cands
+            return [c for c in cands if c.source == "net"] + [c for c in cands if c.source != "net"]
 
-    plan = plan_grasp(pts, {}, feas, source=lambda p, o: OffMiddle())
-    assert isinstance(plan, list) and np.linalg.norm(plan[0].point[:2] - [0.25, -0.10]) < 0.003, plan
+    plan = plan_grasp(pts, {}, feas, 4, source=lambda p, o: OnTheWall())
+    assert any(c.source == "geometry" and np.linalg.norm(c.point[:2] - [0.25, -0.10]) < 0.003 for c in plan), plan
 
 
 def test_covered_object_is_reported_with_who_covers_it(feas):

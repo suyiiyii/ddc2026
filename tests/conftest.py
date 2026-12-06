@@ -26,13 +26,3 @@ def _no_real_metis(monkeypatch):
     for k in ("METIS_API_KEY", "METIS_BASE_URL"):
         monkeypatch.delenv(k, raising=False)
 
-
-@pytest.fixture(autouse=True)
-def _geometry_grasps(monkeypatch):
-    # planning's default grasp network (a retry source after a miss) only where a test asks for it: tests that time an
-    # agent turn (test_world's wait_naming) or count planner calls stay on geometry, as do machines without models/
-    import ddc.grasp_net as gn
-
-    monkeypatch.setenv("DDC_GRASP_NET", "off")
-    monkeypatch.setattr(gn, "_net", None)
-    monkeypatch.setattr(gn, "_failed", False)

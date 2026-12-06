@@ -1,23 +1,23 @@
-"""Grasp network (GR-ConvNet, Grasp-Anything / Jacquard weights) as a grip-candidate source for the planning layer.
+"""Grasp network (GR-ConvNet, Jacquard depth weights) as the planning layer's retry grips.
 
-The network sees a 224 x 224 image and gives, per pixel, a grasp quality (0..1), the closing angle
-(as cos 2a / sin 2a: a parallel gripper is the same turned 180 degrees) and the jaw opening. We feed
-it a *virtual top-down view*: the RGB-D points (overhead camera, or the wrist camera) re-projected
-orthographically onto the table around the object, the highest point per cell, so a pixel is a fixed
-size on the table and the angle is a yaw. Its peaks inside the object can become extra grip
-candidates and its quality re-ranks the geometric ones (``Hint``); every candidate still goes
-through ``planning.plan_grasp``'s width / finger-spot / covered / reach checks.
+The network sees a 224 x 224 depth image and gives, per pixel, a grasp quality (0..1), the closing
+angle (as cos 2a / sin 2a: a parallel gripper is the same turned 180 degrees) and the jaw opening. We
+feed it a *virtual top-down view*: the base-frame points planning already has (the object and its
+neighbours) rendered orthographically onto the table around the object, the highest point per cell,
+so a pixel is a fixed size on the table and the angle is a yaw. Its peaks inside the object become
+grip seeds (``Hint``) that go through ``planning.plan_grasp``'s width / finger-spot / covered / reach
+checks like the geometric ones.
 
-Planning's default (``candidate_source``, "fallback1"): the Jacquard depth network on a top-down
-depth view rendered from the points planning already has, used only for the retries. The first grip
-is geometry's best, unchanged; the network's peaks come next and ``Agent.pick`` tries them after a
-physical miss (when geometry has no feasible grip at all they are the only ones). Chosen in the sim
-(docs/grasp-net.md, 133 objects, the agent's 3-attempt loop): geometry 72, this 85 (+14 / -1);
-irregular 28 -> 38, regular 23 -> 26, tapes 21 = 21. Used as the first choice instead (re-ranking or
-network-only) it hurt tapes or regular objects. ``DDC_GRASP_NET=off`` (or another model file / path).
-No model file or an error: None, planning is geometry only (logged once).
+Used only where its result is used (``Agent.pick``): the first try is always geometry's best feasible
+grip, without the network; after a physical miss (or when geometry has no feasible grip at all) the
+plan is made with ``candidate_source`` and the network's grips come first. Chosen in the sim
+(docs/grasp-net.md, the agent's 3-attempt loop): geometry 71 of 132, this 83; irregular 28 -> 37,
+regular 22 -> 25, tapes 21 = 21. As the first choice it hurt tapes or regular objects. Sim only for
+now: the S100P has neither onnxruntime nor the model file.
 
-Models: ``scripts/fetch_grasp_net_onnx.sh`` (exported from the official weights; not in git).
+``DDC_GRASP_NET``: "off", or the depth model (default ``models/jacquard-grconvnet3-d.onnx``, from
+``scripts/fetch_grasp_net_onnx.sh``). No model file, onnxruntime missing or an error: geometry only,
+logged once.
 """
 
 from __future__ import annotations
@@ -30,54 +30,43 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .geometry import transform_points
-
 log = logging.getLogger(__name__)
 
 N = 224  # network input / output size
 WIDTH_SCALE = N / 2  # training labels: opening in pixels clipped to N/2, divided by N/2
 MODELS = Path(__file__).resolve().parents[2] / "models"
 DEFAULT_MODEL = "jacquard-grconvnet3-d.onnx"  # depth only: the view is rendered from points
-VIEW_FILL = 0.5  # the object spans this share of the view (Jacquard / Grasp-Anything objects fill about half)
+VIEW_FILL = 0.5  # the object spans this share of the view (Jacquard objects fill about half)
 VIEW_MIN_M, VIEW_MAX_M = 0.10, 0.30
-NET_WEIGHT = 2.0  # combined score = geometric score - NET_WEIGHT * quality (geometric: ~1 per 2 cm off the centroid)
 PEAKS = 8  # network grip candidates per object
-NEAR_MIDDLE_M = 0.01  # the network re-ranks only grips this close to the object's middle (view centre)
 TABLE_M = 0.003  # lower is the table (as planning.track_points)
 
 
 # -- the network --------------------------------------------------------------------------------
 class GraspNet:
-    """An exported GR-ConvNet on CPU onnxruntime. ``channels``: 1 depth, 3 RGB, 4 depth + RGB."""
+    """An exported depth-only GR-ConvNet on CPU onnxruntime."""
 
     def __init__(self, path: str | Path):
         import onnxruntime as ort
 
         self.path = Path(path)
         so = ort.SessionOptions()
-        so.intra_op_num_threads = 2  # ~0.1 s a view; not every core (the sim / console / other processes share them)
+        so.intra_op_num_threads = 2  # ~0.15 s a view; not every core (the sim / console / other processes share them)
         self.sess = ort.InferenceSession(str(path), so, providers=["CPUExecutionProvider"])
-        self.channels = self.sess.get_inputs()[0].shape[1]
+        if (c := self.sess.get_inputs()[0].shape[1]) != 1:
+            raise ValueError(f"{self.path.name} takes {c} channels; the view is depth only")
 
-    def __call__(self, rgb: np.ndarray | None, height: np.ndarray | None):
-        """(quality, angle rad in image axes x right / y up, opening px) maps, smoothed like the paper's
-        post-processing. ``rgb``: N x N x 3 uint8; ``height``: N x N metres above the table."""
-        x = net_input(rgb, height, self.channels)
-        q, c, s, w = self.sess.run(None, {"x": x})
+    def __call__(self, height: np.ndarray):
+        """(quality, angle rad in image axes x right / y up, opening px) maps for an N x N height map
+        (metres above the table)."""
+        q, c, s, w = self.sess.run(None, {"x": net_input(height)})
         return decode(q[0, 0], c[0, 0], s[0, 0], w[0, 0])
 
 
-def net_input(rgb, height, channels: int) -> np.ndarray:
-    """The training normalisation: RGB /255 minus the image mean; depth (a camera above: -height)
-    minus its mean, clipped to +-1 m; RGB-D is depth first."""
-    parts = []
-    if channels in (1, 4):
-        d = -np.asarray(height, np.float32)
-        parts.append(np.clip(d - d.mean(), -1, 1)[None])
-    if channels in (3, 4):
-        im = np.asarray(rgb, np.float32) / 255.0
-        parts.append((im - im.mean()).transpose(2, 0, 1))
-    return np.concatenate(parts)[None].astype(np.float32)
+def net_input(height) -> np.ndarray:
+    """The training normalisation of depth (a camera above: -height): minus its mean, clipped to +-1 m."""
+    d = -np.asarray(height, np.float32)
+    return np.clip(d - d.mean(), -1, 1)[None, None].astype(np.float32)
 
 
 def decode(q, cos2, sin2, width):
@@ -96,7 +85,6 @@ class View:
 
     centre: np.ndarray  # base xy at the image centre
     size: float  # metres across
-    rgb: np.ndarray | None = None  # N x N x 3 uint8
     height: np.ndarray | None = None  # N x N, metres above the table (z of the highest point per cell)
     mask: np.ndarray | None = None  # N x N bool, the target object
     maps: tuple = field(default=(), repr=False)  # (quality, angle, opening) once the net has run
@@ -130,9 +118,9 @@ def view_size(obj_pts: np.ndarray) -> float:
     return float(np.clip(ext / VIEW_FILL, VIEW_MIN_M, VIEW_MAX_M))
 
 
-def topdown(points: np.ndarray, colours: np.ndarray | None, centre, size: float, obj_pts: np.ndarray | None = None) -> View:
-    """Render base-frame ``points`` (and their RGB ``colours``) as a top-down ``View``: per cell the
-    highest point; cells nothing fell in are the table (height 0) or, for RGB, inpainted from around."""
+def topdown(points: np.ndarray, centre, size: float, obj_pts: np.ndarray | None = None) -> View:
+    """Render base-frame ``points`` as a top-down ``View``: per cell the highest point; cells nothing fell in
+    are the table (height 0), small gaps filled from around; ``obj_pts`` give the object's mask."""
     v = View(np.asarray(centre, float)[:2], float(size))
     uv = np.floor(v.to_px(points[:, :2]) + 0.5).astype(np.int64)
     ok = ((uv >= 0) & (uv < N)).all(1)
@@ -146,13 +134,8 @@ def topdown(points: np.ndarray, colours: np.ndarray | None, centre, size: float,
     small = cv2.morphologyEx(seen.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)).astype(bool) & ~seen
     # depth dropouts and sub-cell gaps are filled from around; big unseen areas (occlusion shadows) stay table
     h = np.where(small, cv2.dilate(h, np.ones((5, 5), np.uint8)), h)  # (cv2.inpaint is not usable on float heights)
-    h = cv2.medianBlur(h, 5)  # depth speckle: the Jacquard nets (trained on clean synthetic depth) fire on it
+    h = cv2.medianBlur(h, 5)  # depth speckle: the Jacquard net (trained on clean synthetic depth) fires on it
     v.height = np.where(h < TABLE_M, 0, h)
-    if colours is not None:
-        rgb = np.zeros((N * N, 3), np.uint8)
-        rgb[idx] = colours[ok][order]
-        holes = (~seen).astype(np.uint8)
-        v.rgb = cv2.inpaint(rgb.reshape(N, N, 3), holes, 3, cv2.INPAINT_TELEA) if holes.any() else rgb.reshape(N, N, 3)
     if obj_pts is not None:
         m = np.zeros((N, N), np.uint8)
         q = np.floor(v.to_px(obj_pts[:, :2]) + 0.5).astype(np.int64)
@@ -162,51 +145,24 @@ def topdown(points: np.ndarray, colours: np.ndarray | None, centre, size: float,
     return v
 
 
-def frame_points(frame, T_base_cam: np.ndarray, step: int = 1) -> tuple[np.ndarray, np.ndarray]:
-    """Every valid depth pixel of an RGB-D frame as base-frame points and their colours."""
-    d = frame.depth_m[::step, ::step]
-    vs, us = np.nonzero(d > 0)
-    P = transform_points(T_base_cam, frame.intrinsics.deproject(us * step, vs * step, d[vs, us]))
-    return P, frame.rgb[::step, ::step][vs, us]
-
-
 # -- candidates -----------------------------------------------------------------------------------
 @dataclass
 class Hint:
-    """What ``planning.plan_grasp`` takes from a candidate source: extra grip seeds (base xy, closing
-    yaw), whether to also try its geometric grid, and the final score of a candidate that passed the
-    checks (lower is better) from its point, yaw and geometric score."""
+    """What ``planning.plan_grasp`` takes from a candidate source: grip seeds (base xy, closing yaw) to check
+    like its own, and ``order``: the network's (by quality) before geometry's."""
 
     seeds: list[tuple[np.ndarray, float]]
-    grid: bool
     view: View
-    weight: float = NET_WEIGHT
-    near: float = NEAR_MIDDLE_M  # re-rank only grips this close to the middle (inf: all)
-    first: int = 0  # fallback: this many geometric candidates first, then the network's (the retries), then the other geometric ones
 
     def quality(self, xy, yaw: float) -> float:
         q, ang, _ = self.view.maps
         u, v = np.clip(np.floor(self.view.to_px(xy[:2]) + 0.5).astype(int), 0, N - 1)
         return float(q[v, u]) * (1 + np.cos(2 * (yaw_to_angle(yaw) - ang[v, u]))) / 2
 
-    def score(self, xy, yaw: float, geometric: float) -> float:
-        if self.first:
-            return geometric  # fallback: order() puts the network's after the first geometric ones
-        if not self.grid:
-            return -self.quality(xy, yaw)
-        if np.linalg.norm(np.asarray(xy[:2]) - self.view.centre) > self.near:
-            return geometric  # far from the middle it swings when lifted and lands off (a tape held by its wall)
-        return geometric - self.weight * self.quality(xy, yaw)
-
-
     def order(self, cands: list) -> list:
-        """Planning's candidates (sorted by score) in the order to try them; fallback: the first ``first``
-        geometric ones unchanged, then the network's seeds by quality (retries after a miss), then the rest."""
-        if not self.first:
-            return cands
-        geo = [c for c in cands if c.source != "net"]
+        """Planning's candidates (geometry's sorted by its score) in the order to try them."""
         net = sorted((c for c in cands if c.source == "net"), key=lambda c: -self.quality(c.point, c.yaw))
-        return geo[: self.first] + net + geo[self.first :]
+        return net + [c for c in cands if c.source != "net"]
 
 
 def peaks(view: View, k: int = PEAKS, min_q: float = 0.05) -> list[tuple[np.ndarray, float, float]]:
@@ -219,14 +175,9 @@ def peaks(view: View, k: int = PEAKS, min_q: float = 0.05) -> list[tuple[np.ndar
     return [(view.to_xy(us[i], vs[i]), float(angle_to_yaw(ang[vs[i], us[i]])), float(qm[vs[i], us[i]])) for i in best]
 
 
-def hint(net: GraspNet, view: View, use: str = "merge") -> Hint:
-    """``use``: "net" (network peaks only, ranked by quality), "merge" (peaks + geometric grid, combined
-    score), "rescore" (geometric grid only, combined score) or "fallbackK" (the best K geometric
-    candidates first, unchanged; the network's peaks next, as the retries after a miss)."""
-    view.maps = net(view.rgb, view.height)
-    fallback = use.startswith("fallback")
-    seeds = [(xy, yaw) for xy, yaw, _ in peaks(view)] if use in ("net", "merge") or fallback else []
-    return Hint(seeds, use != "net", view, first=int(use.removeprefix("fallback") or 1) if fallback else 0)
+def hint(net: GraspNet, view: View) -> Hint:
+    view.maps = net(view.height)
+    return Hint([(xy, yaw) for xy, yaw, _ in peaks(view)], view)
 
 
 # -- default source for the planning layer -------------------------------------------------------
@@ -235,7 +186,7 @@ _failed = False
 
 
 def model() -> GraspNet | None:
-    """The network ``DDC_GRASP_NET`` names (a file in models/ or a path; default ``DEFAULT_MODEL``, "off": none), loaded once."""
+    """The depth model ``DDC_GRASP_NET`` names (default ``DEFAULT_MODEL`` in models/, or a path; "off": none), loaded once."""
     global _net, _failed
     if _net is None and not _failed:
         name = os.environ.get("DDC_GRASP_NET", DEFAULT_MODEL)
@@ -246,23 +197,18 @@ def model() -> GraspNet | None:
             return None
         try:
             _net = GraspNet(path)
-            if _net.channels != 1:
-                raise ValueError(f"{path.name} wants RGB; planning's view is depth only")
         except Exception as e:  # no model / no onnxruntime: geometry only
             _net, _failed = None, True
             log.warning("grasp net unavailable (%s): grip candidates from geometry only", e)
     return _net
 
 
-def candidate_source(pts: np.ndarray, others: dict[str, np.ndarray], use: str = "fallback1") -> Hint | None:
-    """Planning's default: a depth-only virtual top-down view rendered from the object's and its
-    neighbours' base-frame points (what ``plan_grasp`` gets; the table is height 0)."""
+def candidate_source(pts: np.ndarray, others: dict[str, np.ndarray]) -> Hint | None:
+    """The network's grips for the object made of ``pts``, on a top-down depth view of it and its neighbours
+    (the table is height 0); None without the model."""
     net = model()
     if net is None or len(pts) < 5:
         return None
-    centre = pts[:, :2].mean(0)
-    size = view_size(pts)
     near = [Q for Q in others.values() if len(Q)]
-    allp = np.concatenate([pts, *near]) if near else pts
-    view = topdown(allp, None, centre, size, obj_pts=pts)
-    return hint(net, view, use)
+    view = topdown(np.concatenate([pts, *near]) if near else pts, pts[:, :2].mean(0), view_size(pts), obj_pts=pts)
+    return hint(net, view)

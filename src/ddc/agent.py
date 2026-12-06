@@ -612,12 +612,13 @@ class Agent:
         tried: list[planning.GraspCandidate] = []
         for attempt in range(1, 4):  # the planner's candidates, best first; a miss looks again and moves on
             self._close_up(seen)
-            plan = self._grasp_plan(seen, n=3 + len(tried))
-            fresh = [] if isinstance(plan, planning.Failure) else [
-                c for c in plan if all(np.linalg.norm(c.point[:2] - q.point[:2]) > 0.01 for q in tried)]  # a miss: elsewhere
-            # after a miss the grasp network's grips first (planning.plan_grasp lists them only as retries)
+            # First geometry's best feasible grip; the grasp network only after a miss, or when geometry has none
+            # (it lists its grips first then): docs/grasp-net.md.
+            plan = self._grasp_plan(seen, n=3 + len(tried), net=bool(tried))
+            if not tried and isinstance(plan, planning.Failure) and isinstance(p := self._grasp_plan(seen, net=True), list):
+                plan = p
             cand = plan if isinstance(plan, planning.Failure) else next(
-                (c for c in fresh if c.source == "net" and tried), None) or next(iter(fresh), None)
+                (c for c in plan if not any(planning.same_grip(c, q) for q in tried)), None)  # a miss: another grip
             if not isinstance(cand, planning.GraspCandidate):
                 self._record("pick", target, False, loc.position)
                 return {**self._why(cand), **({"attempts": attempt - 1} if attempt > 1 else {})} if cand else {
@@ -701,8 +702,9 @@ class Agent:
         """Points of every object on the table except ``skip`` and the held one."""
         return {t.id: self._points(t) for t in self.world.objects() if t.id not in (skip, self.world.held)}
 
-    def _grasp_plan(self, t: Track, n: int = 3):
-        return planning.plan_grasp(self._points(t), self._others(t.id), self.skills.feas, n)
+    def _grasp_plan(self, t: Track, n: int = 3, net: bool = False):
+        return planning.plan_grasp(self._points(t), self._others(t.id), self.skills.feas, n,
+                                   source=planning.candidate_source if net else None)
 
     def _can_pick(self, t: Track) -> str:
         """The planner's verdict for the world note and look(): 能抓, or 不能抓 and why. Cached per frame."""

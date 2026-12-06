@@ -205,12 +205,12 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
                source=None) -> list[GraspCandidate] | Failure:
     """Up to ``n`` feasible grip candidates for the object made of ``pts`` (base frame, N x 3), best first;
     ``others``: id -> points of every other object (obstacles for the fingers, may lie on top).
-    ``source``: (pts, others) -> a hint (``grasp_net.Hint``: extra seeds, keep the grid or not, final
-    score, order) or None; default ``candidate_source`` (the grasp network's grips as retries), ``False`` = geometry only."""
+    ``source``: (pts, others) -> a hint (``grasp_net.Hint``: extra seeds checked like the grid's, and the order to
+    try them in) or None, e.g. ``candidate_source`` (the grasp network); none: geometry only."""
     if (k := covered_by(pts, others)) is not None:
         return Failure("covered", {"by": k})
     hint = None
-    if (source := candidate_source if source is None else source):
+    if source:
         try:
             hint = source(pts, others)
         except Exception:  # the network is a bonus: geometry alone still plans
@@ -232,7 +232,7 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
     g = np.vstack([g, centroid]) if np.linalg.norm(P[:, :2] - centroid, axis=1).min() < 0.004 else g
     cands, min_width = [], np.inf
     died = {"covered": {}, "crowded": {}, "too_flat": {}}  # why grips that fit the fingers were dropped: reason -> {who: count}
-    groups = [(yaw, g, False, "geometry") for yaw in YAWS] if hint is None or hint.grid else []
+    groups = [(yaw, g, False, "geometry") for yaw in YAWS]
     groups += [(yaw, centroid[None], True, "geometry") for yaw in YAWS] if _in_hole(P[:, :2], centroid) else []  # across the whole ring
     groups += [(yaw, np.array([xy]), False, "net") for xy, yaw in (hint.seeds if hint else [])]  # network grips go through the same checks
     for yaw, cs, across, src in groups:
@@ -289,8 +289,6 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
                 continue
             p = mid * a + nc * b
             score = np.linalg.norm(p - centroid) / 0.02 + width / MAX_GRASP_WIDTH - min(top, 0.03) / 0.03  # near the centroid, narrow, tall
-            if hint is not None:
-                score = hint.score(p, yaw, score)
             cands.append(GraspCandidate(np.array([p[0], p[1], top]), float(width), float(yaw), float(score), open_w=float(open_w), source=src))
     if not cands:
         n = {r: sum(d.values()) for r, d in died.items()}
@@ -410,4 +408,4 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
 
 from . import grasp_net  # noqa: E402
 
-candidate_source = grasp_net.candidate_source  # geometry's best first, the grasp network's grips as retries; DDC_GRASP_NET=off: geometry only
+candidate_source = grasp_net.candidate_source  # the grasp network's grips (Agent.pick's retries); None without its model

@@ -721,3 +721,39 @@ def test_wrist_mode_user_axes_are_the_overhead_calibration_axes_and_a_turned_vie
     agent.resolver = Resolver()
     assert agent._resolve("左边那个")
     assert seen["rgb"][39, 59, 0] == 255 and seen["bbox"] == (51, 34, 57, 38)
+
+
+def test_pick_retries_with_the_grasp_networks_grip_after_a_miss(make_agent, monkeypatch):
+    """The first try is geometry's best grip and the network is not asked; after a miss the next try is an untried
+    grip of the grasp network (source "net"). Without the network (its source gives nothing) every try is
+    geometry's, as before."""
+    import ddc.agent as agent_mod
+
+    calls = []
+
+    def network(pts, others):
+        calls.append(1)
+
+        class Hint:  # one grip on the middle at 50 degrees: geometry's own yaws are multiples of 15
+            seeds = [(pts[:, :2].mean(0), np.radians(50))]
+
+            def order(self, cands):
+                return [c for c in cands if c.source == "net"] + [c for c in cands if c.source != "net"]
+
+        return Hint()
+
+    for source in (network, lambda *_: None):
+        monkeypatch.setattr(agent_mod.planning, "candidate_source", source)
+        calls.clear()
+        s = Script({"tool_calls": [call("pick", target="绿色")]}, {"content": "没抓住。"})
+        agent = make_agent(s)
+        tries = []
+        monkeypatch.setattr(agent.skills, "grasp", lambda p, w, yaw, *a, **k: tries.append((np.array(p), yaw, len(calls))) or False)
+        agent.handle("拿起绿色的")
+        assert tool_results(s)[0]["reason"] == "grasp_missed" and len(tries) == 3
+        yaws_15 = [abs(np.sin(12 * y)) < 1e-6 for _, y, _ in tries]  # on geometry's 15-degree yaw grid
+        assert yaws_15[0] and tries[0][2] == 0  # the first try: geometry, the network not even run
+        if source is network:
+            assert not yaws_15[1] and abs(np.sin(tries[1][1] - np.radians(50))) < 1e-6 and calls  # then the network's
+        else:
+            assert all(yaws_15)
