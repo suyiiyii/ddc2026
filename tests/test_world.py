@@ -265,7 +265,11 @@ def test_look_reads_the_world_model_and_the_prompt_lists_it(world, world_agent):
     assert sorted(o["name"] for o in res["objects"]) == sorted(NAMES.values())
     assert all(o["name_confidence"] == 0.9 and len(o["size_cm"]) == 3 for o in res["objects"])
     system = s.requests[0]["messages"][0]["content"]
-    assert "世界模型（版本" in system and "红色方块" in system and "能抓" in system
+    if agent.snapshots:  # snapshot mode: an honest list of what is in view now, no planning in the note (look plans)
+        assert "现在看得见的" in system and "红色方块" in system and "编号会变" in system and "编号跨轮不变" not in system
+        assert all("can_pick" in o for o in res["objects"])
+    else:
+        assert "世界模型（版本" in system and "红色方块" in system and "能抓" in system
 
 
 def test_unmatched_description_is_resolved_once_and_written_back(world, world_agent):
@@ -346,6 +350,10 @@ def test_run_log_files_and_trace(world, world_agent, tmp_path, capsys):
     namer.close()
     run = tmp_path / "run"
     events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
+    if agent.snapshots:  # the world rebuilt from the utterance's look and from settle's, each right before it
+        steps = [e["step"] for e in events]
+        assert [steps[i + 1] for i, x in enumerate(steps) if x == "snapshot"] == ["perceive", "perceive"]
+        events = [e for e in events if e["step"] != "snapshot"]
     assert [e["step"] for e in events] == ["user", "perceive", "agent_image", "preface", "tool_start", "wait_naming", "tool", "tool", "perceive", "reply", "summary"]
     assert all(e["utterance_id"] == "u001" for e in events)
     assert events[-1]["llm"]["agent"]["n"] == 2 and "对话模型 2 次" in events[-1]["text"] and agent.summary == {k: v for k, v in events[-1].items() if k not in ("ts", "utterance_id", "step")}
@@ -453,3 +461,110 @@ def test_jitter_is_not_a_move_a_push_is_one():
         w.observe([seg(0.33, 0.10 + 0.001 * i)], f"p{i}")  # pushed 3 cm
     assert events.count("moved") == 1
     np.testing.assert_allclose(w.get("A").position[:2], (0.33, 0.10), atol=0.003)
+
+
+def _teleport(world, body, xyz):
+    adr = world.model.joint(f"{body}_free").qposadr[0]
+    world.data.qpos[adr : adr + 3] = xyz
+    world.data.qvel[:] = 0
+    world.settle(0.5)
+
+
+def _results(s):
+    return [json.loads(m["content"]) for m in s.requests[-1]["messages"] if m["role"] == "tool"]
+
+
+@pytest.fixture
+def snapshot_agent(world, world_agent, monkeypatch):
+    """world_agent in snapshot mode, with the namer standing in: whatever a look leaves unnamed is named from the truth."""
+    monkeypatch.delenv("DDC_WORLD_MEMORY", raising=False)
+
+    def make(script, **kw):
+        agent = world_agent(script, **kw)
+        assert agent.snapshots
+        step = agent.fast.step
+        agent.fast.step = lambda: (ids := step(), name_from_truth(world, agent.world))[0]
+        return agent
+
+    return make
+
+
+def test_snapshot_a_ghost_does_not_survive_an_utterance(world, world_agent, snapshot_agent):
+    """Real 12-06: a 白色卡片 seen once stayed in the world and blocked a free 斜口钳. Now each utterance starts from the
+    current frame: an object nothing in it shows is gone."""
+    s = Script({"tool_calls": [call("look")]}, {"content": "有四样。"})
+    agent = snapshot_agent(s)
+    w = agent.world
+    with w.changed:
+        k = w._add(Segment(Located(np.array([0.33, -0.15, 0.02]), 0.02, 400, 0.085, 0.055, 0.0), (0, 0, 1, 1), None, np.zeros(14)), "ghost", 0.0)
+        w._set_name(w.tracks[k], "白色卡片", confidence=0.9)
+    agent.handle("桌上有什么")
+    (look,) = _results(s)
+    assert sorted(o["name"] for o in look["objects"]) == sorted(NAMES.values()) and w.get(k) is None
+    assert sorted(t.id for t in w.objects()) == ["A", "B", "C", "D"]  # the unmoved ones kept their ids
+
+
+def test_snapshot_a_moved_object_is_picked_where_it_is_now(world, snapshot_agent):
+    s = Script({"tool_calls": [call("pick", target="红色方块")]}, {"tool_calls": [call("place", cid="c2", where="user")]}, {"content": "给你了。"})
+    agent = snapshot_agent(s)
+    old = next(t for t in agent.world.objects() if t.name == "红色方块")
+    _teleport(world, "red_block", [*(old.position[:2] + [0.0, -0.08]), 0.03])  # moved by hand between utterances
+    now = world.object_pose("red_block")[:2, 3].copy()
+    grasps = []
+    grasp = agent.skills.grasp
+    agent.skills.grasp = lambda point, *a, **kw: (grasps.append(np.array(point)), grasp(point, *a, **kw))[1]
+    agent.handle("把红色方块递给我")
+    assert [r["ok"] for r in _results(s)] == [True, True]
+    assert np.linalg.norm(grasps[0][:2] - now) < 0.02  # where it is now, not where the world had it
+    assert agent.world.get(old.id) is None or np.linalg.norm(agent.world.get(old.id).position[:2] - old.position[:2]) > 0.05
+
+
+def test_snapshot_keeps_the_held_object(world, snapshot_agent):
+    agent = snapshot_agent(Script())
+    red = next(t.id for t in agent.world.objects() if t.name == "红色方块")
+    assert agent.run_tool("pick", {"target": red})["ok"]
+    agent._perceive("test", snapshot=True)
+    assert agent.world.held == red and agent.world.get(red) is not None and agent.world.get(red).name == "红色方块"
+    assert sorted(t.id for t in agent.world.objects()) == ["A", "B", "C", "D"]  # held + the three still on the bench
+
+
+def test_snapshot_history_is_the_name_list_diff(world, snapshot_agent):
+    s = Script({"tool_calls": [call("history")]}, {"tool_calls": [call("look", cid="c2")]}, {"content": "少了黄色方块。"})
+    agent = snapshot_agent(s)
+    agent._perceive("before", snapshot=True)  # the previous snapshot: all four
+    _teleport(world, "yellow_block", [1.5, 1.5, 0.05])  # someone took it away
+    agent.handle("桌上少了什么")
+    hist, look = _results(s)
+    assert hist["少了"] == {"黄色方块": 1} and hist["多了"] == {} and hist["before"]["黄色方块"] == 1
+    assert "events" not in hist and "黄色方块" not in hist["now"]
+    assert look["changes"].startswith("少了 黄色方块")
+    assert "少了 黄色方块" in s.requests[0]["messages"][0]["content"]  # the prompt's note says it too
+
+
+def test_snapshot_height_map_kept_only_over_moves_that_touch_nothing(world, snapshot_agent):
+    """The mid-level tools' height map keeps cells the hand hides (their last reading) within a run of moves that touch
+    nothing (move_tcp / nudge / point / go_pose); any other action starts it afresh from the current frame."""
+    agent = snapshot_agent(Script())
+    red = next(t for t in agent.world.objects() if t.name == "红色方块")
+    x, y = red.position[:2]
+    before = agent.run_tool("height_at", {"x": x, "y": y})["top_m"]
+    assert before > 0.02
+    hm = agent._hmap
+    res, _, _ = agent._tool_step("move_tcp", {"x": x, "y": y, "z": 0.16, "override": "true", "reason": "test"}, 1, None)  # over it: the hand hides it from above
+    assert res["ok"] and agent._hmap is hm, res  # a snapshot, the height map kept
+    assert agent.run_tool("height_at", {"x": x, "y": y})["top_m"] == pytest.approx(before, abs=0.005)  # still known under the hand
+    agent._perceive("push", snapshot=True)  # an action that may have moved things: afresh
+    assert agent._hmap is not hm
+
+
+def test_snapshot_waits_while_holding(world, snapshot_agent):
+    """After a pick the arm (and what it holds) hangs over the bench and hides part of it: no snapshot then; placing plans
+    on the look from before the pick. The place (hand empty again) rebuilds the world."""
+    s = Script({"tool_calls": [call("pick", target="红色方块")]}, {"tool_calls": [call("place", cid="c2", where="user")]}, {"content": "给你了。"})
+    agent = snapshot_agent(s)
+    whys = []
+    snapshot = agent._snapshot
+    agent._snapshot = lambda why, *a, **kw: (whys.append(why), snapshot(why, *a, **kw))[1]
+    agent.handle("把红色方块递给我")
+    assert [r["ok"] for r in _results(s)] == [True, True]
+    assert whys == ["utterance", "place", "settle"]

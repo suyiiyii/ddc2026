@@ -21,9 +21,10 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
@@ -56,6 +57,14 @@ HELD_Z = 0.10  # a top surface this high is in the gripper, not on the table
 # it, is that object. At the default transit (TCP 0.10 m) a 4 cm block hangs with its top at 0.095, under HELD_Z.
 IN_HAND_DZ = 0.025
 GONE_STANDING = 0.15  # footprint seen with less than this share still standing: the object left
+SAME_SPOT_M = 0.02  # snapshot mode: an object seen this near where the last snapshot had the same thing keeps its id and name
+
+
+def memory_on() -> bool:
+    """``DDC_WORLD_MEMORY=on``: the world model remembers across looks (tracks, misses, moves). Default off, snapshot
+    mode (主人 2026-12-06 「嗯，去掉吧」): every utterance and every arm action rebuilds the world from the current frame;
+    real arm 12-06 19-21h, 7 of 14 failed picks came from the memory (ghosts, stale positions, duplicates)."""
+    return os.environ.get("DDC_WORLD_MEMORY", "off") == "on"
 FAST_SCORE = 0.25  # YOLOE score threshold of the fast layer (scripts/eval_perception.py --score to compare)
 
 
@@ -130,6 +139,9 @@ class WorldModel:
         self.occupancy = None  # the geometry fast layer's height map (ddc.occupancy.HeightMap), else None
         self.listeners: list[Callable[[dict], None]] = []  # e.g. RunLog.world: one dict per change
         self.events: deque[dict] = deque(maxlen=EVENTS_KEPT)  # the last changes, each with its time "t"
+        self.snapped = False  # reset() and nothing observed since: the world is being rebuilt
+        self.names_before: Counter | None = None  # the previous snapshot's names (with counts): what 多了 / 少了 compares to
+        self._reuse: list[Track] = []  # the previous snapshot's objects: one seen again at the same spot keeps its id
 
     # -- reading ---------------------------------------------------------------------------------
     def get(self, tid: str) -> Track | None:
@@ -151,7 +163,32 @@ class WorldModel:
         with self.changed:
             return self.changed.wait_for(lambda: not self.pending(), timeout)
 
+    def names(self) -> Counter:
+        """Names of the objects on the bench now (not the one in the hand), with counts."""
+        with self._lock:
+            return Counter(t.name or "没认出的物体" for t in self.tracks.values() if t.present and t.id != self.held)
+
+    def changes(self) -> dict | None:
+        """What is on the bench now and was not in the previous snapshot (多了), and the other way round (少了): names
+        with counts, no positions. None before a second snapshot."""
+        if self.names_before is None:
+            return None
+        now = self.names()
+        return {"多了": dict(now - self.names_before), "少了": dict(self.names_before - now)}
+
     # -- writing ---------------------------------------------------------------------------------
+    def reset(self) -> None:
+        """Snapshot mode: forget every object but the one in the hand; the next observation builds the world afresh. What
+        survives: the previous snapshot's names (``changes``) and its objects, only to keep the id (and name) of one seen
+        again at the same spot (``_add``). A reset before anything was observed since the last keeps the last's."""
+        with self._lock:
+            if not self.snapped:
+                gone = [t for t in self.tracks.values() if t.present and t.id != self.held]
+                self.names_before, self._reuse = self.names(), gone
+            self.tracks = {k: t for k, t in self.tracks.items() if k == self.held}
+            self.snapped = True
+            self._emit("snapshot", kept=self.held)
+
     def _emit(self, kind: str, t: Track | None = None, **extra) -> None:
         self.version += 1
         ev = {"kind": kind, "version": self.version, **extra}
@@ -177,6 +214,7 @@ class WorldModel:
         ``assign`` (catalog fast layer): the known object each segment is, whatever its place (None: match as usual)."""
         with self._lock:
             now = time.time()
+            self.snapped = False
             if frame is not None:
                 self.frame, self.frame_T, self.frame_seq, self.frame_at = frame, T_base_cam, self.frame_seq + 1, now
             free = {k: t for k, t in self.tracks.items() if k != self.held}
@@ -262,9 +300,21 @@ class WorldModel:
             return out  # type: ignore[return-value]
 
     def _add(self, s: Segment, source: str, now: float) -> str:
-        k = letter(self._ids_used)
-        self._ids_used += 1
+        p = s.located.position[:2]
+        old = min((t for t in self._reuse if t.id not in self.tracks and float(np.linalg.norm(t.position[:2] - p)) <= SAME_SPOT_M
+                   and (t.name == s.name if s.name is not None else _similarity(t.appearance, s.appearance) >= APPEARANCE_SAME)),
+                  key=lambda t: float(np.linalg.norm(t.position[:2] - p)), default=None)
+        if old is None:
+            k = letter(self._ids_used)  # never a letter another object had: a namer answer for that one must not land here
+            self._ids_used += 1
+        else:
+            k = old.id
+            self._reuse.remove(old)
         t = Track(k, s.located, s.bbox, s.mask, s.appearance, s.area, now, source, s.crop, frame_seq=self.frame_seq)
+        if old is not None:  # the same thing at the same spot: its name, and what the user confirmed about it
+            t.name, t.category, t.attributes, t.name_confidence = old.name, old.category, old.attributes, old.name_confidence
+            t.named_at, t.named_by, t.pending, t.asked_turn, t.confirmed = old.named_at, old.named_by, old.pending, old.asked_turn, old.confirmed
+            t.rev = old.rev
         self.tracks[k] = t
         if s.name is not None:
             self._set_name(t, s.name, confidence=s.confidence, by=source)
@@ -575,6 +625,9 @@ class FastPerception:
         others = [o.cover for o in self.world.tracks.values() if o is not t and o.present and o.id != self.world.held]
         theirs = np.isin(_point_keys(xy[ok][at]), np.concatenate(others) if others else np.zeros(0, np.int64))
         return float((~theirs).mean()) * at.mean() < GONE_STANDING
+
+    def forget(self) -> None:
+        """Snapshot mode (``WorldModel.reset``): drop what this layer keeps about earlier frames; the next step sees afresh."""
 
     def maybe_step(self) -> list[str] | None:
         """``step()`` unless it ran within ``period`` s; None when skipped."""

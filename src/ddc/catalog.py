@@ -38,7 +38,7 @@ from .interfaces import RGBDFrame
 from .occupancy import CELL_M, X_RANGE, Y_RANGE, arm_line, base_xyz
 from .perception import Detection, Located, locate
 from .vlm import VLMError, downscale
-from .world import Segment, appearance, box_mask, crop, footprint_xy, segment_of
+from .world import Segment, appearance, box_mask, crop, footprint_xy, memory_on, segment_of
 
 log = logging.getLogger(__name__)
 
@@ -275,12 +275,15 @@ class CatalogFastPerception(GeometryFastPerception):
         self._again = False
         self._refresh_at = -np.inf
         self._view: np.ndarray | None = None  # T_base_cam of the last call's frame
+        self.latest: tuple | None = None  # (frame, T_base_cam) of the last step
         self.done = threading.Condition()
         self.calls = 0  # finished catalog calls
         self.vlm_seconds = 0.0
         self.unregistered: list[dict] = []  # 未登记 bumps reported: {"position_m", "size_cm"}
         self._bumps: list[np.ndarray] = []  # last call's candidates (base xy)
-        self.miss_limit = MISSES
+        self.miss_limit = MISSES if memory_on() else 1  # snapshot mode: what this call does not report is not there
+        self.snap_at = -np.inf  # time.time() of the last snapshot (forget): a call on a frame from before it is dropped
+        self.merged = 0  # catalog calls whose answer went into the world model
         self._seen: tuple | None = None  # (frame, T_base_cam) of the call being merged
         self._dropped: set[str] = set()  # entries that call reported but whose box was dropped on the way
         self.paused = False  # the arm is lent (Agent._quiet): no call starts, one in flight is dropped
@@ -294,6 +297,7 @@ class CatalogFastPerception(GeometryFastPerception):
         t0 = time.monotonic()
         frame = self.camera.read()
         T = self.T() if callable(self.T) else self.T
+        self.latest = (frame, T)  # this step's frame: the objects come later (the call), the height map from this one now
         with self._mx:
             changed, _ = self.look_changed(frame, T, arm_line(self.arm), t0)
         if changed or self._again or t0 - self._refresh_at >= REFRESH_EVERY_S or self._moved(T):
@@ -327,13 +331,28 @@ class CatalogFastPerception(GeometryFastPerception):
         return float(np.linalg.norm(T[:3, 3] - self._view[:3, 3])) > VIEW_M or np.degrees(np.arccos(np.clip(c, -1, 1))) > VIEW_DEG
 
     def settle(self, timeout: float = SETTLE_S) -> bool:
-        """Wait for a catalog call: the one in flight, else a new one on a fresh frame. True if one finished."""
-        n = self.calls
-        if not self.refreshing:
-            self._again = True
-            self.step()
-        with self.done:
-            return self.done.wait_for(lambda: self.calls > n, timeout)
+        """Wait for a catalog call that goes into the world model: the one in flight, else a new one on a fresh frame; one
+        dropped (a frame from before a snapshot, or a pick during it) is followed by a new one. True if one went in."""
+        end, n = time.monotonic() + timeout, self.merged
+        while (left := end - time.monotonic()) > 0:
+            c = self.calls
+            if not self.refreshing:
+                self._again = True
+                self.step()
+            with self.done:
+                if not self.done.wait_for(lambda: self.calls > c, left):
+                    return False
+            if self.merged > n:
+                return True
+            if not self._again:  # failed (the model is down): asking again now will not help
+                return False
+        return False
+
+    def forget(self) -> None:
+        """Snapshot: the height map afresh, a new call on the next step, and a call in flight on an older frame dropped.
+        The last call's bump candidates stay (a 未登记 needs two calls in a row); what was reported goes."""
+        super().forget()
+        self.snap_at, self._again, self.unregistered = time.time(), True, []
 
     def masks(self, rgb: np.ndarray, max_share: float | None = None) -> list[np.ndarray]:
         with self._yolo:
@@ -368,8 +387,8 @@ class CatalogFastPerception(GeometryFastPerception):
             with self._mx:
                 # The arm picked or put something down while the model looked: the frame shows the old bench (a picked
                 # object would come back as a ghost where it lay). Drop it; the next step looks again.
-                if any(e["t"] >= taken and e["kind"] in ("held", "placed") for e in list(self.world.events)):
-                    self._again = True
+                if any(e["t"] >= taken and e["kind"] in ("held", "placed") for e in list(self.world.events)) or taken < self.snap_at:
+                    self._again = True  # a frame from before the last snapshot is the bench as it was, not as it is
                     return
                 self._dedupe()
                 assign, keep = self._assign(segs, ents)
@@ -402,6 +421,7 @@ class CatalogFastPerception(GeometryFastPerception):
                 for n, k, a in zip(notes, self.ids, assign):
                     log.info("catalog %s: kept -> %s%s", n, k, " (assigned by entry)" if a else "")
                 self._unregistered(cells)
+                self.merged += 1
         except VLMError:
             log.exception("catalog call failed")
         except Exception:  # noqa: BLE001 - a background thread must not die silently

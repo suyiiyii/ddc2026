@@ -80,6 +80,13 @@ class GeometryFastPerception(YoloeFastPerception):
         self._claimed = np.zeros(0, int)  # cells of this frame's segments
         self.noise = 0.0  # the table's depth noise in the last frame (``table_noise``)
 
+    def forget(self) -> None:
+        """A new height map (cells under the arm kept their last reading: not across a snapshot) and no footprints; the
+        table plane stays (calibration, not memory)."""
+        self.map = self.world.occupancy = HeightMap()
+        self.footprint, self.partial, self.absorbed = {}, set(), set()
+        self.ids, self._claimed, self._full_at = None, np.zeros(0, int), -np.inf
+
     def look_changed(self, frame, T, line, t0: float) -> tuple[bool, bool]:
         """Update the height map from ``frame``: (changed since the last frame, due for a full pass). A full pass also
         refits the table plane from the cells confirmed flat."""

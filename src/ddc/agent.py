@@ -33,7 +33,7 @@ from .skills import FINGERTIP_BELOW_TCP, GRIP_FORCE_MIN_N, REACH_LIMIT_M, FindRe
 from .vlm import Transport, _http_post, numbered
 from .geometry import invert, make_transform, transform_points
 from .occupancy import CELL_M, ELEVATED_M, X_RANGE, Y_RANGE, HeightMap, arm_line, base_xyz, fit_plane, height
-from .world import FastPerception, mosaic, Segment, Track, WorldModel, _alike, appearance, box_mask, metric_area, segment_of, bbox_of
+from .world import FastPerception, mosaic, Segment, Track, WorldModel, _alike, appearance, box_mask, memory_on, metric_area, segment_of, bbox_of
 
 log = logging.getLogger(__name__)
 
@@ -88,6 +88,16 @@ STOP_WORDS = ("停", "别动", "stop", "Stop", "STOP")  # a sentence with one of
 SETTLE_OK = ("NORMAL", "NO_SOLUTION")  # arm_status in which the agent still moves on its own (put down, park)
 LEFTOVER_SPOT = {"user": "你面前的桌上", "back": "原来拿起它的位置"}  # where _settle's put-down goes, in words
 MOVED_RAD = 0.01  # a joint further than this from where it was before a tool: the tool moved the arm
+# Snapshot mode (DDC_WORLD_MEMORY off): the lines of SYSTEM that promised a world remembered across looks, made honest.
+SNAPSHOT_LINES = {
+    "编号跨轮不变，同一个物体一直是同一个编号。":
+        "编号只在最新这次看到的清单里有效：每句话开始、每个动作之后都会重新看桌面，挪过的东西编号会变，别沿用之前的编号，以最新的清单或 look 为准。",
+    "下面有世界模型清单时，它由感知持续更新：":
+        "下面的清单只是这一刻相机看得见的东西（没有记忆：看不见的就是不知道，被挡住的不在清单里）：",
+}
+STILL_MOVES = frozenset({"point", "move_tcp", "nudge", "go_pose"})  # touch nothing: the height map under the hand stays
+NO_WORLD_TOOLS = frozenset({"recall", "get_state", "set_gripper", "go_home", "go_pose", "save_pose", "drawer_lookup",
+                            "open_drawer", "close_drawer"})  # need no objects: never wait for the snapshot's catalog call
 VIEW_NOTE = "\n- 用户消息里附的俯拍图上，物体轮廓里写的编号就是世界模型清单的编号；位置、尺寸以清单数字为准，图用来看清单里没有的信息（乱不乱、倒没倒、是什么样子）和核对清单。"
 OVERHEAR = f"""
 - 你在持续收音，会听到队友之间的闲聊，转写可能有错字。只有当这句话是对你说的（叫了"小臂"，或明显是要机械臂做事、在问你问题）才处理；否则不要调用工具，只回复 {IGNORE}"""
@@ -154,6 +164,9 @@ TOOLS = [
      {"id": {"type": "string", "description": "可选：物体编号（如 A）或名字，已经不在桌上的也能查"},
       "since_s": {"type": "number", "description": "可选：只看最近这么多秒"}}),
 ]
+HISTORY_SNAPSHOT = ("查桌上多了 / 少了什么：现在看得见的东西（名字和个数）和上一次看时的对比（多了、少了），外加机械臂自己的动作记录。"
+                    "不跟踪单个物体，没有位置历史。用来回答「桌上多了什么」「少了什么」「刚才你动了什么」。只看不动。",
+                    {"id": {"type": "string", "description": "不用填"}, "since_s": {"type": "number", "description": "可选：机械臂动作记录只看最近这么多秒"}})
 # Only offered when a drawer box is set up (Agent.drawers).
 DRAWER_TOOLS = [
     ("drawer_lookup", "查零件箱清单：某样东西在哪个抽屉（抽屉编号如 r1c2：第1行=最下面一行，第2列）。query 为空时列出全部抽屉的内容。", {"query": "物品描述，可为空"}),
@@ -396,6 +409,8 @@ class Agent:
     scan_pose: str | None = None  # --overview wrist: the fast layer's camera rides on the arm; every look is taken from this pose
     auto_park: bool = field(default_factory=_env_auto_park)  # DDC_AUTO_PARK: _settle parks (and re-perceives) after each reply
     close_up: bool = True  # DDC_CLOSEUP: look again close up before each grasp (_close_up)
+    snapshots: bool = field(default_factory=lambda: not memory_on())  # DDC_WORLD_MEMORY off: the world is the latest look (_snapshot)
+    _snap_waited: bool = True  # snapshot mode: a tool already waited for this snapshot's catalog call (or there is none)
     _utterance: str = ""  # the one being handled (a stop word in it: the arm never moves to look)
     _look_due: bool = False  # scan mode, overhearing: the utterance's look waits until a tool shows it was for us
     runlog: RunLog = field(default_factory=RunLog)
@@ -429,6 +444,11 @@ class Agent:
         return self.manip or self.skills
 
     @property
+    def _snapping(self) -> bool:
+        """Snapshot mode in effect: world mode (a fast layer); the on-demand detectors look at everything each time anyway."""
+        return self.snapshots and self.fast is not None
+
+    @property
     def _lendable(self) -> bool:
         """The teammate's flows can run: the real arm (``RosArm.lend``), not read-only."""
         return not self.readonly and hasattr(self.skills.arm, "lend")
@@ -453,7 +473,7 @@ class Agent:
             raise
         finally:
             self._join("_heights_job")
-            if self.fast is not None or self.world.objects():  # planning per object (~0.7 s each in the sim), off the next utterance's path
+            if not self._snapping and (self.fast is not None or self.world.objects()):  # planning per object (~0.7 s each in the sim), off the next utterance's path
                 self._note_job = threading.Thread(target=self._world_note, name="world-note", daemon=True)
                 self._note_job.start()
             self.summary = self.runlog.end(reply)
@@ -523,11 +543,15 @@ class Agent:
         # then the look waits for the first tool call (the model took it as meant for us).
         self._look_due = bool(self.scan_pose and self.overhear)
         if not self._look_due:
-            self._perceive("utterance", fresh=bool(self.scan_pose), wait=False)  # the preface does not wait for the height map
+            # the preface does not wait for the height map; a snapshot always looks (a console idle step is not this utterance's)
+            self._perceive("utterance", fresh=bool(self.scan_pose) or self._snapping, wait=False, snapshot=True)
 
     def _prompt(self) -> tuple[str, list, bool]:
         """(system prompt, the TOOLS entries offered, whether each round sees the newest overhead view)."""
         system = SYSTEM + (OVERHEAR if self.overhear else "")
+        if self._snapping:
+            for old, new in SNAPSHOT_LINES.items():
+                system = system.replace(old, new)
         tools = TOOLS
         if self.drawers:
             tools = [tool for tool in TOOLS if tool[0] in DRAWER_TOOL_NAMES] + DRAWER_TOOLS
@@ -539,6 +563,8 @@ class Agent:
             tools = [tool for tool in tools if tool[0] in READONLY_TOOL_NAMES]
             system += READONLY
         tools = [(n, d + "现有位姿：" + "、".join(sorted(self.skills.poses)) + "。" if n == "go_pose" else d, p) for n, d, p in tools]
+        if self._snapping:
+            tools = [(n, *HISTORY_SNAPSHOT) if n == "history" else (n, d, p) for n, d, p in tools]
         image = os.environ.get("DDC_AGENT_IMAGE", "on") != "off"  # each round sees the newest overhead view
         system += (VIEW_NOTE if image else "") + self._world_note()
         return system, tools, image
@@ -552,7 +578,7 @@ class Agent:
         self.runlog.event("tool_start", name=name, args=args, frame=view)
         if self._look_due and name != "recall":
             self._look_due = False
-            self._perceive("utterance")
+            self._perceive("utterance", snapshot=True)
         q0 = self.skills.arm.joint_angles() if name in MOTION_TOOLS else None
         t0 = time.monotonic()
         result = self.run_tool(name, args)
@@ -562,7 +588,15 @@ class Agent:
             self.runlog.frame(f"{n:02d}-{name}-image", shown)
         dt = time.monotonic() - t0
         self.timings.append((name, dt))
-        if q0 is not None and not result.get("ok") and np.max(np.abs(self.skills.arm.joint_angles() - q0)) > MOVED_RAD:
+        moved = q0 is not None and np.max(np.abs(self.skills.arm.joint_angles() - q0)) > MOVED_RAD
+        if (self._snapping and q0 is not None and (moved or result.get("ok")) and not (self.scan_pose and name in KEEP_POSE)
+                and not self.m.state()["holding"]):
+            # Snapshot mode: after every arm action the world is rebuilt from a new look (with the camera on the arm not
+            # after a move that is to stay where it is: the look would take the arm away from there). Not while holding:
+            # the arm over the bench hides part of it, and the look before the pick is what placing must plan on
+            # (sim bench clutter-2 12-06: a snapshot right after the pick lost the hidden objects, place failed 3 times).
+            self._perceive(name, snapshot=True, keep_heights=name in STILL_MOVES)
+        elif moved and not result.get("ok"):
             # The arm moved and something went wrong (missed grasp, knocked object): look again before the next
             # try. A failure that moved nothing (a lookup that found nothing, a refused target) changed nothing
             # to look at. After a success the world model is already right (hold / release), and the next
@@ -646,7 +680,7 @@ class Agent:
             if not res["ok"] and self.m.state()["arm_status"] == "OUTSIDE_SAFETY_BOX":  # never recovers on its own
                 return reply + "（超出安全区，没有回待命位置。请点「回到 READY」。）"
         if not self.scan_pose:  # a look from the scan pose would leave the arm there: the next utterance looks first
-            self._perceive("settle")
+            self._perceive("settle", snapshot=True)
         return reply
 
     def _leftover_order(self) -> list[str]:
@@ -675,12 +709,13 @@ class Agent:
             self.on_tool(name, args, result)
         return result
 
-    def _perceive(self, why: str, fresh: bool = True, wait: bool = True) -> None:
+    def _perceive(self, why: str, fresh: bool = True, wait: bool = True, snapshot: bool = False, keep_heights: bool = False) -> None:
         """Run the fast layer; ``fresh=False`` skips it when it ran within its period (console idle loop).
         ``wait=False``: the height map updates in the background (the arm is not moving); ``_heights`` waits for it.
         With ``scan_pose`` the arm first goes there (the camera's pose comes from the flange, per frame); the
         time it takes is logged as ``scan_s``. No look if it cannot get there: another pose's view would not
-        line up with the masks of earlier looks."""
+        line up with the masks of earlier looks. ``snapshot`` (snapshot mode only): the world is rebuilt from this look
+        (``_snapshot``), only when the look happens: a look that cannot happen (holding, in scan mode) keeps the last one."""
         if self.fast is None:
             return
         extra = {}
@@ -693,15 +728,35 @@ class Agent:
                 self.runlog.event("perceive_skipped", after=why, why="没能到扫描位")
                 return
             extra["scan_s"] = round(time.monotonic() - t0, 3)
+        if snapshot and self._snapping:
+            self._snapshot(why, keep_heights)
         if (self.fast.step() if fresh else self.fast.maybe_step()) is not None:
             if (reg := getattr(getattr(self.fast, "camera", None), "registration", None)) is not None:
                 extra["overhead_reg"] = reg.quality  # live 335 pose from the base-plate tapes (tapes.py)
             self.runlog.event("perceive", after=why, seconds=round(self.fast.seconds, 3), version=self.world.version, **extra)
-            if getattr(self.world.frame, "depth_m", None) is not None:  # the mid-level tools' height map too, the arm as it is now
+            frame, T = getattr(self.fast, "latest", None) or (self.world.frame, self.world.frame_T)  # catalog: this step's frame
+            if getattr(frame, "depth_m", None) is not None:  # the mid-level tools' height map too, the arm as it is now
                 if wait:
-                    self._heights(self.world.frame, self.world.frame_T)
+                    self._heights(frame, T)
                 else:
-                    self._heights_later(self.world.frame, self.world.frame_T)
+                    self._heights_later(frame, T)
+
+    def _snapshot(self, why: str, keep_heights: bool = False) -> None:
+        """Snapshot mode: forget every object but the held one (``WorldModel.reset``), what the fast layer kept of earlier
+        frames, the per-object caches, and the height map (cells under the arm kept their last reading) unless
+        ``keep_heights`` (a move that touched nothing: the hand still hides what it hid). The next step builds anew."""
+        self._join("_note_job")
+        if not keep_heights:
+            self._join("_heights_job")
+            self._hmap, self._free = HeightMap(), None
+        self.world.reset()
+        if (forget := getattr(self.fast, "forget", None)) is not None:
+            forget()
+        self._close.clear()
+        self._missed.clear()
+        self._pts_cache.clear()
+        self._snap_waited = not hasattr(self.fast, "settle")
+        self.runlog.event("snapshot", after=why, kept=self.world.held, heights="kept" if keep_heights else "new")
 
     def _heights_later(self, frame, T) -> None:
         """``_heights(frame, T)`` in the background while the LLM thinks (~0.3 s on the laptop, seconds on the board);
@@ -800,11 +855,26 @@ class Agent:
         for t in objs:
             x, y, _ = t.position
             name = "命名中" if t.pending else f"{t.name} 名字置信{t.name_confidence:.2f}"
-            where = "在手里" if t.id == self.world.held else f"位置({x:.2f},{y:.2f}) {self._can_pick(t)}"
+            # snapshot mode: no planning here (the world is rebuilt on every utterance; look plans what it lists)
+            pick = self._can_pick(t, plan=not self._snapping)
+            where = "在手里" if t.id == self.world.held else f"位置({x:.2f},{y:.2f})" + (f" {pick}" if pick else "")
             lines.append(f"{t.id} {name} {where} 大小{'x'.join(f'{v:g}' for v in t.size_cm())}cm")
         held = self.world.held or "无"
-        return (f"\n- 世界模型（版本 {self.world.version}，只描述现在）：{'；'.join(lines) or '桌上没看到物体'}。"
-                f"手里拿着：{held}。最近操作的物体：{self._last or '无'}。")
+        if not self._snapping:
+            return (f"\n- 世界模型（版本 {self.world.version}，只描述现在）：{'；'.join(lines) or '桌上没看到物体'}。"
+                    f"手里拿着：{held}。最近操作的物体：{self._last or '无'}。")
+        seen = "；".join(lines) or ("正在重新看桌面，先 look" if self.world.snapped else "桌上没看到物体")
+        diff = self._changes_text()
+        return (f"\n- 现在看得见的（只是这一刻的画面，编号随时会变）：{seen}。手里拿着：{held}。最近操作的物体：{self._last or '无'}。"
+                + (f"和上一次看相比：{diff}。" if diff else ""))
+
+    def _changes_text(self) -> str:
+        """多了 / 少了 since the previous snapshot, in words; "" when nothing changed or there is no previous one."""
+        c = self.world.changes()
+        if not c:
+            return ""
+        fmt = lambda d: "、".join(f"{k}×{v}" if v > 1 else k for k, v in d.items())
+        return "，".join(f"{k} {fmt(d)}" for k, d in c.items() if d)
 
     # -- tools -----------------------------------------------------------------------------------
     def run_tool(self, name: str, args: dict) -> dict:
@@ -824,6 +894,9 @@ class Agent:
         fn = getattr(self, f"_t_{name}", None)
         if fn is None:
             return {"ok": False, "error": f"unknown tool {name}"}
+        if not self._snap_waited and name not in NO_WORLD_TOOLS and self.world.snapped:
+            self._snap_waited = True  # once per snapshot: a model that is down must not cost every tool the wait
+            self._await_catalog("重新看")  # the objects of this snapshot are in the catalog call in flight
         args, inner = dict(args), None
         if name == "dry_run" and isinstance(args.get("args"), dict):
             inner = args["args"] = dict(args["args"])
@@ -999,6 +1072,8 @@ class Agent:
             out["note"] = "画面有变化，正在重新认，这份清单可能不是最新的"
         if unreg := getattr(self.fast, "unregistered", None):
             out["unregistered"] = unreg  # 桌上多出来的清单外东西：不认识、不能抓
+        if self._snapping and (diff := self._changes_text()):
+            out["changes"] = diff + "（和上一次看相比）"
         return out
 
     def _t_point(self, target: str) -> dict:
@@ -1712,8 +1787,17 @@ class Agent:
 
     def _t_history(self, id: str = "", since_s: float = 0) -> dict:  # noqa: A002 - the model's parameter name
         """The world model's change timeline (in-memory ring buffer) for one object (id or name), or the latest
-        HISTORY_N changes, plus the arm's own action log over the same span."""
+        HISTORY_N changes, plus the arm's own action log over the same span. Snapshot mode: no timeline (objects are not
+        followed across looks), the names now against the previous snapshot's instead."""
         now, q = time.time(), id.strip()
+        if self._snapping:
+            arm_log = [e.describe() for e in self.log if not since_s or now - e.t <= since_s][-20:]
+            out = {"ok": True, "now": dict(self.world.names()), "robot_log": arm_log}
+            if (c := self.world.changes()) is not None:
+                out.update(before=dict(self.world.names_before), **c)
+            else:
+                out["note"] = "还没有上一次的画面可比"
+            return out
         with self.world.changed:  # the Namer thread appends concurrently
             evs = list(self.world.events)
         if q:  # by id, or every id whose events ever carried that name (so its events from before naming come too)

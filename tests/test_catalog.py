@@ -268,9 +268,10 @@ def test_a_view_change_calls_again():
     assert fl._moved(fl.T)
 
 
-def test_overlay_draws_only_what_this_frame_saw():
+def test_overlay_draws_only_what_this_frame_saw(monkeypatch):
     from ddc.console import Console
 
+    monkeypatch.setenv("DDC_WORLD_MEMORY", "on")  # an object kept while unseen is a memory-mode thing (snapshot mode drops it)
     bench = Bench((0.27, 0.33, 0.05, 0.11, 0.03, (200, 30, 30)), (0.27, 0.33, -0.11, -0.05, 0.03, (30, 30, 200)))
     shapes = [("tape", (0.27, 0.33, 0.05, 0.11, 0.03)), ("tape_big", (0.27, 0.33, -0.11, -0.05, 0.03))]
     world, fl = _layer(bench, lambda: shapes)
@@ -362,7 +363,7 @@ def test_real_look_pose_keeps_what_lies_under_the_gripper(caplog):
     assert fl.notes[0].startswith("white_box") and "depth" in fl.notes[0]
 
 
-def test_a_ghost_the_calls_stop_reporting_is_retired_and_never_blocks(caplog):
+def test_a_ghost_the_calls_stop_reporting_is_retired_and_never_blocks(caplog, monkeypatch):
     """Real 2026-12-06 run 20261206-203556: one catalog call saw a 白色卡片 D next to the 斜口钳 J; later calls never
     reported D, yet it stayed (its spot still stood: J) and planning said J was 「被 D（白色卡片）压着」 while J lay free.
     A call that sees D's spot and does not report it is a miss, two in a row and D is gone; meanwhile D counts as an
@@ -372,6 +373,7 @@ def test_a_ghost_the_calls_stop_reporting_is_retired_and_never_blocks(caplog):
     from ddc import planning
     from ddc.agent import Agent
 
+    monkeypatch.setenv("DDC_WORLD_MEMORY", "on")  # two misses: memory mode (snapshot mode: one, test_snapshot_* below)
     pliers = catalog.Entry("cutters", "斜口钳", "pliers", "blue pliers", (0.16, 0.055, 0.018))
     card = catalog.Entry("white_card", "白色卡片", "white card", "white card", (0.085, 0.055, 0.003))
     J, D = (0.30, 0.46, -0.04, 0.015, 0.012), (0.33, 0.415, -0.075, -0.03, 0.02)
@@ -422,3 +424,32 @@ def test_an_object_out_of_the_calls_view_is_not_missed():
     for _ in range(2):
         _call(fl)
     assert world.get(t.id) is None
+
+
+def test_snapshot_drops_a_call_on_a_frame_from_before_it(monkeypatch):
+    """Snapshot mode: a catalog call still in flight when the world is rebuilt looked at the bench as it was; its answer is
+    dropped and the next call (on a fresh frame) builds the world. One unreported call in view is enough to drop an object."""
+    import threading
+
+    monkeypatch.delenv("DDC_WORLD_MEMORY", raising=False)
+    bench = Bench((0.27, 0.33, 0.05, 0.11, 0.03, (200, 30, 30)))
+    gate = threading.Event()
+    gate.set()
+    say = [[("tape", (0.27, 0.33, 0.05, 0.11, 0.03))]]
+
+    def answers():
+        assert gate.wait(5.0)
+        return say[0]
+
+    world, fl = _layer(bench, answers)
+    gate.clear()
+    fl.refresh(bench.read(), T_DOWN)  # a call on the bench as it is now...
+    world.reset()  # ...then a snapshot (an arm action) while it runs
+    fl.forget()
+    gate.set()
+    fl._job.join(5.0)
+    assert world.objects() == [] and fl.merged == 0 and fl._again  # its answer did not come back as the world
+    assert fl.settle(5.0) and [t.name for t in world.objects()] == ["胶带"]  # the next call, on a fresh frame
+    say[0] = []  # the model no longer reports it, its spot in view: gone at once (memory mode: two calls)
+    _call(fl)
+    assert world.objects() == []
