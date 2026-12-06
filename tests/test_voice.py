@@ -319,6 +319,9 @@ class _FakeVolc:
             raise ConnectionError("closed by peer")
         ev = int.from_bytes(b[4:8], "big")
         self.sent.append(ev)
+        if ev in (100, 200):
+            n = int.from_bytes(b[8:12], "big")
+            self.params = json.loads(b[16 + n:])["req_params"]
         self.out += {1: [_server_frame(9, 50, b"{}")], 100: [_server_frame(9, 150, b"{}")],
                      102: [_server_frame(0xB, 352, b"ab"), _server_frame(0xB, 352, b"cd"), _server_frame(9, 152, b"{}")]}.get(ev, [])
 
@@ -347,6 +350,7 @@ def test_volc_keeps_one_connection_and_reconnects_once(monkeypatch):
     assert list(voice.synthesize("一")) == [b"ab", b"cd"]
     assert list(voice.synthesize("二")) == [b"ab", b"cd"] and len(conns) == 1  # kept open: one connection, two sessions
     assert conns[0].sent == [1, 100, 200, 102, 100, 200, 102]
+    assert conns[0].params["model"] == "seed-tts-2.0-omni" and conns[0].params["text"] == "二"
     conns[0].dead = True  # the server dropped the idle connection
     assert list(voice.synthesize("三")) == [b"ab", b"cd"] and len(conns) == 2 and conns[0].closed
     g = voice.synthesize("四")

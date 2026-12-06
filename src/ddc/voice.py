@@ -7,7 +7,8 @@ while one plays. ``Listener`` streams the mic continuously (the server splits se
 fallback for a noisy hall: Enter to start, Enter to stop.
 
 With VOLCENGINE_TTS_API_KEY / _SPEAKER_ID / _RESOURCE_ID set, TTS is Doubao's bidirectional streaming TTS
-(the team's cloned voice) on one kept-open WebSocket instead.
+(the team's cloned voice) on one kept-open WebSocket instead; VOLCENGINE_TTS_MODEL (default seed-tts-2.0-omni,
+empty for a 1.0 voice) picks the model.
 
 Env: DASHSCOPE_API_KEY (ASR), DDC_TTS_API_KEY (falls back to DASHSCOPE_API_KEY),
 DDC_AUDIO_IN / DDC_AUDIO_OUT (ALSA device, e.g. plughw:1,0 for the USB card; `arecord -l`).
@@ -140,6 +141,8 @@ def _volc_synthesize(text: str):
     global _volc_ws
     with _volc_lock:
         params = {"speaker": _key("VOLCENGINE_TTS_SPEAKER_ID"), "audio_params": {"format": "pcm", "sample_rate": RATE}}
+        if model := os.environ.get("VOLCENGINE_TTS_MODEL", "seed-tts-2.0-omni"):  # cloned 2.0 voice; owner 12-07 picked omni by ear
+            params["model"] = model
         for attempt in (0, 1):
             fresh, done, got = _volc_ws is None, False, False
             try:
