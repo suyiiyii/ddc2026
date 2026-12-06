@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from ddc import teammate
@@ -635,7 +636,7 @@ def test_xsl_a_sentence_during_a_flow_reaches_the_model_before_the_next(make_age
     sdk(agent, s)
     assert agent.handle("把笔和胶带给我") == "好的，不放了。"
     second = s.requests[1]["messages"]
-    assert second[-1] == {"role": "user", "content": "别放了"} and json.loads(second[-2]["content"]) == {"ok": True}
+    assert second[-1] == {"role": "user", "content": "别放了"} and json.loads(second[-2]["content"])["ok"] is True
 
 
 def test_drawer_flow_runs_once_more_when_the_planning_scene_was_unavailable(make_agent, fake, tmp_path):
@@ -675,3 +676,76 @@ def test_pick_into_box_refuses_a_drawer_target():
         assert r["ok"] is False and "put_into_drawer" in r["error"]
     assert not called
     assert Agent._t_pick_into_box(fake, "卷尺", "工作区") == {"ok": True} and called
+
+
+# -- 放完复核 (verify.py): his flow said ok; is the object still where it was? ---------------------------
+
+def _table(seed=0):
+    rng = np.random.default_rng(seed)
+    return np.clip(rng.normal(60, 6, (530, 848, 3)), 0, 255).astype(np.uint8)  # the black cloth, noisy
+
+
+def test_verify_still_moved_and_unsure():
+    from ddc import verify
+
+    box = (400, 200, 470, 260)
+    before = _table()
+    before[200:260, 400:470] = (230, 230, 225)  # a white spool
+    still = np.roll(before, (1, 2), (0, 1)).astype(np.int16) + 12  # the scan pose comes back ~0.5 deg off, exposure drifts
+    still = np.clip(still + np.random.default_rng(1).normal(0, 4, still.shape), 0, 255).astype(np.uint8)
+    assert verify.verdict(before, still, box)[0] == "still"
+    assert verify.verdict(before, _table(2), box)[0] == "moved"
+    dark = _table()
+    dark[200:260, 400:470] = 50  # black tape on the black cloth: colour cannot tell it from the table
+    v, info = verify.verdict(dark, dark.copy(), box)
+    assert v is None and info["why"] == "原位置看不清东西"
+    assert verify.verdict(before, still, (845, 527, 900, 600))[0] is None  # out of the frame
+
+
+def test_verify_reads_where_it_was_from_his_log():
+    from ddc import verify
+
+    pick = ["      Coarse target (4574 ms): label='斜口钳' score=0.90 bbox=(357, 435, 489, 530)",
+            "      Close-up target (92 ms, bpu_proj(s=25)): bbox=(318, 195, 557, 410) score=0.30"]
+    assert verify.box_from(pick) == (357, 435, 489, 530)
+    assert verify.box_from(["      Dual detect (21812 ms): pick=(315, 253, 376, 310) | box=(430, 179, 547, 353) -> world=[0.301, -0.047]"]) == (315, 253, 376, 310)
+    p = verify.point_from(["      Detected '卷尺' (卷尺, 0.90) at [ 0.207 -0.077  0.05 ] m."])
+    assert np.allclose(p, [0.207, -0.077, 0.05])
+    k = SimpleNamespace(fx=400.0, fy=400.0, cx=424.0, cy=265.0)
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = np.diag([1.0, -1.0, -1.0]), [0.2, -0.08, 0.35]  # looking straight down, 30 cm above the point
+    x0, y0, x1, y1 = verify.project(np.array([0.2, -0.08, 0.05]), T, k)
+    assert (x0 + x1) / 2 == pytest.approx(424, abs=1) and (y0 + y1) / 2 == pytest.approx(265, abs=1) and x1 - x0 == pytest.approx(80, abs=2)
+
+
+def test_xsl_pick_reported_ok_but_still_there_is_a_failure(make_agent, fake, tmp_path, monkeypatch):
+    """12-07 02:47: his pick-place said done (contacted=false, 14 mm), the 焊锡丝 never left; the model was told ok."""
+    import cv2
+
+    agent = make_agent(Script(), xsl=True)
+    before = _table()
+    before[200:260, 400:470] = (230, 230, 225)
+    cv2.imwrite(str(tmp_path / "scan_color.jpg"), before[..., ::-1])
+    log = ["      Coarse target (5716 ms): label='焊锡丝' score=0.27 bbox=(400, 200, 470, 260)"]
+
+    def lend(cmd, timeout, on_line=None):
+        for ln in log:
+            on_line(ln)
+        return 0
+
+    monkeypatch.setattr(agent.skills.arm, "lend", lend, raising=False)
+    monkeypatch.setattr(teammate, "pick_result", lambda code, since: {"ok": True, "summary": "已把焊锡丝放进工作区，用时 27 秒", "seconds": 26.9})
+    after = {"rgb": before.copy()}
+    monkeypatch.setattr(agent, "_scan_frame", lambda: (SimpleNamespace(rgb=after["rgb"], intrinsics=None), np.eye(4)))
+    r = agent.run_tool("pick_into_box", {"object": "焊锡丝", "box": "工作区"})
+    assert r["ok"] is False and r["error"] == "东西还在原处，可能没夹住" and r["teammate_said"].startswith("已把焊锡丝") and not agent.log[-1].ok
+    after["rgb"] = _table(3)  # it left
+    r = agent.run_tool("pick_into_box", {"object": "焊锡丝", "box": "工作区"})
+    assert r["ok"] and r["verified"] is True
+    monkeypatch.setattr(agent, "_scan_frame", lambda: None)  # not back at the scan pose: not judged
+    r = agent.run_tool("pick_into_box", {"object": "焊锡丝", "box": "工作区"})
+    assert r["ok"] and r["verified"] is False and "扫描位" in r["verify_note"]
+    log[:] = []  # no box in his output
+    monkeypatch.setattr(agent, "_scan_frame", lambda: (SimpleNamespace(rgb=before, intrinsics=None), np.eye(4)))
+    r = agent.run_tool("pick_into_box", {"object": "焊锡丝", "box": "工作区"})
+    assert r["ok"] and r["verified"] is False

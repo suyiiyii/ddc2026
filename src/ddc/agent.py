@@ -24,7 +24,7 @@ import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 
-from . import kinematics, planning, poses, robot, teammate
+from . import kinematics, planning, poses, robot, teammate, verify
 from .drawers import DrawerSkills
 from .manipulator import Manipulator
 from .perception import SCAN_QUERY, Detection
@@ -1802,10 +1802,13 @@ class Agent:
             return {"ok": False, "error": why}
         arm, since, t0 = self.skills.arm, time.time() - 1.0, time.monotonic()  # 1 s: file mtime vs clock granularity
         tail: list[str] = []
+        said: list[str] = []  # every line: where the object was (放完复核)
         unmoved = []  # his flow said the planning scene was unavailable: it died before moving
+        before = self._scan_frame() if self._xsl and name == "put_into_drawer" else None  # put prints no box: our own frame
 
         def line(text: str) -> None:
             log.info("%s| %s", name, text)  # run.log
+            said.append(text)
             tail[:] = (tail + [text])[-15:]
             if teammate.scene_unavailable(text):
                 unmoved.append(text)
@@ -1825,6 +1828,8 @@ class Agent:
         result = judge(code, since)
         if not result["ok"]:
             result["log_tail"] = tail[-5:]
+        elif self._xsl and name in ("pick_into_box", "put_into_drawer"):
+            result = self._verify_moved(name, result, said, since, before)
         if (st := arm.status()["arm_status"]) == "NOT_TAKEN_OVER":
             result["retake"] = f"流程结束后没能重新接管机械臂（{arm.detail}），需要按恢复"
         self._record(f"{name}:{where}", obj, result["ok"])
@@ -1836,6 +1841,47 @@ class Agent:
         if hasattr(self.fast, "refresh") and not self.fast.refreshing and self.world.frame is not None:
             self.fast.refresh(self.world.frame, self.world.frame_T)
         return result
+
+    def _scan_frame(self):
+        """(wrist RGBDFrame, T_base_cam) when the arm stands at the scan pose (his flows end there), else None."""
+        q0 = self.skills.poses.get(self.scan_pose or "scan")
+        if q0 is None or self.skills.wrist is None or self.skills.T_base_wrist is None:
+            return None
+        try:
+            if np.max(np.abs(np.asarray(self.skills.arm.joint_angles()) - q0)) > np.radians(1.5):
+                return None
+            return self.skills.wrist.read(), self.skills.T_base_wrist()
+        except Exception:  # noqa: BLE001 - no frame: the result is not verified, never failed
+            log.exception("放完复核: no wrist frame")
+            return None
+
+    def _verify_moved(self, name: str, result: dict, said: list[str], since: float, before) -> dict:
+        """放完复核 (主人 12-07「准确优先」): his flow said ok; one wrist frame at the scan pose, compared with the scan
+        frame from before at the spot it was taken from (``verify``). Still there: ok false, his words kept as
+        ``teammate_said``. Not sure: ok kept, ``verified`` false and why."""
+        t0, why, info = time.monotonic(), "", {}
+        after = self._scan_frame()
+        if after is None:
+            why = "流程结束后机械臂不在扫描位或拍不到画面"
+        elif name == "pick_into_box":
+            box, then = verify.box_from(said), verify.load_rgb(teammate.PICK_JSON.parent / "scan_color.jpg", since)
+            why = "没拿到他扫描时的画面或物体框" if box is None or then is None else ""
+        else:
+            p = verify.point_from(said)
+            box = None if p is None else verify.project(p, after[1], after[0].intrinsics)
+            then = None if before is None else before[0].rgb
+            why = "放之前机械臂不在扫描位" if before is None else "没拿到物体原来的位置" if box is None else ""
+        v = None
+        if not why:
+            v, info = verify.verdict(then, after[0].rgb, box)
+            why = info.pop("why", "")
+        self.runlog.event("verify_moved", name=name, verdict=v, seconds=round(time.monotonic() - t0, 3), why=why, **info)
+        if v == "still":
+            return {"ok": False, "error": "东西还在原处，可能没夹住", "teammate_said": result.get("summary"), "verified": True,
+                    **({"seconds": result["seconds"]} if "seconds" in result else {})}
+        if v == "moved":
+            return {**result, "verified": True}
+        return {**result, "verified": False, "verify_note": f"放完没能复核：{why}"}
 
     @contextmanager
     def _quiet(self):
