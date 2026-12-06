@@ -474,3 +474,65 @@ def test_ground_answers_only_for_catalog_targets():
         assert catalog.ground(vlm, rgb, q, entries) is None
     assert len(calls) == n
     assert catalog.named("钳子", entries) == {"diagonal_cutters", "needle_nose_pliers"}
+
+
+def test_merge_views_dedupes_one_item_and_keeps_distinct_instances():
+    from ddc.perception import Located
+    from ddc.world import Segment
+
+    def c(k, x, y, off, conf=catalog.CONFIDENCE):
+        e = TAPE if k == "tape" else BIG
+        return (Segment(Located(np.array([x, y, 0.02]), 0.02, 100), (0, 0, 1, 1), None, np.zeros(14), confidence=conf), None, e, off, k)
+
+    seen = [c("tape", 0.30, 0.08, 0.4), c("tape", 0.32, 0.09, 0.1),  # one tape in two views, 2.2 cm apart: the centred one
+            c("tape", 0.30, -0.10, 0.2),  # another tape 18 cm away: its own object
+            c("tape_big", 0.31, 0.08, 0.3)]  # another entry at the same spot: not merged
+    out = catalog.merge_views(seen)
+    assert [(o[2].id, o[3]) for o in out] == [("tape", 0.1), ("tape", 0.2), ("tape_big", 0.3)]
+    out = catalog.merge_views([c("tape", 0.30, 0.08, 0.4, conf=0.95), c("tape", 0.32, 0.09, 0.1)])
+    assert [o[3] for o in out] == [0.4]  # the more confident wins over the more centred
+
+
+def test_multi_view_lifts_each_view_with_its_own_pose_and_merges():
+    """Three views (the arm turned between them): each view's boxes are lifted with that view's T_base_cam; the tape seen
+    in two views is one object, the cabinet seen only from the side view is in the snapshot too, without an outline."""
+    bench = Bench((0.27, 0.33, 0.05, 0.11, 0.03, (200, 30, 30)))
+    say = [[("tape", (0.27, 0.33, 0.05, 0.11, 0.03))]]
+    world, fl = _layer(bench, lambda: say[0])
+    fl.forget()
+    views = [fl.start_view("center")]
+    fl.T = _shifted(0.01)  # the "left" view: the same image, its own pose 1 cm off (under MERGE_M)
+    views.append(fl.start_view("left"))
+    say[0] = [("cab", (0.27, 0.33, 0.05, 0.11, 0.03))]
+    fl.T = _shifted(0.20)  # the "right" view sees the cabinet, 20 cm off where it lifts
+    views.append(fl.start_view("right"))
+    info = []
+    fl.refresh_views(views, done=info.append)
+    fl.T = T_DOWN
+    fl.step()  # a step while the merge runs: covered by it, no call of its own
+    fl._job.join(5.0)
+    assert not fl._again and fl.merged == 1
+    objs = {t.category: t for t in world.objects()}
+    assert set(objs) == {"tape", "cab"}
+    assert objs["tape"].position[0] == pytest.approx(0.30, abs=0.02) and objs["tape"].mask is not None  # the centre view's
+    assert objs["cab"].position[0] == pytest.approx(0.50, abs=0.02) and objs["cab"].mask is None  # lifted with its own T
+    assert info[0]["sightings"] == 3 and info[0]["merged"] == 2 and set(info[0]["views"]) == {"center", "left", "right"}
+
+
+def test_multi_view_survives_a_failed_view_call():
+    bench = Bench((0.27, 0.33, 0.05, 0.11, 0.03, (200, 30, 30)))
+    calls = []
+
+    def answers():
+        calls.append(1)
+        if len(calls) == 2:
+            raise catalog.VLMError("timeout")
+        return [("tape", (0.27, 0.33, 0.05, 0.11, 0.03))]
+
+    world, fl = _layer(bench, answers)
+    views = [fl.start_view("center")]
+    views[0]["job"].join(5.0)
+    views.append(fl.start_view("left"))
+    fl.refresh_views(views)
+    fl._job.join(5.0)
+    assert [t.category for t in world.objects()] == ["tape"] and not views[1].get("found")

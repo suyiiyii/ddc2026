@@ -1148,3 +1148,56 @@ def test_pick_never_grasps_blind_when_the_moved_target_is_not_seen_again(make_ag
     k, tries, said = _moved_charger(agent, monkeypatch, seen_at=None)
     out = agent._t_pick(k)
     assert out["ok"] is False and out["reason"] == "moved" and tries == [] and agent.fast.calls == 2
+
+
+class ViewsFast(CountingFast):
+    """Catalog stand-in for the multi-view snapshot: records the joints of every view taken and the views merged."""
+
+    def __init__(self, arm):
+        super().__init__(arm)
+        self.views, self.merged = [], None
+
+    def start_view(self, name):
+        self.views.append((name, self.arm.joint_angles()))
+        return {"name": name}
+
+    def refresh_views(self, views, done=None):
+        self.merged = [v["name"] for v in views]
+
+
+def test_multi_view_snapshot_takes_three_views_and_ends_at_the_scan_pose(world, make_agent):
+    """主人 12-07「也做多视角」: the scan pose, joint 1 +24 and -24 deg (tidy_desk's left / right), back at the scan pose."""
+    agent = make_agent(Script(), scan_views_deg=24.0)
+    agent.scan_pose, agent.fast = "scan", ViewsFast(world.arm)
+    agent._perceive("test", snapshot=True)
+    q0 = agent.skills.poses["scan"]
+    assert [n for n, _ in agent.fast.views] == agent.fast.merged == ["center", "left", "right"]
+    for (_, q), d in zip(agent.fast.views, (0.0, 24.0, -24.0)):
+        np.testing.assert_allclose(q, q0 + np.radians([d, 0, 0, 0, 0, 0]), atol=0.01)
+    np.testing.assert_allclose(agent.fast.looks[-1], q0, atol=0.01)  # the step after: at the scan pose again
+    np.testing.assert_allclose(world.arm.joint_angles(), q0, atol=0.01)
+
+
+def test_multi_view_snapshot_skips_a_side_move_that_fails(world, make_agent):
+    agent = make_agent(Script(), scan_views_deg=24.0)
+    agent.scan_pose, agent.fast = "scan", ViewsFast(world.arm)
+    move_j, calls = world.arm.move_j, []
+
+    def flaky(q, *a, **kw):
+        calls.append(q)
+        if len(calls) == 2:  # after the move to the scan pose: the first side move (left)
+            raise RuntimeError("joint 1 limit")
+        return move_j(q, *a, **kw)
+
+    world.arm.move_j = flaky
+    agent._perceive("test", snapshot=True)
+    assert agent.fast.merged == ["center", "right"]  # the look goes on with the views it has
+    np.testing.assert_allclose(world.arm.joint_angles(), agent.skills.poses["scan"], atol=0.01)
+
+
+def test_one_view_unless_asked(world, make_agent):
+    agent = make_agent(Script())
+    assert agent.scan_views_deg == 0.0  # default profile: the single scan-pose look as before
+    agent.scan_pose, agent.fast = "scan", ViewsFast(world.arm)
+    agent._perceive("test", snapshot=True)
+    assert agent.fast.views == [] and agent.fast.merged is None and len(agent.fast.looks) == 1

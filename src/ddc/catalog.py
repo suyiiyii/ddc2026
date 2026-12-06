@@ -18,6 +18,7 @@ together, and boxes everywhere on side views.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import re
@@ -190,6 +191,17 @@ def ground(vlm, rgb: np.ndarray, query: str, entries: list[Entry] | None = None)
     return [Detection(names[k], box, CONFIDENCE, None) for k, box in found if k in ids]
 
 
+def merge_views(cands: list[tuple]) -> list[tuple]:
+    """Multi-view snapshot: ``cands`` (segment, cells, entry, off-centre, note) from every view, deduped: sightings of one
+    entry within ``MERGE_M`` are one object, the most confident kept, ties the one nearest its image's centre. Instances of an
+    entry farther apart stay apart. Best first, so ``_assign``'s count keeps the best ones."""
+    out: list[tuple] = []
+    for c in sorted(cands, key=lambda c: (-c[0].confidence, c[3])):
+        if not any(o[2].id == c[2].id and np.linalg.norm(o[0].located.position[:2] - c[0].located.position[:2]) < MERGE_M for o in out):
+            out.append(c)
+    return out
+
+
 def _box_iou(a, b) -> float:
     w = max(0, min(a[2], b[2]) - max(a[0], b[0]))
     h = max(0, min(a[3], b[3]) - max(a[1], b[1]))
@@ -271,6 +283,7 @@ SETTLE_S = 20.0  # look waits at most this long for a catalog call when the worl
 UNREG_TOP_M = 0.03  # 未登记: standing this high (black cloth wrinkles reach ~2 cm) ...
 UNREG_M2 = 30e-4  # ... over this much area (a cable is narrower) ...
 UNREG_SAME_M = 0.03  # ... at the same spot in two catalog calls in a row, with no catalog item on it
+MERGE_M = 0.04  # multi-view snapshot: sightings of one entry this near (base xy) in different views are one object
 MISSES = 2  # catalog calls in a row that cover an object's spot and do not report it: it is gone (one is VLM flakiness)
 
 
@@ -287,6 +300,8 @@ class CatalogFastPerception(GeometryFastPerception):
     the call does not report although its spot is in view (``unseen``) is missing; ``MISSES`` such calls in a row and it is
     gone (real 2026-12-06 run 20261206-203556: a 白色卡片 seen once stayed for minutes and "压着" the free 斜口钳 next to it). ``settle`` waits for the call in flight (look: empty world, or
     the item asked for missing). YOLOE (``detector``) masks the found boxes when one fits, and serves the close-up."""
+
+    _multi = False  # a multi-view call in flight (refresh_views): it covers the frames steps take meanwhile
 
     def __init__(self, world, camera, detector, T_base_cam, arm, workspace, vlm=None, entries=(), **kw):
         super().__init__(world, camera, detector, T_base_cam, arm, workspace, **kw)
@@ -341,7 +356,7 @@ class CatalogFastPerception(GeometryFastPerception):
     def refresh(self, frame, T) -> None:
         """A catalog call on ``frame`` in the background; one in flight already (or paused): one more on the next step."""
         if self.refreshing or self.paused:
-            self._again = True
+            self._again = self._again or not self._multi
             return
         self._again, self._refresh_at, self._view = False, time.monotonic(), np.array(T, float)
         self._job = threading.Thread(target=self._run, args=(frame, T, time.time()), name="catalog", daemon=True)
@@ -407,45 +422,7 @@ class CatalogFastPerception(GeometryFastPerception):
                 self._again = True
                 return
             segs, cells, ents = self.instances_of(frame, T, found)
-            n_found, n_kept = Counter(k for k, _ in found), Counter(e.id for e in ents)
-            with self._mx:
-                # The arm picked or put something down while the model looked: the frame shows the old bench (a picked
-                # object would come back as a ghost where it lay). Drop it; the next step looks again.
-                if any(e["t"] >= taken and e["kind"] in ("held", "placed") for e in list(self.world.events)) or taken < self.snap_at:
-                    self._again = True  # a frame from before the last snapshot is the bench as it was, not as it is
-                    return
-                self._dedupe()
-                assign, keep = self._assign(segs, ents)
-                for n, a, k in zip(self.notes, assign, keep):
-                    if not k:
-                        log.info("catalog %s: dropped at assign (no room under its count%s)", n, ", the one in the hand" if a else "")
-                notes = [n for n, k in zip(self.notes, keep) if k]
-                segs, cells, ents, assign = ([x for x, k in zip(v, keep) if k] for v in (segs, cells, ents, assign))
-                before = {k: (t.name, t.category, t.attributes) for k, t in self.world.tracks.items() if t.category}
-                present = {k for k, t in self.world.tracks.items() if t.present}
-                self._seen, self._dropped = (frame, T), {k for k in n_found if n_found[k] > n_kept[k]}
-                self.merge(frame, T, segs, cells, [False] * len(segs), assign)
-                for k in present - set(self.ids):
-                    t = self.world.tracks[k]
-                    if not t.present:
-                        log.info("catalog %s (%s) at %s: gone, not reported by %d calls in a row that saw its spot", k, t.name,
-                                 np.round(t.position, 3).tolist(), self.miss_limit)
-                    elif t.missed:
-                        log.info("catalog %s (%s): not reported though its spot is in view (%d/%d)", k, t.name, t.missed, self.miss_limit)
-                with self.world.changed:
-                    for k, e in zip(self.ids, ents):
-                        t = self.world.tracks[k]
-                        t.last_seen = taken  # seen in this frame, not when the model answered: a change since then is newer (Agent._stale)
-                        if k in before:  # named once: the object keeps its name and entry
-                            t.name, t.category, t.attributes = before[k]
-                        else:
-                            t.category = e.id
-                            t.attributes = {**t.attributes, "aliases": list(e.aliases), "graspable": e.graspable,
-                                            **({"fixture": True} if e.fixture else {}), **({"container": True} if e.container else {})}
-                for n, k, a in zip(notes, self.ids, assign):
-                    log.info("catalog %s: kept -> %s%s", n, k, " (assigned by entry)" if a else "")
-                self._unregistered(cells)
-                self.merged += 1
+            self._commit(frame, T, taken, segs, cells, ents, Counter(k for k, _ in found))
         except VLMError:
             log.exception("catalog call failed")
         except Exception:  # noqa: BLE001 - a background thread must not die silently
@@ -454,6 +431,110 @@ class CatalogFastPerception(GeometryFastPerception):
             with self.done:
                 self.calls += 1
                 self.done.notify_all()
+
+    def start_view(self, name: str) -> dict:
+        """Multi-view snapshot: the camera's frame now (with its own T_base_cam) goes to the catalog in the background at
+        once, so the arm can move on; ``refresh_views`` merges the views."""
+        frame = self.camera.read()
+        v = {"name": name, "frame": frame, "T": np.array(self.T() if callable(self.T) else self.T, float), "taken": time.time()}
+        t0 = time.monotonic()
+
+        def ask():
+            try:
+                v["found"], _ = find(self.vlm, frame.rgb, self.entries)
+            except Exception:  # noqa: BLE001 - one view's failed call: the others still count
+                log.exception("catalog call failed (view %s)", name)
+            v["vlm_s"] = round(time.monotonic() - t0, 3)
+
+        v["job"] = threading.Thread(target=ask, name=f"catalog-{name}", daemon=True)
+        v["job"].start()
+        return v
+
+    def refresh_views(self, views: list[dict], done=None) -> None:
+        """The ``start_view`` calls joined and merged in the background as one catalog call (``settle`` waits for it like any
+        other; the world frame is the first view's). ``done(info)`` gets per-view seconds and counts."""
+        self._multi, self._again, self._refresh_at, self._view = True, False, time.monotonic(), views[0]["T"]
+        self._job = threading.Thread(target=contextvars.copy_context().run, args=(self._run_views, views, done), name="catalog", daemon=True)
+        self._job.start()
+
+    def _run_views(self, views: list[dict], done) -> None:
+        t0 = time.monotonic()
+        try:
+            for v in views:
+                v["job"].join()
+            self.vlm_seconds = time.monotonic() - t0
+            frame, T, taken = views[0]["frame"], views[0]["T"], views[0]["taken"]
+            if self._paused_at >= taken:
+                self._again = True
+                return
+            cands, n_found = [], Counter()
+            for i, v in enumerate(views):
+                found = v.get("found", [])
+                n_found.update(k for k, _ in found)
+                segs, cells, ents = self.instances_of(v["frame"], v["T"], found)
+                H, W = v["frame"].depth_m.shape
+                v["kept"] = len(segs)
+                for s, c, e, n in zip(segs, cells, ents, self.notes):
+                    off = float(np.hypot((s.bbox[0] + s.bbox[2]) / (2 * W) - 0.5, (s.bbox[1] + s.bbox[3]) / (2 * H) - 0.5))
+                    if i:  # its pixels are another image's, not the world frame's: no outline there
+                        s = replace(s, mask=None)
+                    cands.append((s, c, e, off, f"{v['name']}: {n}"))
+            merged = merge_views(cands)
+            self.notes = [c[4] for c in merged]
+            if done is not None:
+                done({"views": {v["name"]: {"vlm_s": v.get("vlm_s"), "ok": "found" in v, "found": len(v.get("found", [])),
+                                            "kept": v["kept"]} for v in views},
+                      "sightings": len(cands), "merged": len(merged), "seconds": round(time.monotonic() - t0, 3)})
+            self._commit(frame, T, taken, [c[0] for c in merged], [c[1] for c in merged], [c[2] for c in merged], n_found)
+        except Exception:  # noqa: BLE001 - a background thread must not die silently
+            log.exception("catalog multi-view refresh failed")
+        finally:
+            self._multi = False
+            with self.done:
+                self.calls += 1
+                self.done.notify_all()
+
+    def _commit(self, frame, T, taken: float, segs, cells, ents, n_found: Counter) -> None:
+        """One call's objects (``instances_of``'s, ``self.notes``) into the world model, unless the bench changed since ``taken``."""
+        n_kept = Counter(e.id for e in ents)
+        with self._mx:
+            # The arm picked or put something down while the model looked: the frame shows the old bench (a picked
+            # object would come back as a ghost where it lay). Drop it; the next step looks again.
+            if any(e["t"] >= taken and e["kind"] in ("held", "placed") for e in list(self.world.events)) or taken < self.snap_at:
+                self._again = True  # a frame from before the last snapshot is the bench as it was, not as it is
+                return
+            self._dedupe()
+            assign, keep = self._assign(segs, ents)
+            for n, a, k in zip(self.notes, assign, keep):
+                if not k:
+                    log.info("catalog %s: dropped at assign (no room under its count%s)", n, ", the one in the hand" if a else "")
+            notes = [n for n, k in zip(self.notes, keep) if k]
+            segs, cells, ents, assign = ([x for x, k in zip(v, keep) if k] for v in (segs, cells, ents, assign))
+            before = {k: (t.name, t.category, t.attributes) for k, t in self.world.tracks.items() if t.category}
+            present = {k for k, t in self.world.tracks.items() if t.present}
+            self._seen, self._dropped = (frame, T), {k for k in n_found if n_found[k] > n_kept[k]}
+            self.merge(frame, T, segs, cells, [False] * len(segs), assign)
+            for k in present - set(self.ids):
+                t = self.world.tracks[k]
+                if not t.present:
+                    log.info("catalog %s (%s) at %s: gone, not reported by %d calls in a row that saw its spot", k, t.name,
+                             np.round(t.position, 3).tolist(), self.miss_limit)
+                elif t.missed:
+                    log.info("catalog %s (%s): not reported though its spot is in view (%d/%d)", k, t.name, t.missed, self.miss_limit)
+            with self.world.changed:
+                for k, e in zip(self.ids, ents):
+                    t = self.world.tracks[k]
+                    t.last_seen = taken  # seen in this frame, not when the model answered: a change since then is newer (Agent._stale)
+                    if k in before:  # named once: the object keeps its name and entry
+                        t.name, t.category, t.attributes = before[k]
+                    else:
+                        t.category = e.id
+                        t.attributes = {**t.attributes, "aliases": list(e.aliases), "graspable": e.graspable,
+                                        **({"fixture": True} if e.fixture else {}), **({"container": True} if e.container else {})}
+            for n, k, a in zip(notes, self.ids, assign):
+                log.info("catalog %s: kept -> %s%s", n, k, " (assigned by entry)" if a else "")
+            self._unregistered(cells)
+            self.merged += 1
 
     def unseen(self, t) -> bool:
         """This call's frame says nothing about ``t``: under half of its footprint (at its top) projects into the frame

@@ -447,6 +447,9 @@ class Agent:
     close_up: bool = True  # DDC_CLOSEUP: look again close up before each grasp (_close_up)
     snapshots: bool = field(default_factory=lambda: not memory_on())  # DDC_WORLD_MEMORY off: the world is the latest look (_snapshot)
     xsl: bool = field(default_factory=_env_xsl)  # DDC_PROFILE=xsl: teammate mode, in effect on the real arm only (_xsl)
+    # Multi-view snapshot (_scan_views): also look with joint 1 turned this many degrees each way from the scan pose; 0 = one view.
+    # DDC_SCAN_VIEWS_DEG, default 24 in the xsl profile (tidy_desk.build_explore_views' left / right), else 0.
+    scan_views_deg: float = field(default_factory=lambda: float(os.environ.get("DDC_SCAN_VIEWS_DEG", "24" if _env_xsl() else "0")))
     _snap_waited: bool = True  # snapshot mode: a tool already waited for this snapshot's catalog call (or there is none)
     _utterance: str = ""  # the one being handled (a stop word in it: the arm never moves to look)
     _look_due: bool = False  # scan mode, overhearing: the utterance's look waits until a tool shows it was for us
@@ -787,6 +790,8 @@ class Agent:
             extra["scan_s"] = round(time.monotonic() - t0, 3)
         if snapshot and self._snapping:
             self._snapshot(why, keep_heights)
+            if self.scan_pose and self.scan_views_deg and hasattr(self.fast, "refresh_views"):
+                self._scan_views(why)
         if (self.fast.step() if fresh else self.fast.maybe_step()) is not None:
             if (reg := getattr(getattr(self.fast, "camera", None), "registration", None)) is not None:
                 extra["overhead_reg"] = reg.quality  # live 335 pose from the base-plate tapes (tapes.py)
@@ -797,6 +802,37 @@ class Agent:
                     self._heights(frame, T)
                 else:
                     self._heights_later(frame, T)
+
+    def _scan_views(self, why: str) -> None:
+        """Multi-view snapshot (主人 12-07「look 的固定视角不够大……也做多视角」): frames at the scan pose and with joint 1
+        turned ``scan_views_deg`` each way (tidy_desk.build_explore_views: left = joint 1 +), each sent to the catalog as soon
+        as it is taken while the arm moves on, then back at the scan pose; the catalog layer lifts each view with its own
+        T_base_cam and merges them into the snapshot (catalog.merge_views). The side moves are ``arm.move_j`` (its limits,
+        speed scale and stop checks); one that fails or is blocked is skipped, never the look."""
+        t0 = time.monotonic()
+        q0 = np.asarray(self.skills.poses[self.scan_pose], float)
+        views, moves = [self.fast.start_view("center")], {}
+        for name, d in (("left", self.scan_views_deg), ("right", -self.scan_views_deg)):
+            t1 = time.monotonic()
+            try:
+                why_not = self._scan_blocked() or (None if self.skills.arm.move_j(q0 + np.radians([d, 0, 0, 0, 0, 0])) else "没能转过去")
+            except Exception as e:  # noqa: BLE001 - e.g. ArmError: this view is lost, not the look
+                why_not = f"{type(e).__name__}: {e}"
+            moves[name] = round(time.monotonic() - t1, 3)
+            if why_not:
+                self.runlog.event("scan_view_skipped", after=why, view=name, why=why_not)
+                continue
+            views.append(self.fast.start_view(name))
+        t1 = time.monotonic()
+        try:
+            back = bool(self.m.move_to(self.scan_pose))
+        except Exception:  # noqa: BLE001 - as a failed side move: report it, keep the views taken
+            log.exception("multi-view: back to the scan pose")
+            back = False
+        moves["back"] = round(time.monotonic() - t1, 3)
+        self.fast.refresh_views(views, done=lambda info: self.runlog.event("scan_views_merged", after=why, **info))
+        self.runlog.event("scan_views", after=why, views=[v["name"] for v in views], move_s=moves, back=back,
+                          seconds=round(time.monotonic() - t0, 3))
 
     def _snapshot(self, why: str, keep_heights: bool = False) -> None:
         """Snapshot mode: forget every object but the held one (``WorldModel.reset``), what the fast layer kept of earlier
