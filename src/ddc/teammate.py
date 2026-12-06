@@ -23,8 +23,11 @@ RUN = Path(os.environ.get("DDC_XSL_RUN", "/run"))
 TIMEOUT_S = 150.0  # pick-place ~30 s, put + close ~75 s (12-06)
 MIN_GRIP_M = 0.003  # gripper still this open after closing: it holds something (he does not check)
 FINGER_TOL_M = 0.002
-PICK_JSON = RUN / "ddc-grasp-anything/plan.json"
-PUT_JSON = RUN / "ddc-put-in-drawer/result.json"
+# The fork (it has a FORK.md) writes its results under /run/ddc-xsl-fork/{grasp-anything,put-in-drawer}/, his own copy
+# under /run/ddc-{grasp-anything,put-in-drawer}/ (12-06 fork 62999ec)
+_FORK = (ROOT / "FORK.md").exists() and "DDC_XSL_RUN" not in os.environ
+PICK_JSON = Path("/run/ddc-xsl-fork/grasp-anything/plan.json") if _FORK else RUN / "ddc-grasp-anything/plan.json"
+PUT_JSON = Path("/run/ddc-xsl-fork/put-in-drawer/result.json") if _FORK else RUN / "ddc-put-in-drawer/result.json"
 DRAWERS = ("左上", "右上")  # the ones he has run, when his drawers_state.json cannot be read
 
 PROMPT = ("\n- 真机上用户要把东西「放进盒子」时用 pick_into_box，「放进抽屉」时用 put_into_drawer：这是队友的整套流程，"
