@@ -25,7 +25,7 @@ from .drawers import DrawerSkills
 from .manipulator import Manipulator
 from .perception import SCAN_QUERY, Detection
 from .runlog import MOTION_TOOLS, RunLog
-from .skills import FindResult, Skills
+from .skills import FINGERTIP_BELOW_TCP, FindResult, Skills
 from .vlm import Transport, _http_post, numbered
 from .geometry import invert, transform_points
 from .world import FastPerception, mosaic, Segment, Track, WorldModel, _alike, appearance, bbox_of, box_mask, metric_area, segment_of
@@ -124,9 +124,19 @@ TOOLS += [
     ("grasp_options", ("列出规划层给某个物体算出的可行抓法（抓取点、物体在指间的宽度、张开宽度、夹爪 yaw、接近方式），按 pick 会试的顺序；"
      "一个都没有时返回 reason 和 suggestion（被压着、太宽、太薄、够不着……）。只查不动。"), {"target": TARGET}),
 ]
+_MOVE = "；一次最多平移 10 厘米、转 45 度，更远分几次调用。走直线，夹爪竖直朝下；路径上指尖要比下面的东西（或桌面）高 2 厘米以上，否则拒绝并说明原因。"
+TOOLS += [
+    ("move_tcp", "把 TCP（夹爪抓取点，get_state 的 tcp_m）直线移到基座坐标 (x, y, z) 米，yaw 度可选（不填保持现在的朝向）" + _MOVE,
+     {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "yaw": {"type": "number", "description": "可选：夹爪 yaw，度"}}),
+    ("nudge", "从现在的位置相对移动 TCP：dx、dy、dz 米（基座坐标轴），dyaw 度（都可选，不填为 0）" + _MOVE,
+     {k: {"type": "number"} for k in ("dx", "dy", "dz", "dyaw")}),
+]
 READONLY_TOOL_NAMES |= {"get_state", "height_at", "grasp_options"}
 READONLY += "\n- 另外 get_state、height_at、grasp_options 也可用（只查不动）。"
 
+MAX_STEP_M = 0.10  # move_tcp / nudge v1 (主人同意的安全约束): per call
+MAX_TURN_DEG = 45.0
+FLOOR_M = 0.02  # ...fingertips at least this far over whatever is under the open gripper, along the path
 PROBE_R_M = 0.01  # height_at: highest point within this radius
 DOWN_TOL_DEG = 10.0  # get_state pointing_down; move_tcp / nudge refuse from a tilted pose (scan, park)
 # name_confidence of a name that came from resolve: the pick prompt gives no confidence, so stay under
@@ -1239,6 +1249,58 @@ class Agent:
              "open_cm": None if c.open_w is None else round(c.open_w * 100, 1),
              "yaw_deg": round(float(np.degrees(c.approach.yaw if c.approach else c.yaw)), 1), "approach": "竖直向下，抓完竖直抬起",
              "why_ok": "两根手指的落点有空隙、上面没压着东西、整条下抓和抬起的线机械臂都够得着", "source": c.source} for c in plan]}
+
+    def _t_move_tcp(self, x, y, z, yaw=None) -> dict:
+        return self._move_line(np.array([x, y, z], float), None if yaw is None else float(yaw))
+
+    def _t_nudge(self, dx=0.0, dy=0.0, dz=0.0, dyaw=0.0) -> dict:
+        return self._move_line(self.skills.tcp_pose()[:3, 3] + np.array([dx, dy, dz], float),
+                               float(np.degrees(self.skills._yaw())) + float(dyaw))
+
+    def _move_line(self, xyz: np.ndarray, yaw_deg: float | None) -> dict:
+        """move_tcp / nudge: the v1 limits and the obstacle floor checked here, then ``Skills.move_line`` (the arm's own
+        checks: workspace, and on RosArm the box / zone, speed, tracking, take-over)."""
+        if not np.all(np.isfinite(xyz)) or (yaw_deg is not None and not np.isfinite(yaw_deg)):
+            return {"ok": False, "error": "坐标不是有效数字"}
+        if (why := self._unseen()) is not None:  # faults, e-stop, take-over: the arm's own checks refuse the move
+            return why
+        T = self.skills.tcp_pose()
+        if not self._pointing_down(T):
+            return {"ok": False, "error": "夹爪现在不是竖直朝下（比如在扫描位或收起位），微调会让手腕大幅转动：先 go_pose ready 再移"}
+        here, yaw_now = T[:3, 3], float(np.degrees(self.skills._yaw()))
+        yaw_deg = yaw_now if yaw_deg is None else yaw_deg
+        step, turn = float(np.linalg.norm(xyz - here)), (yaw_deg - yaw_now + 180.0) % 360.0 - 180.0
+        if step > MAX_STEP_M + 1e-6:
+            return {"ok": False, "error": f"一次最多平移 {MAX_STEP_M * 100:.0f} 厘米，这次要 {step * 100:.1f} 厘米：分几次调用"}
+        if abs(turn) > MAX_TURN_DEG + 1e-6:
+            return {"ok": False, "error": f"一次最多转 {MAX_TURN_DEG:.0f} 度，这次要 {abs(turn):.0f} 度：分几次调用"}
+        if (why := self._floor(here, xyz)) is not None:
+            return {"ok": False, "error": why}
+        if not self.skills.move_line(xyz, np.radians(yaw_now + turn)):
+            out = self._failed("没能移过去")
+            if detail := getattr(self.skills.arm, "detail", ""):
+                out["detail"] = detail  # RosArm: which check refused (box, zone, tracking...)
+            return out
+        self._pointed = True  # the pose is the answer: settle does not park
+        return {"ok": True, "tcp_m": [round(float(v), 3) for v in self.skills.tcp_pose()[:3, 3]]}
+
+    def _floor(self, here: np.ndarray, to: np.ndarray) -> str | None:
+        """Why the straight line ``here`` -> ``to`` (TCP) takes the fingertips under ``FLOOR_M`` over what lies below
+        the open gripper, else None. Starting lower than that (just after a grasp), it may not go any lower."""
+        w = self.skills.arm.status().get("gripper_width")
+        r = (robot.GRIPPER_MAX_WIDTH if w is None else w) / 2 + planning.FINGER_T
+
+        def clear(p):
+            top, what = self._top_at(p[:2], r)
+            return p[2] - FINGERTIP_BELOW_TCP - top, top, what
+
+        need = min(FLOOR_M, clear(here)[0])
+        for s in np.linspace(0.0, 1.0, max(2, int(np.ceil(np.linalg.norm(to - here) / 0.01)) + 1))[1:]:
+            c, top, what = clear(here + s * (to - here))
+            if c < need - 1e-4:
+                return (f"太低了：路径上指尖会到{what or '桌面'}（顶面离桌 {top * 100:.1f} 厘米）上方 {c * 100:.1f} 厘米，"
+                        f"至少要 {FLOOR_M * 100:.0f} 厘米；先查 height_at，抬高一点再移")
+        return None
 
     def _unseen(self) -> dict | None:
         """The tool's error answer when the table's contents are unknown (on-demand perception before a full look)."""

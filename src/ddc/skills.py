@@ -151,6 +151,11 @@ class Skills:
         T_flange = make_transform(top_down_rotation(yaw), xyz) @ invert(robot.T_FLANGE_TCP)
         return (self.arm.move_l if line else self.arm.move_p)(T_flange)
 
+    def move_line(self, xyz, yaw: float) -> bool:
+        """An action of its own (the agent's move_tcp / nudge): a straight top-down TCP move, refusal cleared first."""
+        self._refused = self.infeasible = None
+        return self.move_tcp(xyz, yaw, line=True)
+
     def go_pose(self, name: str) -> bool:
         """Joint move to a taught pose, rising to transit height first so it never sweeps the table."""
         q = poses.require_handover(self.poses) if name == "hand_over" else self.poses.get(name)

@@ -3,7 +3,7 @@
 import numpy as np
 
 from ddc import robot
-from tests.test_agent import Script, make_agent  # noqa: F401 - make_agent is a fixture
+from tests.test_agent import Script, call, make_agent, tool_results  # noqa: F401 - make_agent is a fixture
 
 
 def test_get_state_reports_the_pose_and_gripper(world, make_agent):
@@ -37,3 +37,46 @@ def test_grasp_options_lists_the_planners_grips(make_agent):
     o = res["options"][0]
     assert 0 < o["width_cm"] <= o["open_cm"] <= robot.GRIPPER_MAX_WIDTH * 100 and len(o["grip_m"]) == 3
     assert agent.run_tool("grasp_options", {"target": "Z"})["error"].startswith("不认识编号")
+
+
+def ready_and_looked(agent):
+    agent.run_tool("look", {})
+    assert agent.skills.go_pose("ready")
+    return agent.skills.tcp_pose()[:3, 3]
+
+
+def test_nudge_moves_and_the_utterance_does_not_park(world, make_agent):
+    s = Script({"tool_calls": [call("nudge", dy=0.03)]}, {"content": "好了。"})
+    agent = make_agent(s)
+    here = ready_and_looked(agent)
+    assert agent.handle("把夹爪往左挪 3 厘米") == "好了。"
+    (res,) = tool_results(s)
+    assert res["ok"], res
+    np.testing.assert_allclose(agent.skills.tcp_pose()[:3, 3], here + [0, 0.03, 0], atol=0.005)
+
+
+def test_move_limits_and_the_obstacle_floor(world, make_agent):
+    agent = make_agent(Script())
+    assert "先 look" in agent.run_tool("nudge", {"dz": -0.01})["error"]
+    here = ready_and_looked(agent)
+    assert "10 厘米" in agent.run_tool("nudge", {"dx": 0.08, "dy": 0.08})["error"]
+    assert "45 度" in agent.run_tool("nudge", {"dyaw": 50})["error"]
+    block = world.object_pose("red_block")[:3, 3]
+    assert agent.skills.move_tcp((block[0], block[1], 0.12), agent.skills._yaw())
+    res = agent.run_tool("nudge", {"dz": -0.08})  # fingertips 2 cm over the table, into the 4 cm block
+    assert not res["ok"] and "太低" in res["error"] and "red" in res["error"]
+    assert agent.skills.go_pose("ready")
+    assert agent.run_tool("nudge", {"dz": -0.09})["ok"]  # fingertips 4 cm over the bare table
+    far = agent.run_tool("move_tcp", {"x": here[0], "y": here[1], "z": 0.035})  # then 1.5 cm
+    assert not far["ok"] and "桌面" in far["error"]
+    np.testing.assert_allclose(agent.skills.tcp_pose()[:3, 3], here - [0, 0, 0.09], atol=0.003)  # the refused one did not move
+    agent.skills.go_pose("park")
+    assert "竖直朝下" in agent.run_tool("nudge", {"dx": 0.01})["error"]
+
+
+def test_move_outside_the_workspace_says_why(make_agent):
+    agent = make_agent(Script())
+    here = ready_and_looked(agent)
+    assert agent.run_tool("nudge", {"dx": -0.06})["ok"]
+    res = agent.run_tool("move_tcp", {"x": 0.12, "y": here[1], "z": here[2]})  # r 0.12 < 0.15
+    assert not res["ok"] and res["arm_status"] == "NO_SOLUTION" and res["error"]
