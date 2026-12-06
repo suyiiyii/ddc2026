@@ -1,11 +1,17 @@
 """Hand-eye calibration command.
 
     python -m ddc.calibrate overhead --backend sim      # board in the gripper
-    python -m ddc.calibrate wrist    --backend real     # board flat on the table
+    python -m ddc.calibrate wrist    --backend ros --i-am-at-estop   # S100P: board flat on the table
 
 On hardware: put the board in place, drag the arm (teach mode) to a pose where the camera sees the
 whole board, exit teach mode, then run this. That pose is the nominal; the arm visits random poses
 around it. Result goes to calib/handeye.json (T_base_overhead / T_flange_wrist).
+
+On the S100P only agx_arm_ros talks to CAN, so use ``--backend ros`` (never ``real``, direct CAN). It
+calls ``arm.take_over()`` first, so someone must stand at the e-stop (``--i-am-at-estop``). The ros rig
+has only the wrist camera: ``overhead`` is refused there.
+Caveat: RosArm's safety box checks the camera position from the OLD T_flange_wrist in calib/handeye.json;
+after re-mounting the camera that is off by a few cm, so keep the nominal pose well inside the box.
 
 Acceptance (on site there is no ground truth): residual below ~3 mm / 0.5 deg, and at least 12 of
 the requested samples kept. Otherwise move the nominal so the board is larger in the image.
@@ -46,7 +52,8 @@ def write_board(path: Path, dpi: int = 300) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("camera", choices=["overhead", "wrist", "board"], help="board: write the printable A4 PNG to --out")
-    ap.add_argument("--backend", choices=["sim", "real"], default="sim")
+    ap.add_argument("--backend", choices=["sim", "real", "ros"], default="sim")
+    ap.add_argument("--i-am-at-estop", action="store_true", help="--backend ros: someone stands at the e-stop")
     ap.add_argument("-n", type=int, default=20, help="samples to collect")
     ap.add_argument("--out", default=str(calib.DEFAULT_PATH))
     args = ap.parse_args(argv)
@@ -54,9 +61,20 @@ def main(argv=None) -> int:
         return write_board(Path(args.out if args.out != str(calib.DEFAULT_PATH) else "calib/board_a4.png"))
 
     eye_in_hand = args.camera == "wrist"
-    rig = open_rig(args.backend, board=("table" if eye_in_hand else "gripper") if args.backend == "sim" else None)
+    hw = args.backend != "sim"
+    rig = open_rig(args.backend, board=("table" if eye_in_hand else "gripper") if not hw else None,
+                   confirm_motion=args.i_am_at_estop)
     try:
+        if args.camera not in rig.cameras:
+            print(f"backend {args.backend} has no {args.camera} camera (has: {sorted(rig.cameras)})")
+            return 1
         cam = rig.cameras[args.camera]
+        if args.backend == "ros":
+            try:
+                rig.arm.take_over()
+            except Exception as e:
+                print(f"take_over failed: {e}; detail: {rig.arm.detail!r}")
+                return 1
         if args.backend == "sim":
             if eye_in_hand:
                 T = make_transform(top_down_rotation(0.0), (*rig.world.cfg.board_xy, 0.15)) @ invert(robot.T_FLANGE_TCP)
@@ -68,7 +86,7 @@ def main(argv=None) -> int:
             print(f"nominal = current joints {np.round(nominal, 3).tolist()}")
 
         first = cam.read()
-        if calib.detect_board(first.rgb, first.intrinsics) is None and args.backend == "real":
+        if calib.detect_board(first.rgb, first.intrinsics) is None and hw:
             print("board not visible at the nominal pose; reposition and retry")
             return 1
 

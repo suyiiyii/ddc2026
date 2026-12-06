@@ -100,3 +100,20 @@
    ```
    （8090 是 `ddc-l2-console` 只读控制台，别撞。）启动后先在控制台点「恢复」（= 接管），再说「把<东西>拿起来放到右边」。`--backend ros` 不会在启动时 park。预期：看 → 到物体上方 → 下降 → 合爪（停在物体宽度）→ 抬起 → 放下 → 张开。回滚：急停；夹着东西时先 `set_gripper(0.08)` 再挪臂。
 4. 用完退出进程（关闸门），再告诉队友臂已释放。
+
+## 5. 重标腕部手眼（换了相机支架之后）
+
+板子上只有 agx_arm_ros 驱动碰 CAN，所以用 `--backend ros`，不要用 `--backend real`（直连 CAN）。ros 的 rig 里只有腕部相机，`overhead` 在这里会直接拒绝。
+
+1. 先备份旧结果：`cp calib/handeye.json calib/handeye.$(date +%Y%m%d-%H%M).json`。标定只覆盖 `T_flange_wrist` 这一项，`T_base_overhead` 保持不变。
+2. 标定板（`python -m ddc.calibrate board` 生成，100 % 打印，量一格应是 30.0 mm）平放在桌面上。
+3. 主人在示教模式下把臂拖到腕部相机能看到整块板的位置，退出示教，守在急停旁。这个位姿就是名义位姿，脚本会在它附近随机走。
+4. 运行：
+   ```bash
+   source /root/agx_arm_ws/wrist_camera/env.sh
+   DDC_ROS_SPEED_SCALE=0.15 python3 -m ddc.calibrate wrist --backend ros --i-am-at-estop -n 20
+   ```
+   脚本先 `take_over()`（失败会打印原因和 `arm.detail` 后退出），再取当前关节为名义位姿，看不到板子就直接退出。
+5. 验收：残差 < 约 3 mm / 0.5°，且保留样本 ≥ 12（不满足时退出码为 1，但仍会写 `calib/handeye.json`，要回滚就拷回备份）。不达标就把名义位姿调得让板子在图里更大再重来。
+6. 注意：`RosArm` 的安全盒用的是旧 `T_flange_wrist` 里的相机位置，装了新支架后这个位置差几厘米，所以名义位姿要离盒边留足余量；重标完成后再用新的 `T_flange_wrist` 重启其他进程。
+7. 耗时：默认 `DDC_ROS_SPEED_SCALE=0.15` 时每次随机位姿的 `move_j` 约 3 s（均值，最长约 6.5 s），20 个样本通常 2 到 4 分钟。
