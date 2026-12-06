@@ -135,6 +135,18 @@ TOOLS += [
     ("nudge", "从现在的位置相对移动 TCP：dx、dy、dz 米（基座坐标轴），dyaw 度（都可选，不填为 0）" + _MOVE,
      {**{k: {"type": "number"} for k in ("dx", "dy", "dz", "dyaw")}, **_TILT}),
 ]
+_SHOVE = ("，沿水平方向 direction_deg（基座坐标系，0 = +x 离开底座，90 = +y）直线走 distance_m 米（最多 0.10），夹爪朝向保持现在的。"
+          "height_m 可选：先竖直降 / 升到指尖离桌这么高（不低于 0.005）再走，不填保持现在的高度。降的那一段和走的那一段都要求指尖离桌面 5 毫米以上、"
+          "离其他物体顶面 2 厘米以上；走的那一段不算 target 这个物体（它就是被推的那个）。做不到就拒绝并说明原因。")
+TOOLS += [
+    ("push", "合上手指，用指尖把 target 这个物体推走" + _SHOVE,
+     {"target": TARGET, "direction_deg": {"type": "number"}, "distance_m": {"type": "number"}, "height_m": {"type": "number", "description": "可选：指尖离桌高度，米"}}),
+    ("slide", "保持夹爪现在的开口，带着 target 这个物体（手指跨在它两侧或压在它上面）平移" + _SHOVE,
+     {"target": TARGET, "direction_deg": {"type": "number"}, "distance_m": {"type": "number"}, "height_m": {"type": "number", "description": "可选：指尖离桌高度，米"}}),
+    ("pull", "保持夹爪现在的开口往回拉（比如手指勾住或夹着的东西），target 可选：拉的是哪个物体" + _SHOVE.replace("direction_deg（", "direction_deg（不填 = 朝底座；"),
+     {"distance_m": {"type": "number"}, "direction_deg": {"type": "number", "description": "可选：不填朝底座"}, "target": {"type": "string", "description": "可选：" + TARGET},
+      "height_m": {"type": "number", "description": "可选：指尖离桌高度，米"}}),
+]
 TOOLS += [
     ("set_gripper", ("把夹爪开到 width_m 米（0 = 合上，最大 0.098），force_n 牛可选（夹紧力，真机限制在 0.5 到 1.5）。返回动作后实测开口；"
      "合上时停在比目标宽的地方 = 夹到了东西。手里拿着东西时不能张开（要放下用 place）。"),
@@ -149,6 +161,7 @@ READONLY += "\n- 另外 get_state、height_at、grasp_options 也可用（只查
 
 MAX_STEP_M = 0.10  # move_tcp / nudge v1 (主人同意的安全约束): per call
 MAX_TURN_DEG = 45.0
+TABLE_MIN_M = 0.005  # push / slide / pull: fingertips this far over the bare table at least (as a grasp)
 FLOOR_M = 0.02  # ...fingertips at least this far over whatever is under the open gripper, along the path
 FIXED_POSES = frozenset({"ready", "park", "scan"})  # save_pose never overwrites them: go_home, settle and every look use them
 PROBE_R_M = 0.01  # height_at: highest point within this radius
@@ -1307,6 +1320,56 @@ class Agent:
         if (why := self._floor(T, xyz, R, skip, table)) is not None:
             return {"ok": False, "error": why}
         return xyz, *np.radians([now[0] + turn, want[1], want[2]])
+
+    def _t_push(self, target: str, direction_deg, distance_m, height_m=None) -> dict:
+        return self._shove("push", target, direction_deg, distance_m, height_m)
+
+    def _t_slide(self, target: str, direction_deg, distance_m, height_m=None) -> dict:
+        return self._shove("slide", target, direction_deg, distance_m, height_m)
+
+    def _t_pull(self, distance_m, direction_deg=None, target: str | None = None, height_m=None) -> dict:
+        return self._shove("pull", target, direction_deg, distance_m, height_m)
+
+    def _shove(self, kind: str, target: str | None, direction_deg, distance_m, height_m) -> dict:
+        """push / slide / pull: down (or up) to ``height_m`` in place, then a straight horizontal line, orientation as now;
+        both checked before anything moves. The line leaves the object it acts on out of the floor."""
+        if (why := self._unseen()) is not None:
+            return why
+        k = None
+        if target:
+            if isinstance(hit := self._target(kind, target), dict):
+                return hit
+            k = hit[0]
+        d = float(distance_m)
+        if not 0.0 < d <= MAX_STEP_M + 1e-6:
+            return {"ok": False, "error": f"distance_m 要在 0 到 {MAX_STEP_M:.2f} 米之间，更远分几次调用"}
+        if kind == "push" and self.m.state()["holding"]:
+            return {"ok": False, "error": "手里拿着东西，推之前要合上手指：先 place 放下"}
+        T = self.skills.tcp_pose()
+        here = T[:3, 3]
+        heading = np.arctan2(-here[1], -here[0]) if direction_deg is None else np.radians(float(direction_deg))  # pull: to the base
+        tip = float((T[:3, :3] @ [0.0, 0.0, FINGERTIP_BELOW_TCP])[2])  # the fingertips' middle under the TCP
+        dz = 0.0 if height_m is None else float(height_m) - (here[2] + tip)
+        if height_m is not None and not float(height_m) >= TABLE_MIN_M:
+            return {"ok": False, "error": f"height_m 不能低于 {TABLE_MIN_M:.3f} 米（指尖会蹭桌面）"}
+        low = here + [0.0, 0.0, dz]
+        first = self._line(T, low, table=TABLE_MIN_M)  # straight down onto nothing, the object included
+        if isinstance(first, dict):
+            return first
+        T_low = T.copy()
+        T_low[:3, 3] = low
+        second = self._line(T_low, low + d * np.array([np.cos(heading), np.sin(heading), 0.0]), skip=k, table=TABLE_MIN_M)
+        if isinstance(second, dict):
+            return second
+        if kind == "push" and not self.skills.arm.set_gripper(0.0):
+            return self._failed("没能合上手指")
+        res = self._go(first, second)
+        if res["ok"]:  # the object moved: the world model's view of it is stale
+            if self.fast is None:
+                self._full_look = False
+            elif not self.scan_pose:  # shortcut: on the scan-pose camera the next utterance's look catches up
+                self._perceive(kind)
+        return {**res, **({"id": k} if k else {})}
 
     def _go(self, *lines) -> dict:
         """Drive the checked ``_line`` moves one after the other; the first refusal is the answer."""

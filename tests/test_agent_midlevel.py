@@ -143,12 +143,12 @@ def test_tool_sets_by_mode(make_agent):
     from ddc.agent import TOOLS, READONLY_TOOL_NAMES, DRAWER_TOOL_NAMES
 
     names = [t[0] for t in TOOLS]
-    assert names[7:] == ["get_state", "height_at", "grasp_options", "move_tcp", "nudge", "set_gripper", "go_pose", "save_pose"]
+    assert names[7:] == ["get_state", "height_at", "grasp_options", "move_tcp", "nudge", "push", "slide", "pull", "set_gripper", "go_pose", "save_pose"]
     assert READONLY_TOOL_NAMES == {"look", "recall", "get_state", "height_at", "grasp_options"}
     assert not DRAWER_TOOL_NAMES & set(names[7:])  # drawer mode stays on its taught moves
     agent = make_agent(Script(), readonly=True)
     for name, args in [("move_tcp", {"x": 0.3, "y": 0, "z": 0.1}), ("nudge", {"dz": 0.01}), ("set_gripper", {"width_m": 0.05}),
-                       ("go_pose", {"name": "ready"}), ("save_pose", {"name": "x"})]:
+                       ("go_pose", {"name": "ready"}), ("save_pose", {"name": "x"}), ("pull", {"distance_m": 0.01})]:
         assert agent.run_tool(name, args) == {"ok": False, "error": "只读模式：机械臂不能动"}
 
 
@@ -193,3 +193,31 @@ def test_the_floor_counts_the_lower_tilted_fingertip(world, make_agent):
     assert down["ok"], down
     res = agent.run_tool("nudge", {"tilt": 25})  # a finger 4.9 cm out drops ~2 cm: under the floor
     assert not res["ok"] and "桌面" in res["error"]
+
+
+def test_push_moves_the_object_and_keeps_off_the_others(world, make_agent):
+    agent = make_agent(Script())
+    ready_and_looked(agent)
+    assert agent.run_tool("set_gripper", {"width_m": 0.0})["ok"]
+    assert "要在 0 到" in agent.run_tool("push", {"target": "B", "direction_deg": 0, "distance_m": 0.15})["error"]
+    assert agent.run_tool("nudge", {"dy": 0.10})["ok"] and agent.run_tool("move_tcp", {"x": 0.245, "y": 0.10, "z": 0.10})["ok"]  # beside the block (x 0.28-0.32), on the base side
+    block = world.object_pose("red_block")[:3, 3].copy()
+    # Straight down onto the block is refused even when it is the target: only the line along the table leaves it out.
+    assert "太低" in agent.run_tool("nudge", {"dx": 0.055, "dz": -0.07})["error"]
+    res = agent.run_tool("push", {"target": "B", "direction_deg": 0, "distance_m": 0.06, "height_m": 0.01})
+    assert res["ok"] and res["id"] == "B", res
+    moved = world.object_pose("red_block")[:3, 3] - block
+    assert 0.015 < moved[0] < 0.05 and abs(moved[1]) < 0.015, moved
+    assert "先 look" in agent.run_tool("nudge", {"dz": 0.01})["error"]  # it moved: the old look is stale
+
+
+def test_push_refuses_to_run_into_another_object(world, make_agent):
+    agent = make_agent(Script())
+    ready_and_looked(agent)
+    assert agent.run_tool("nudge", {"dy": 0.10})["ok"] and agent.run_tool("move_tcp", {"x": 0.245, "y": 0.10, "z": 0.10})["ok"]
+    # Pushing the yellow block (0.20, 0.20) is not what is in the way: the red one is, 2 cm under the floor at 1 cm high.
+    res = agent.run_tool("push", {"target": "D", "direction_deg": 0, "distance_m": 0.06, "height_m": 0.01})
+    assert not res["ok"] and "太低" in res["error"] and "red" in res["error"], res
+    res = agent.run_tool("pull", {"distance_m": 0.03, "height_m": 0.002})
+    assert "不能低于" in res["error"]
+    assert agent.run_tool("pull", {"distance_m": 0.03})["ok"]  # toward the base at the same height
