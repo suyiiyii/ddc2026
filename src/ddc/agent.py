@@ -483,8 +483,7 @@ class Agent:
         are contained in it), else the vision LLM picks from the numbered current view (written back)."""
         objs = [t for t in self.world.objects() if t.id != self.world.held]
         q = query.strip()
-        hits = [t.id for t in objs if not t.pending and (t.name and (t.name in q or q in t.name)
-                or (txt := t.attributes.get("text", "").lower()) and txt in q.lower())]
+        hits = [t.id for t in objs if t.name and not t.pending and (t.name in q or q in t.name)]
         if hits or self.resolver is None:  # several hits ("方块": red and yellow) go back as such, never just the first
             return hits
         w = self.world

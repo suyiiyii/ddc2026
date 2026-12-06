@@ -2,6 +2,7 @@
 the world model, and the run log. No network: models are scripted."""
 
 import json
+import threading
 import time
 
 import numpy as np
@@ -162,6 +163,8 @@ class FakeNamer:
 
     def _ask(self, rgb, prompt):
         time.sleep(self.delay)
+        if (gate := getattr(self, "gate", None)) is not None:
+            assert gate.wait(10)
         n = int(prompt.split("numbered 1 to ")[1].split(".")[0])
         self.calls.append((rgb.shape, n))
         return json.dumps([{"id": i + 1, "name": self.names.pop(0), "category": "积木", "color": "红", "confidence": 0.9} for i in range(n)])
@@ -331,7 +334,11 @@ def test_run_log_files_and_trace(world, world_agent, tmp_path, capsys):
     agent = world_agent(s, runlog=rl)
     agent.fast.period = 0  # the fixture just ran the fast layer; this utterance must run it again
     agent.world.tracks["A"].pending, agent.world.tracks["A"].rev = True, 1  # one still being named
-    namer = Namer(agent.world, FakeNamer(["新名字"], delay=1.5)).start()
+    fake = FakeNamer(["新名字"])
+    fake.gate = threading.Event()  # the namer answers only once look is waiting for it
+    wait_named = agent.world.wait_named
+    agent.world.wait_named = lambda t: (fake.gate.set(), wait_named(t))[1]
+    namer = Namer(agent.world, fake).start()
     agent.handle("桌上有什么")
     namer.close()
     run = tmp_path / "run"
@@ -353,16 +360,20 @@ def test_run_log_files_and_trace(world, world_agent, tmp_path, capsys):
     assert "u001  桌上有什么" in capsys.readouterr().out
 
 
-def test_printed_text_is_kept_listed_and_matches_a_description(world, world_agent):
+def test_printed_text_is_parsed_strictly_listed_and_survives_a_rename(world, world_agent):
     from ddc.vlm import parse_names
 
-    it = parse_names(json.dumps([{"id": 1, "name": "RDK X5 包装盒", "text": "RDK X5", "color": "黑", "confidence": 0.8}]), 1)[0]
-    assert it["attributes"] == {"color": "黑", "text": "RDK X5"}
-    agent = world_agent(Script())  # a name match needs no resolve call
+    def text_of(v):
+        return parse_names(json.dumps([{"id": 1, "name": "x", "text": v}]), 1)[0]["attributes"].get("text")
+
+    assert text_of(" RDK X5 ") == "RDK X5"
+    assert [text_of(v) for v in (" ", "5", "无", "N/A", "none", "未知", ["RDK", "X5"], None)] == [None] * 8
+    agent = world_agent(Script())
     t = agent.world.objects()[0]
-    agent.world.set_name(t.id, t.rev, "黑色包装盒", attributes={"text": "RDK X5"}, confidence=0.8)
-    res = agent.run_tool("look", {"query": "rdk x5 开发板"})
-    assert [(o["id"], o["text"]) for o in res["objects"]] == [(t.id, "RDK X5")]
+    agent.world.set_name(t.id, t.rev, "黑色包装盒", category="容器", attributes={"text": "RDK X5"}, confidence=0.8)
+    assert [o["text"] for o in agent.run_tool("look", {"query": "黑色包装盒"})["objects"]] == ["RDK X5"]
+    agent.world.set_name(t.id, t.rev, "开发板盒", confidence=0.4, by="resolve")  # resolve renames only
+    assert agent.world.get(t.id).attributes == {"text": "RDK X5"} and agent.world.get(t.id).category == "容器"
 
 
 def test_resolve_sends_the_namers_closeups_as_a_second_image(world, world_agent):

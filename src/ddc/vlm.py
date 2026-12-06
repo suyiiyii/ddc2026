@@ -42,12 +42,11 @@ PROMPT_NORM1000 = PROMPT.replace(
 PICK_PROMPT = """You are the eyes of a robot arm on a workbench. The image shows {n} candidate objects,
 each outlined in cyan with its number (1 to {n}) written inside it. The user asks: "{query}"
 Return the numbered objects that satisfy the request, best match first, each with a short Chinese
-name for what the object is (2 to 6 characters, e.g. 剪刀, 黑色充电宝).
+name for what the object is (2 to 12 characters, e.g. 剪刀, 黑色充电宝).
 Output JSON only, no prose:
 [{{"id": <box number>, "name": "<short Chinese name>"}}]
-Pick only objects that really are what the user asks for; if none is, output []. A box or packaging that
-carries the asked-for thing's name or model (the user asks for a board, a box is printed with that board) counts
-as a match: name it with the printed text, e.g. RDK X5 包装盒.{closeups}"""
+Pick only objects that really are what the user asks for; if none is, output []. Printed text, brand or model
+on an object is evidence: read it and keep it in the name when it identifies the object.{closeups}"""
 
 CLOSEUPS_NOTE = """
 A second image shows close-ups of the same numbered objects (tile numbers = box numbers); read printed text there."""
@@ -250,6 +249,9 @@ def parse_detections(text: str, width: int, height: int) -> list[Detection]:
     return out  # keep the model's ranking ("best match first")
 
 
+NO_TEXT = frozenset({"none", "null", "n/a", "na", "无", "没有", "未知", "不详", "unknown"})  # the model's "nothing printed"
+
+
 def parse_names(text: str, n: int) -> dict[int, dict]:
     """Parse the namer's ``[{"id": 1, "name": ..., "category": ..., "color": ..., "material": ..., "text": ..., "confidence": ...}]``
     into {0-based tile index: {name, category, attributes, confidence}}; drops tiles outside 1..n and nameless items."""
@@ -267,7 +269,10 @@ def parse_names(text: str, n: int) -> dict[int, dict]:
         if not (0 <= i < n) or i in out or not name:
             continue
         conf = it.get("confidence")
-        attrs = {k: str(it[k]) for k in ("color", "material", "text") if it.get(k)}
+        attrs = {k: str(it[k]) for k in ("color", "material") if it.get(k)}
+        txt = it.get("text")
+        if isinstance(txt, str) and len(txt := txt.strip()) >= 2 and not txt.isdigit() and txt.lower() not in NO_TEXT:
+            attrs["text"] = txt
         out[i] = {"name": name, "category": str(it.get("category") or ""), "attributes": attrs,
                   "confidence": min(1.0, max(0.0, float(conf))) if isinstance(conf, (int, float)) else 0.5}
     return out

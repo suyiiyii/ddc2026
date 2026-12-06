@@ -253,7 +253,8 @@ class WorldModel:
             t = self.tracks.get(tid)
             if t is None or t.rev != rev:
                 return False
-            self._set_name(t, name, category=category, attributes=attributes, confidence=confidence, by=by)
+            self._set_name(t, name, category=category or t.category, attributes=t.attributes if attributes is None else attributes,
+                           confidence=confidence, by=by)  # a rename alone (resolve) keeps what the namer read off the object
             self._emit("named", t, by=by, category=category, attributes=t.attributes, name_confidence=round(float(confidence), 2))
             return True
 
@@ -503,7 +504,7 @@ def _nearest_on(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> tuple[float, flo
 
 NAME_PROMPT = """You are the eyes of a robot arm on a workbench. The image is a grid of {n} tiles numbered 1 to {n}.
 Each tile is a close-up of one object on the table, outlined in cyan (neighbours may show at the edges; describe only the outlined one).
-For every tile say what the object is. Read any printed text or brand on it: when it names the product, put it in the name (e.g. RDK X5 包装盒, 3M 胶带).
+For every tile say what the object is. Read any printed text, brand or model on it; keep it in the name when it identifies the object.
 Output JSON only, no prose:
 [{{"id": <tile number>, "name": "<short Chinese name, 2-12 characters; add the colour when it tells objects apart, e.g. 红色方块, 黄柄尖嘴钳>",
 "text": "<the printed text / brand / model visible on the object, exactly as written; empty string if none legible>",
