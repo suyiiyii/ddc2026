@@ -11,6 +11,7 @@ html, body { height: 100%; }
 body { margin: 0; background: var(--bg); color: var(--ink); font-family: "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; cursor: none;
   display: grid; grid-template-rows: 1fr auto auto; overflow: hidden; }
 .stage { display: grid; place-items: center; min-height: 0; }
+.stage video { grid-area: 1 / 1; }
 video { height: 100%; max-height: 62vh; width: auto; max-width: 92vw; object-fit: contain; }
 .status { text-align: center; padding: 0 4vw; }
 h1 { margin: 0; font-size: clamp(34px, 6vh, 72px); letter-spacing: .07em; color: var(--accent); transition: color .3s; }
@@ -20,7 +21,7 @@ p { margin: 8px 0 0; font-size: clamp(16px, 2.6vh, 26px); color: var(--dim); let
 .sub[hidden] { display: none; }
 </style>
 <body>
-<div class="stage"><video id="clip" muted playsinline autoplay></video></div>
+<div class="stage"><video id="v0" muted playsinline></video><video id="v1" muted playsinline hidden></video></div>
 <div class="status"><h1 id="label"></h1><p id="detail"></p></div>
 <div class="sub" id="sub" hidden><div id="subtext"></div></div>
 <script>
@@ -35,25 +36,40 @@ const FACES = {
   resting: ['空闲', '等下一件事', '#ebc17e'], speaking: ['', '', '#75ffd4', 'idle'],  // speaking: the subtitles say it
 };
 const CONFIRM = ['accepted', 'idle', 'resting'];  // Toby 01:54: a new round draws one of three, never the last one again
+// Toby 02:24: the drawn clip lasts until the reply is spoken; idle rotates these every 5 s (the label stays 待命)
+const IDLE_ROTATION = ['resting', 'paused', 'clarify', 'searching', 'idle'], ROTATE_S = 5;
+FACES.clarify = ['需要确认', '你说的是哪一个？', '#c284ff'];
 const LOOK = /^(look|inspect|recall|find|drawer_lookup)/, MOVE = /^(pick|place|point|give|put|open_drawer|close_drawer|move|push|tidy)/;
-const RESTING_S = 90, CHARS_PER_S = 4.5, CLEAR_S = 4;
+const CHARS_PER_S = 4.5, CLEAR_S = 4;
 
-const clip = document.getElementById('clip'), label = document.getElementById('label'), detail = document.getElementById('detail');
+const vids = [document.getElementById('v0'), document.getElementById('v1')];
+let front = 0;
+const label = document.getElementById('label'), detail = document.getElementById('detail');
 const sub = document.getElementById('sub'), subtext = document.getElementById('subtext');
-let seq = null, st = null, online = false, tool = null, moved = false, lastConfirm = '', cue = null, shown = '';
+let confirmAt = 0, seq = null, st = null, online = false, tool = null, moved = false, lastConfirm = '', confirm = null, cue = null, shown = '';
 let idleSince = performance.now(), said = '', revealed = 0, speakingSince = 0, quietSince = 0;
 
+// face: a FACES key, or 'confirm:<clip>' (收到 on the drawn clip) / 'idle:<clip>' (待命 on a rotating clip)
 function show(face) {
   if (face === shown) return;
   shown = face;
-  // a confirm cue (any of the three clips) reads as 收到
-  const [l, d, tint, file] = CONFIRM.includes(face) && face === cue ? [...FACES.accepted.slice(0, 3), face] : FACES[face];
+  const [kind, alt] = face.split(':');
+  const [l, d, tint, file] = kind === 'confirm' ? [...FACES.accepted.slice(0, 3), alt]
+    : kind === 'idle' && alt ? [...FACES.idle.slice(0, 3), alt] : FACES[face];
   label.textContent = l; detail.textContent = d; label.style.color = tint;
-  clip.loop = !cue;  // a cue plays once, then the steady face comes back
-  clip.src = 'naiwa-s100p-clips/' + (file || face) + '.mp4';
-  clip.play().catch(() => {});
+  // load into the hidden video and swap once it plays: no black frames between clips
+  const next = vids[1 - front];
+  next.loop = !cue;  // a cue plays once, then the steady face comes back
+  next.src = 'naiwa-s100p-clips/' + (file || kind) + '.mp4';
+  next.play().catch(() => {});
 }
-clip.addEventListener('ended', () => { cue = null; shown = ''; render(); });
+for (const [i, v] of vids.entries()) {
+  v.addEventListener('playing', () => {
+    if (i === front) return;
+    v.hidden = false; vids[front].hidden = true; vids[front].pause(); front = i;
+  });
+  v.addEventListener('ended', () => { if (i === front && cue) { cue = null; shown = ''; render(); } });
+}
 
 function playCue(face) { cue = face; shown = ''; render(); }
 
@@ -61,19 +77,24 @@ function steady() {
   if (!online) return 'offline';
   if (st.halted) return 'paused';
   if (st.busy && tool) return LOOK.test(tool) ? 'searching' : MOVE.test(tool) ? 'executing' : 'working';
-  if (st.speaking) return 'speaking';
+  if (st.speaking) { confirm = null; return 'speaking'; }
+  // the name is heard mid-sentence, before the round starts: the drawn clip shows from then until the reply
+  if (confirm && (st.busy || performance.now() - confirmAt < 8000)) return 'confirm:' + confirm;
+  confirm = null;
   if (st.busy) return 'thinking';
-  return (performance.now() - idleSince) / 1000 > RESTING_S ? 'resting' : 'idle';
+  const k = Math.floor((performance.now() - idleSince) / 1000 / ROTATE_S) % IDLE_ROTATION.length;
+  return 'idle:' + IDLE_ROTATION[k];
 }
 function render() { show(cue && online && !st.halted ? cue : steady()); }
 
 function onEvent(e) {
   if (e.kind === 'waking' || e.kind === 'user') {
     if (e.kind === 'user') { said = ''; revealed = 0; subtext.textContent = ''; tool = null; moved = false; }
-    if (!cue || !CONFIRM.includes(cue)) {
+    if (!confirm) {
       const pick = CONFIRM.filter(f => f !== lastConfirm);
-      lastConfirm = pick[Math.floor(Math.random() * pick.length)];
-      playCue(lastConfirm);
+      confirm = lastConfirm = pick[Math.floor(Math.random() * pick.length)];
+      confirmAt = performance.now();
+      shown = ''; render();
     }
   } else if (e.kind === 'tool_start') {
     tool = e.name || ''; if (MOVE.test(tool)) moved = true;
