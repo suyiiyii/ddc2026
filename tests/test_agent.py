@@ -871,3 +871,27 @@ def test_pick_retries_with_the_grasp_networks_grip_after_a_miss(make_agent, monk
             assert not yaws_15[1] and abs(np.sin(tries[1][1] - np.radians(50))) < 1e-6 and calls  # then the network's
         else:
             assert all(yaws_15)
+
+
+def test_auto_park_off_still_puts_down_but_does_not_park(world, make_agent):
+    s = Script({"tool_calls": [call("pick", target="红色方块")]}, {"content": "拿起来了。"})
+    agent = make_agent(s, auto_park=False)
+    real, why = agent._perceive, []
+    agent._perceive = lambda w, *a, **k: (why.append(w), real(w, *a, **k))[1]
+    reply = agent.handle("把红色方块拿起来")
+    assert "没能留在手里" in reply and not agent.skills.holding  # put-down still runs
+    assert np.max(np.abs(world.arm.joint_angles() - agent.skills.poses["park"])) > 0.05 and "settle" not in why
+
+
+def test_env_switches_default_and_validation(monkeypatch):
+    from ddc import agent as A
+    monkeypatch.delenv("DDC_PICK_CONFIDENT", raising=False)
+    monkeypatch.delenv("DDC_AUTO_PARK", raising=False)
+    assert A._env_confident() == 0.5 and A.CONFIDENT == 0.5 and A._env_auto_park() is True
+    monkeypatch.setenv("DDC_PICK_CONFIDENT", "0.2")
+    monkeypatch.setenv("DDC_AUTO_PARK", "off")
+    assert A._env_confident() == 0.2 and A._env_auto_park() is False
+    for k, v in (("DDC_PICK_CONFIDENT", "1.5"), ("DDC_AUTO_PARK", "maybe")):
+        monkeypatch.setenv(k, v)
+        with pytest.raises(ValueError):
+            (A._env_confident if k == "DDC_PICK_CONFIDENT" else A._env_auto_park)()

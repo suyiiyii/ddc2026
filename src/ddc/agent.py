@@ -30,6 +30,24 @@ from .world import FastPerception, mosaic, Segment, Track, WorldModel, _alike, a
 
 log = logging.getLogger(__name__)
 
+def _env_confident() -> float:
+    v = float(os.environ.get("DDC_PICK_CONFIDENT", "0.5"))
+    if not 0.0 <= v <= 1.0:
+        raise ValueError(f"DDC_PICK_CONFIDENT must be in [0, 1], got {v}")
+    return v
+
+
+def _env_auto_park() -> bool:
+    v = os.environ.get("DDC_AUTO_PARK", "on")
+    if v not in ("on", "off"):
+        raise ValueError(f"DDC_AUTO_PARK must be on or off, got {v!r}")
+    return v == "on"
+
+
+# pick refuses an object whose name_confidence is below this until inspect or the user confirms (ColorDetector scores are pixel areas, >1000 in sim)
+CONFIDENT = _env_confident()  # DDC_PICK_CONFIDENT, default 0.5
+log.info("DDC_PICK_CONFIDENT=%g DDC_AUTO_PARK=%s", CONFIDENT, "on" if _env_auto_park() else "off")
+
 SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，队友用语音和你说话。
 你能用工具看桌面、用夹爪指给人看、用腕部相机凑近看清、抓起东西放到桌上任意位置，还能查队友刚才的对话记录。
 规则：
@@ -78,12 +96,11 @@ DRAWER_TOOLS = [
 DRAWER_TOOL_NAMES = frozenset({"pick", "place", "recall"})
 # Read-only backend (the teammate's stack drives the arm): look, never move.
 READONLY_TOOL_NAMES = frozenset({"look", "recall"})
-READONLY = """
+READONLY = f"""
 - 现在机械臂只读，只能看不能动：只有 look、recall 可用。要求移动、指、凑近看、抓取时，直接说明现在是只读模式做不到。
 - 画面来自机械臂腕部相机。这是网页文字控制台，不播报语音，这条覆盖上面"不要报坐标数字"：每个物体都照抄工具返回的 position_m，写成"基座坐标 (x, y, z) 米"，保留两位小数；不要自己换算成前后左右的方位词。
-- 物体名字由大模型从检测框里挑选，画面里没有要找的东西时也可能硬挑一个；name_confidence 是名字的置信度（0-1）。低于 0.5 或名字和要找的东西对不上时，说"不太确定"。"""
+- 物体名字由大模型从检测框里挑选，画面里没有要找的东西时也可能硬挑一个；name_confidence 是名字的置信度（0-1）。低于 {CONFIDENT:g} 或名字和要找的东西对不上时，说"不太确定"。"""
 
-CONFIDENT = 0.5  # pick refuses an object whose name_confidence is below this until inspect or the user confirms (ColorDetector scores are pixel areas, >1000 in sim)
 # name_confidence of a name that came from resolve: the pick prompt gives no confidence, so stay under
 # CONFIDENT and let pick's confirm path (inspect / ask) run; names below it may be overwritten by resolve.
 RESOLVED_CONFIDENCE = 0.4
@@ -194,6 +211,7 @@ class Agent:
     namer: object | None = None  # 慢层 world.Namer (background thread), with ``fast``
     resolver: object | None = None  # VLMDetector: with ``fast``, picks the object a description means from the numbered view
     scan_pose: str | None = None  # --overview wrist: the fast layer's camera rides on the arm; every look is taken from this pose
+    auto_park: bool = field(default_factory=_env_auto_park)  # DDC_AUTO_PARK: _settle parks (and re-perceives) after each reply
     close_up: bool = True  # DDC_CLOSEUP: look again close up before each grasp (_close_up)
     _utterance: str = ""  # the one being handled (a stop word in it: the arm never moves to look)
     _look_due: bool = False  # scan mode, overhearing: the utterance's look waits until a tool shows it was for us
@@ -323,7 +341,7 @@ class Agent:
 
         Nothing moves when read-only, in drawer mode, halted, after a tool asked to stop, for chatter that was
         not for us, for a sentence with a stop word, or once the arm reports a fault (collision, ...). After a
-        successful point only the park is skipped: the pose is the answer, but nothing stays in the hand."""
+        successful point only the park is skipped (DDC_AUTO_PARK=off skips the park and the look after it): the pose is the answer, but nothing stays in the hand."""
         if (self.readonly or self.drawers or self._stopped or self.skills.arm.halted or IGNORE in reply
                 or any(w in utterance for w in STOP_WORDS)):
             return reply
@@ -346,6 +364,8 @@ class Agent:
                     break
             else:
                 return reply + f"（我手里还拿着{name}，没能放下：{res.get('error', '')}。请帮我接一下。）"
+        if not self.auto_park:  # DDC_AUTO_PARK=off: stay where the last action left the arm, no park, no re-look
+            return reply
         park = self.skills.poses.get("park")
         if not self._pointed and park is not None and np.max(np.abs(self.skills.arm.joint_angles() - park)) > 0.05:
             if (why := self._fault()) is not None:
