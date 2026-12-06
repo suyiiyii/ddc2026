@@ -63,7 +63,7 @@ SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，队友�
 
 IGNORE = "<忽略>"
 STOP_WORDS = ("停", "别动", "stop", "Stop", "STOP")  # a sentence with one of these never makes the arm move on its own
-SETTLE_OK = ("NORMAL", "NO_SOLUTION", "OUTSIDE_SAFETY_BOX")  # arm_status in which the agent still moves on its own (put down, park)
+SETTLE_OK = ("NORMAL", "NO_SOLUTION")  # arm_status in which the agent still moves on its own (put down, park)
 OVERHEAR = f"""
 - 你在持续收音，会听到队友之间的闲聊，转写可能有错字。只有当这句话是对你说的（叫了"小臂"，或明显是要机械臂做事、在问你问题）才处理；否则不要调用工具，只回复 {IGNORE}"""
 
@@ -132,6 +132,15 @@ USER_WORDS = ("user", "me", "我", "我的", "我这里", "我这边", "我面�
 ARM_STATUS_ZH = {
     "EMERGENCY_STOP": "急停中",
     "NOT_TAKEN_OVER": "机械臂还没接管，请先在控制台点「恢复」",
+    "NOT_CAN_CONTROL": "机械臂的控制被切走了（比如有人拖动示教），请在控制台点「恢复」",
+    "NOT_ENABLED": "有关节电机没使能，请在控制台点「恢复」",
+    "ARM_BUSY": "有别的程序在控制机械臂",
+    "NO_FEEDBACK": "收不到机械臂的关节反馈",
+    "OUTSIDE_SAFETY_BOX": "超出安全区",
+    "TRACKING_ERROR": "机械臂跟不上指令，可能被挡住了",
+    "TIMEOUT": "超时没到位",
+    "SEED_TOO_FAR": "这条直线要大幅转关节，做不到",
+    "IK_TOO_FAR": "要大幅翻转关节，做不到",
     "NO_SOLUTION": "够不着或这个朝向做不到",
     "SINGULARITY_POINT": "姿态接近奇异点，做不到",
     "TARGET_POS_EXCEEDS_LIMIT": "超出关节限位",
@@ -357,7 +366,7 @@ class Agent:
             rest = ("back", "user") if (self._asked_where or "").replace("：", ":").count(":") >= 2 else ("user", "back")
             for where in dict.fromkeys(w for w in (self._asked_where, *rest) if w and w not in self._failed_where):
                 if (why := self._fault()) is not None:
-                    return reply + f"（机械臂报{why}，我没有再动，手里还拿着{name}。）"
+                    return reply + f"（{why}，我没有再动，手里还拿着{name}。）"
                 res = self._auto("place", {"where": where, "auto": True}, lambda: self.run_tool("place", {"where": where}))
                 if res.get("ok"):
                     spot = {"user": "你面前的桌上", "back": "原来拿起它的位置"}.get(where, where)
@@ -370,8 +379,11 @@ class Agent:
         park = self.skills.poses.get("park")
         if not self._pointed and park is not None and np.max(np.abs(self.skills.arm.joint_angles() - park)) > 0.05:
             if (why := self._fault()) is not None:
-                return reply + f"（机械臂报{why}，没有回待命位置。）"
-            self._auto("settle", {"to": "park"}, lambda: {"ok": (getattr(self.m, "recover", None) or self.m.move_to)("park")})
+                out = "请点「回到 READY」。" if self.m.state()["arm_status"] == "OUTSIDE_SAFETY_BOX" else ""
+                return reply + f"（{why}，没有回待命位置。{out}）"
+            res = self._auto("settle", {"to": "park"}, lambda: {"ok": self.m.move_to("park")})
+            if not res["ok"] and self.m.state()["arm_status"] == "OUTSIDE_SAFETY_BOX":  # never recovers on its own
+                return reply + "（超出安全区，没有回待命位置。请点「回到 READY」。）"
         if not self.scan_pose:  # a look from the scan pose would leave the arm there: the next utterance looks first
             self._perceive("settle")
         return reply
@@ -379,7 +391,7 @@ class Agent:
     def _fault(self) -> str | None:
         """The arm's fault in words, or None while it may still move (NORMAL, or only a refused target)."""
         status = self.m.state()["arm_status"]
-        return None if status in SETTLE_OK else ARM_STATUS_ZH.get(status, status)
+        return None if status in SETTLE_OK else ARM_STATUS_ZH.get(status, f"机械臂报 {status}")
 
     def _auto(self, name: str, args: dict, fn) -> dict:
         """A motion the agent makes on its own, logged like a tool call; an exception becomes a failed result."""

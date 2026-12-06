@@ -88,6 +88,17 @@ def test_ready_button_runs_recover_on_the_agent_thread():
     assert console.agent.m.recovered == "ready"
 
 
+def test_ready_button_is_refused_while_busy():
+    console, base = serve()
+    console.busy = True
+    try:
+        req(base + "/api/ready", {})
+        raise AssertionError("expected 409")
+    except urllib.error.HTTPError as e:
+        assert e.code == 409
+    console.busy = False
+
+
 def test_failed_resume_is_reported():
     console, base = serve()
     req(base + "/api/estop", {})

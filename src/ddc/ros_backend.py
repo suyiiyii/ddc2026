@@ -469,8 +469,10 @@ class RosArm(ReadOnlyArm):
     track_limit = 0.12  # rad between commanded and measured joints while streaming: blocked or collided
     gripper_tolerance = 0.004  # m
     stale = 0.5  # s without joint_states, or since someone else's command -> refuse
-    LINE_STEP_M, LINE_STEP_RAD = 0.03, 0.2  # move_l segment (a 10 cm line in one IK step was SEED_TOO_FAR, 12-06)
-    SEED_LIMIT = 0.5  # rad from the previous joints to a move_l segment's IK solution
+    LINE_STEP_M, LINE_STEP_RAD = 0.03, 0.1  # move_l segment (a 10 cm line in one IK step was SEED_TOO_FAR, 12-06)
+    # rad from the previous joints to a full move_l segment's IK solution, scaled down for a shorter one (a full
+    # segment needed <= 0.2 rad at ready / low / reach-edge poses, sim 12-06; a branch flip is > 1 rad)
+    SEED_LIMIT = 0.3
 
     def __init__(self, state, ros=None, box=None, zone=ZONE_PATH, camera=None, speed_scale: float = 0.15,
                  grip_force=(0.5, 1.5), owners=process_owners, listen: float = 2.5):
@@ -567,10 +569,9 @@ class RosArm(ReadOnlyArm):
         st = self.state.status()
         if self.halted:
             st["arm_status"] = "EMERGENCY_STOP"
-        elif st["arm_status"] == "NORMAL" and not self._taken:  # whatever ctrl_mode someone else's script left
-            st["arm_status"] = "NOT_TAKEN_OVER"
-        elif st["arm_status"] == "NORMAL" and self._refused:
-            st["arm_status"] = self._refused
+        elif st["arm_status"] == "NORMAL":  # why our next command would be refused (NOT_TAKEN_OVER whatever ctrl_mode
+            why = self._not_ready()          # someone else's script left, NOT_CAN_CONTROL...), else our last refusal
+            st["arm_status"] = why[0] if why else self._refused or "NORMAL"
         return st
 
     def _refuse(self, reason: str, detail: str = "") -> bool:
@@ -629,13 +630,13 @@ class RosArm(ReadOnlyArm):
                 return f"{name} outside the owner's zone: {why}"
         return None
 
-    def _violation(self, joints, opening: float) -> float:
-        """How far (m, summed over ``_why_outside``'s points) ``joints`` are outside the safety region; 0 inside."""
+    def _violation(self, joints, opening: float) -> np.ndarray:
+        """How far (m) each of ``_why_outside``'s points is outside the safety region, per term: box x, y, z,
+        radius, and the zone for flange and camera; all 0 inside."""
         lo, hi = self.box
         pts = self._points(joints, opening)
-        v = sum(float(np.sum(np.maximum(lo - p, 0) + np.maximum(p - hi, 0))) + max(0.0, math.hypot(p[0], p[1]) - MAX_RADIUS)
-                for p in pts.values())
-        return v + sum(self.zone.excess(pts[n]) for n in ("flange", "camera")) if self.zone else v
+        v = [t for p in pts.values() for t in (*(np.maximum(lo - p, 0) + np.maximum(p - hi, 0)), max(0.0, math.hypot(p[0], p[1]) - MAX_RADIUS))]
+        return np.array(v + ([self.zone.excess(pts[n]) for n in ("flange", "camera")] if self.zone else []))
 
     def _send(self, joints) -> bool:
         msg = self._JointState(name=list(JOINT_NAMES), position=[float(v) for v in joints])
@@ -651,13 +652,18 @@ class RosArm(ReadOnlyArm):
 
     # -- motion ----------------------------------------------------------------------------------
     def recover(self, joints, timeout: float = 10.0) -> bool:
-        """``move_j`` back to READY or park (only those: ``Skills.recover``) from a pose outside the safety
-        region, which ``move_j`` refuses: while outside, every streamed point must be less outside than the one
-        before (``_violation``); once one is inside, the normal check for the rest. Refused when already inside
-        (``go_pose`` was refused for its own path, e.g. the rise to transit height: no shortcut around it)."""
-        if self._why_outside(self.joint_angles(), self._opening()) is None:
+        """From a pose outside the safety region (which ``move_j`` refuses) back in towards READY or park (only
+        those: ``Skills.recover``, which then goes on with ``go_pose``): ``move_j`` along the joint line to them,
+        only as far as its first point inside. Every streamed point: no term of ``_violation`` grows (a point
+        inside stays inside), their total shrinks, and no checked point is below the table. Refused when already
+        inside (``go_pose`` was refused for its own path, e.g. the rise to transit height: no shortcut round it)."""
+        q0, opening, target = self.joint_angles(), self._opening(), np.asarray(joints, float)
+        if self._why_outside(q0, opening) is None:
             return self._refuse("OUTSIDE_SAFETY_BOX", "recover() is only for an arm outside the safety region")
-        return self.move_j(joints, timeout, _recover=True)
+        for s in np.linspace(0.0, 1.0, 201)[1:]:
+            if self._why_outside(q := q0 + s * (target - q0), opening) is None:
+                return self.move_j(q, timeout, _recover=True)
+        return self._refuse("OUTSIDE_SAFETY_BOX", "recovering: the way to the target never gets back inside")
 
     def move_j(self, joints, timeout: float = 10.0, _recover: bool = False) -> bool:
         """Stream a low-speed joint path to ``joints``; True once within ``joint_tolerance``. ``timeout``
@@ -671,19 +677,22 @@ class RosArm(ReadOnlyArm):
         q0, opening = self.joint_angles(), self._opening()
         n = max(1, math.ceil(1.875 * np.max(np.abs(target - q0)) / self.max_speed * self.RATE))
         path = [q0 + s * (target - q0) for s in quintic(np.arange(1, n + 1) / n)]
-        prev = self._violation(q0, opening) if _recover and self._why_outside(q0, opening) else None
+        prev = self._violation(q0, opening) if _recover else None
         for q in path:
             why = self._why_outside(q, opening)
-            if why and prev is not None:  # recovering: still outside, but less than the point before
-                if (v := self._violation(q, opening)) < prev:
-                    prev = v
-                    continue
-                why = f"recovering: {v:.4f} m outside, not less than {prev:.4f} m before ({why})"
+            if prev is not None:  # recovering (recover(): the path ends at its first point inside)
+                v = self._violation(q, opening)
+                if (low := min(p[2] for p in self._points(q, opening).values())) < TABLE_Z:
+                    why = f"recovering: a checked point at z {low:.3f} below the table"
+                elif np.any(v > prev + 1e-9 * (prev > 0)):  # a hair of float noise only on terms already outside
+                    why = f"recovering: a point gets further out ({why})"
+                elif why and v.sum() >= prev.sum():
+                    why = f"recovering: {v.sum():.4f} m outside, not less than {prev.sum():.4f} m ({why})"
+                else:
+                    why = None
+                prev = v
             if why:
                 return self._refuse("OUTSIDE_SAFETY_BOX", why)
-            prev = None  # inside: the normal check from here on
-        if prev is not None:
-            return self._refuse("OUTSIDE_SAFETY_BOX", "recovering: the path never gets back inside")
         self._refused, self.detail = None, ""
         for q in path:
             if (why := self._abort(q)) or not self._send(q):
@@ -717,7 +726,9 @@ class RosArm(ReadOnlyArm):
         T1, q = np.asarray(T_base_flange, float), self.joint_angles()
         T0 = fk(q)
         turn = Rotation.from_matrix(T0[:3, :3].T @ T1[:3, :3]).magnitude()
-        n = max(1, math.ceil(np.linalg.norm(T1[:3, 3] - T0[:3, 3]) / self.LINE_STEP_M), math.ceil(turn / self.LINE_STEP_RAD))
+        steps = max(np.linalg.norm(T1[:3, 3] - T0[:3, 3]) / self.LINE_STEP_M, turn / self.LINE_STEP_RAD)
+        n = max(1, math.ceil(steps))
+        limit = max(0.05, self.SEED_LIMIT * steps / n)  # floor: dls stops within its tolerance, not on the spot
         rot = Slerp([0.0, 1.0], Rotation.from_matrix([T0[:3, :3], T1[:3, :3]]))
         path = []
         for i in range(1, n + 1):
@@ -726,8 +737,8 @@ class RosArm(ReadOnlyArm):
             qi = kinematics.dls(fk, T, q)
             if qi is None:
                 return self._refuse("NO_SOLUTION", f"no IK solution for segment {i}/{n}")
-            if np.linalg.norm(qi - q) > self.SEED_LIMIT:
-                return self._refuse("SEED_TOO_FAR", f"segment {i}/{n}: IK solution {np.linalg.norm(qi - q):.2f} rad from the previous joints")
+            if np.linalg.norm(qi - q) > limit:
+                return self._refuse("SEED_TOO_FAR", f"segment {i}/{n}: IK solution {np.linalg.norm(qi - q):.2f} rad from the previous joints > {limit:.2f}")
             path.append(q := qi)
         for i, qi in enumerate(path, 1):
             if not self.move_j(qi, timeout):

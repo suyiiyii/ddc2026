@@ -418,31 +418,54 @@ def test_move_p_goes_through_ik_but_not_far():
 
 # -- recovery: back into the region ----------------------------------------------------------------
 
-OUT = robot.READY_JOINTS + np.array([0, 0.8, 0, 0, 0, 0])  # fingertips under the box floor
+OUT = np.array([0.03, 1.53, -0.70, -0.39, 0.07, -1.55])  # reaching forward, fingertips at x 0.497 (S100P 12-06)
 
 
-def test_recover_to_ready_from_outside_only_ever_gets_closer():
+def test_recover_goes_back_inside_only_ever_getting_closer():
     arm, state, ros = make(state=FakeState(q=OUT))
     assert arm._why_outside(OUT, 0.08)
     assert arm.move_j(robot.READY_JOINTS) is False and ros.sent == []  # a normal move from outside: still refused
     assert arm.status()["arm_status"] == "OUTSIDE_SAFETY_BOX"
     assert arm.recover(robot.READY_JOINTS) is True
-    np.testing.assert_allclose(state.q, robot.READY_JOINTS, atol=1e-6)
-    v = [arm._violation(m.position, 0.08) for m in ros.sent if m.name == list(rb.JOINT_NAMES)]
-    k = next(i for i, x in enumerate(v) if x == 0)
-    assert k > 0 and all(b < a for a, b in zip(v[:k], v[1:k + 1])) and not any(v[k:])  # less outside each point, then inside
+    assert arm._why_outside(state.q, 0.08) is None  # stopped at the first point inside: go_pose takes it from there
+    assert np.linalg.norm(state.q - robot.READY_JOINTS) > 0.5
+    v = [arm._violation(q, 0.08) for q in [OUT] + [m.position for m in ros.sent if m.name == list(rb.JOINT_NAMES)]]
+    assert all(np.all(b <= a + 1e-9) and (b.sum() < a.sum() or not b.any()) for a, b in zip(v, v[1:]))  # per point and term
+    assert not v[-1].any()
     assert arm.recover(robot.READY_JOINTS) is False and "only for an arm outside" in arm.detail  # inside: move_j's job
 
 
-def test_recover_refuses_a_path_that_gets_further_out():
+def test_recover_refuses_when_one_point_gets_further_out_though_the_total_falls():
     arm, state, ros = make(state=FakeState(q=OUT))
-    assert arm.recover(OUT + np.array([0, 0.1, 0, 0, 0, 0])) is False  # deeper under the floor
+    real = arm._violation
+    arm._violation = lambda q, w: np.append(real(q, w), 0.001 + 0.01 * np.linalg.norm(np.asarray(q) - OUT))  # one term grows
+    assert arm.recover(robot.READY_JOINTS) is False
+    assert "further out" in arm.detail and ros.sent == []
+
+
+def test_recover_refuses_a_path_that_never_gets_inside_or_goes_under_the_table():
+    arm, state, ros = make(state=FakeState(q=OUT))
+    assert arm.recover(OUT + np.array([0, 0.1, 0, 0, 0, 0])) is False  # further out still
     assert arm.status()["arm_status"] == "OUTSIDE_SAFETY_BOX" and "recovering" in arm.detail and ros.sent == []
+    low = robot.READY_JOINTS + np.array([0, 0.55, 0, 0, 0, 0])  # fingertips 2.8 cm under the table top
+    arm, state, ros = make(state=FakeState(q=low))
+    assert arm.recover(robot.READY_JOINTS) is False and "below the table" in arm.detail and ros.sent == []
 
 
 def test_recover_still_needs_the_take_over():
     arm, state, ros = make(state=FakeState(q=OUT), take_over=False)
     assert arm.recover(robot.READY_JOINTS) is False and arm.status()["arm_status"] == "NOT_TAKEN_OVER" and ros.sent == []
+
+
+def test_status_says_why_the_next_command_would_be_refused():
+    arm, state, ros = make()
+    assert arm.status()["arm_status"] == "NORMAL"
+    state.ctrl_mode, state.teach_status = "2", "1"  # someone grabbed it for teaching
+    assert arm.status()["arm_status"] == "NOT_CAN_CONTROL"
+    state.ctrl_mode, state.teach_status, state.enabled = "1", "0", False
+    assert arm.status()["arm_status"] == "NOT_ENABLED"
+    arm.take_over()
+    assert arm.status()["arm_status"] == "NORMAL"
 
 
 # -- gripper ---------------------------------------------------------------------------------------

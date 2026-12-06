@@ -420,6 +420,8 @@ def make_handler(console: Console, token: str | None, backend: str = "sim"):
                 console.tts = bool(json.loads(self.rfile.read(n) or b"{}").get("on"))
                 return self._json({"ok": True, "tts": console.tts})
             if path == "/api/ready":
+                if console.busy or not console.inbox.empty():  # never queued behind an utterance
+                    return self._json({"ok": False, "error": "机械臂正忙，等这一句做完"}, 409)
                 return self._json({"ok": console.ready_pose()})
             if path == "/api/say":
                 n = int(self.headers.get("Content-Length") or 0)
@@ -461,7 +463,7 @@ form{display:flex;gap:8px;margin-top:10px}input{flex:1;font:inherit;padding:8px 
 .banner.live{padding:12px 16px;font-size:22px;background:repeating-linear-gradient(135deg,#c0392b 0 24px,#a52a1f 24px 48px)}
 </style></head><body>
 <p class="banner {{BANNER_CLASS}}">{{BANNER}}</p>
-<header><h1>有求臂应 · 控制台</h1><span id="status">连接中…</span><span id="ronote" class="bad" hidden>只读：本页不能停机械臂，真机急停请用硬件急停按钮或队友控制端</span><span id="ntnote" class="bad" hidden>机械臂未接管，点「恢复」</span><button id="resume">恢复</button><button id="ready">回到 READY</button><button id="estop">急停</button></header>
+<header><h1>有求臂应 · 控制台</h1><span id="status">连接中…</span><span id="ronote" class="bad" hidden>只读：本页不能停机械臂，真机急停请用硬件急停按钮或队友控制端</span><span id="ntnote" class="bad" hidden></span><button id="resume">恢复</button><button id="ready">回到 READY</button><button id="estop">急停</button></header>
 <main>
 <section class="card"><div class="cams"><div><p id="overhead-label">俯拍</p><img id="overhead" alt="俯拍画面"></div><div><p>腕部</p><img id="wrist" alt="腕部画面"></div></div>
 <div class="det" hidden><p>世界模型（框上是编号和名字置信度，... = 命名中）</p><img id="detect" alt="识别结果"></div>
@@ -491,7 +493,8 @@ async function poll(){try{const ev=await (await fetch(q('/api/events?after='+aft
  if(Array.isArray(ev))for(const e of ev){show(e);after=e.seq}
  const s=await (await fetch(q('/api/state'),{headers:H})).json();
  document.getElementById('status').textContent=(s.readonly?'只读 · ':'')+(!s.ready?'启动中…':s.halted?'已急停':s.busy?'执行中…':'空闲'+(s.holding?' · 手里有东西':''))+(s.arm_status?' · 机械臂 '+s.arm_status:'');
- const nt=s.arm_status==='NOT_TAKEN_OVER';document.getElementById('ntnote').hidden=!nt;document.getElementById('resume').classList.toggle('hot',nt);
+ const nt={NOT_TAKEN_OVER:'机械臂未接管',NOT_CAN_CONTROL:'机械臂控制被切走了',NOT_ENABLED:'电机没使能'}[s.arm_status],nn=document.getElementById('ntnote');
+ nn.hidden=!nt;nn.textContent=nt?nt+'，点「恢复」':'';document.getElementById('resume').classList.toggle('hot',!!nt);
  if(s.global_cam==='wrist'&&!s.readonly)document.getElementById('overhead-label').textContent='腕部相机（当全局相机用，每句话先到扫描位拍）';
  if(s.readonly){document.getElementById('overhead-label').textContent='腕部相机（实时，只读模式下当桌面相机用）';
   for(const id of ['estop','resume','ready'])document.getElementById(id).hidden=true;document.getElementById('ronote').hidden=false}
@@ -525,7 +528,7 @@ document.getElementById('tts').onchange=e=>fetch(q('/api/tts'),{method:'POST',he
 setInterval(async()=>{if(!pttP)return;try{const s=await (await fetch(q('/api/state'),{headers:H})).json();if(s.listening)heard.textContent='正在听：'+s.listening}catch(e){}},300);
 document.getElementById('estop').onclick=()=>fetch(q('/api/estop'),{method:'POST',headers:H});
 document.getElementById('resume').onclick=()=>fetch(q('/api/resume'),{method:'POST',headers:H});
-document.getElementById('ready').onclick=()=>fetch(q('/api/ready'),{method:'POST',headers:H});
+document.getElementById('ready').onclick=async()=>{const r=await (await fetch(q('/api/ready'),{method:'POST',headers:H})).json();if(!r.ok)line('bad',r.error||'没能回 READY')};
 </script></body></html>
 """
 

@@ -70,6 +70,7 @@
    ```
    arm_status 应为 0，teach_status 不能是 1。12-06 先看到 ctrl_mode 2 / teach_status 1（拖动示教中），之后复查是 ctrl_mode 1；不是 1 也没关系，接管会把它切到 1，但 teach_status 是 1 时接管会拒绝。臂附近清空，夹爪空载。
    **臂必须先在安全区内**（第 3 节最后一句）：12-06 复查时臂向前伸着（关节 `[0.03, 1.53, -0.70, -0.39, 0.07, -1.55]`，指尖 x ≈ 0.49 m），超出首次默认盒的 x 0.40，此时任何动作（包括回 READY）都会被拒。先由主人在示教模式下把臂拖到 READY 附近（指尖 x < 0.40、离桌面 > 2 cm），松手后再接管——接管会处理示教切回的 ctrl_mode。
+   也可以接管后点控制台的「回到 READY」（`/api/ready`，代码 `Skills.recover("ready")` → `RosArm.recover`，主人 12-06 批准）：先照常 `go_pose`；只有因 `OUTSIDE_SAFETY_BOX` 被拒、且臂当前确实在安全区外时，才沿关节直线退到**第一个回到区内的点**，再照常 `go_pose`（先升到过渡高度，不贴桌面横扫）。退回那段每个下发点：每个检查点的每一项越界量（盒子 x/y/z、半径、主人区域）都不许变大（区内的点必须留在区内），总越界量必须严格变小，任何检查点都不许低于桌面 `TABLE_Z`；做不到就整段拒绝、一步不动。关节限位、接管、他人占用、跟踪误差照常检查。只能回 ready / park；Agent 每句话后的自动回 park 不走这条路，被安全区拒绝时只会回复「请点『回到 READY』」。Agent 或别的指令正在执行时按钮返回 409，不排队。
    ```python
    from ddc.ros_backend import RosArm, RosArmState
    import numpy as np

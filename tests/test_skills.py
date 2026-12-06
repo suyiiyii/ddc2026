@@ -107,6 +107,15 @@ def test_recover_goes_to_ready_or_park_only(skills):
     assert skills.recover("ready")  # sim arm: no safety region, a plain go_pose
 
 
+def test_recover_goes_back_inside_then_on_with_go_pose(skills, monkeypatch):
+    calls = []
+    monkeypatch.setattr(skills, "go_pose", lambda name: calls.append(("go_pose", name)) or len(calls) > 1)
+    monkeypatch.setattr(skills.arm, "status", lambda: {"arm_status": "OUTSIDE_SAFETY_BOX"}, raising=False)
+    monkeypatch.setattr(skills.arm, "recover", lambda q: calls.append(("recover", tuple(q))) or True, raising=False)
+    assert skills.recover("park")
+    assert [c[0] for c in calls] == ["go_pose", "recover", "go_pose"]  # the rest the normal way: rise first, no low sweep
+
+
 def test_unreachable_targets_report_no_solution(skills):
     # Inside the workspace ring but above top-down reach (~0.19 m): our IK finds no solution.
     assert not skills.move_to((0.30, 0.0, 0.25))
