@@ -71,7 +71,7 @@ def drawer_names() -> list[str]:
 def tools() -> list[tuple]:
     drawers = "、".join(drawer_names())
     return [
-        ("pick_into_box", "把桌上的一个物体抓起来放进桌上的一个敞口盒子里，或放到工作区（队友的流程，约 30 秒）。返回是否成功、用时；没夹住东西算失败。",
+        ("pick_into_box", "把桌上的一个物体抓起来放进桌上的一个敞口盒子里，或放到工作区（队友的流程，约 30 秒）。不能用来放抽屉（放抽屉用 put_into_drawer）。返回是否成功、用时；没夹住东西算失败。",
          {"object": "要抓的物体，中文描述，如 黄色大笔、ddc积木（不是编号）", "box": "放进的盒子，中文描述，如 白色小盒子（不是编号）；写「工作区」放到桌上记录好的工作区"}),
         ("tidy_desk", "整理桌面：俯视找出桌上的东西，逐件抓起、摆正、按版式排整齐（队友的流程，每件十几到三十秒）。返回挪成功几件、失败的是哪件和原因、找到了哪些东西。",
          {"layout": {"type": "string", "enum": list(TIDY_LAYOUTS), "description": "可选：line 排成一行（默认）、grid 排成网格、work_zone 摆到工作区"},

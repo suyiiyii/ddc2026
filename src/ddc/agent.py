@@ -1761,6 +1761,8 @@ class Agent:
         return {"ok": True, "note": why or "关合轨迹完成；未读取抽屉位置"} if ok else {"ok": False, "error": why}
 
     def _t_pick_into_box(self, object: str, box: str) -> dict:
+        if "抽屉" in box or any(d in box for d in teammate.drawer_names()):  # 12-07 04:13: 「右中抽屉」 was grounded onto pliers
+            return {"ok": False, "error": f"「{box}」是抽屉，pick_into_box 只放桌上的敞口盒子或工作区；放抽屉用 put_into_drawer"}
         return self._lend("pick_into_box", teammate.pick_cmd(object, box), teammate.pick_result, object, box)
 
     def _t_put_into_drawer(self, object: str, drawer: str) -> dict:

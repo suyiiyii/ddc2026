@@ -637,3 +637,16 @@ def test_drawer_flow_runs_once_more_when_the_planning_scene_was_unavailable(make
         assert len(calls) == 1
     finally:
         del agent.skills.arm.lend
+
+
+def test_pick_into_box_refuses_a_drawer_target():
+    """12-07 04:13: box=「右中抽屉」 went to his pick-place, which grounded it onto pliers and set the tape on them."""
+    from ddc.agent import Agent
+
+    called = []
+    fake = SimpleNamespace(_lend=lambda *a, **k: called.append(a) or {"ok": True})
+    for box in ("右中抽屉", "左上", "抽屉"):
+        r = Agent._t_pick_into_box(fake, "卷尺", box)
+        assert r["ok"] is False and "put_into_drawer" in r["error"]
+    assert not called
+    assert Agent._t_pick_into_box(fake, "卷尺", "工作区") == {"ok": True} and called
