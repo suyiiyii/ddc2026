@@ -25,7 +25,7 @@
   {"id": "pen", "name": "黑色签字笔", "aliases": ["笔", "签字笔", "中性笔", "黑笔", "圆珠笔"], "prompt": "black pen", "look": "black ballpoint/gel pen with a clip and a clear grip section, about 14 cm long, lying on the table", "size_m": [0.14, 0.012, 0.012], "graspable": true},
   {"id": "hex_key", "name": "内六角扳手", "aliases": ["六角扳手", "L 形扳手", "艾伦扳手", "扳手", "六角"], "prompt": "silver L-shaped hex key", "look": "thin silver/white L-shaped metal hex key (Allen wrench): a long arm and a short bent end", "size_m": [0.15, 0.04, 0.006], "graspable": true},
   {"id": "wire_stripper", "name": "剥线钳", "aliases": ["剥线器", "黄柄剥线钳", "剥皮钳"], "prompt": "yellow handled wire stripper", "look": "wire stripper with yellow handles and black jaws that have a row of round notches of different sizes", "size_m": [0.17, 0.06, 0.02], "graspable": true},
-  {"id": "green_tape_bag", "name": "袋装绿胶带", "aliases": ["绿胶带", "绿色胶带", "塑料袋", "袋子"], "prompt": "green tape roll in a clear plastic bag", "look": "clear crumpled plastic bag with a green tape roll (white label in the middle) inside", "size_m": [0.12, 0.1, 0.03], "graspable": true},
+  {"id": "desoldering_wick", "name": "吸锡带", "aliases": ["吸锡线", "吸锡带", "绿色小卷", "袋子", "塑料袋"], "prompt": "desoldering braid in a clear plastic bag", "look": "clear crumpled plastic bag with a green tape roll (white label in the middle) inside", "size_m": [0.12, 0.1, 0.03], "graspable": false},
   {"id": "round_tin", "name": "白色圆盒", "aliases": ["圆盒", "松香", "松香盒", "小圆盒"], "prompt": "small round white tin", "look": "small round white/pale-blue lidded tin or box, about 5 cm across", "size_m": [0.05, 0.05, 0.02], "graspable": true}
  ]
 }
