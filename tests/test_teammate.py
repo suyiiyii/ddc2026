@@ -721,6 +721,7 @@ def test_verify_reads_where_it_was_from_his_log():
 def test_xsl_pick_reported_ok_but_still_there_is_a_failure(make_agent, fake, tmp_path, monkeypatch):
     """12-07 02:47: his pick-place said done (contacted=false, 14 mm), the 焊锡丝 never left; the model was told ok."""
     import cv2
+    monkeypatch.setenv("DDC_VERIFY_AFTER", "on")  # the default "note" only logs until checked on the real arm
 
     agent = make_agent(Script(), xsl=True)
     before = _table()

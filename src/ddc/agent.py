@@ -1876,6 +1876,8 @@ class Agent:
             v, info = verify.verdict(then, after[0].rgb, box)
             why = info.pop("why", "")
         self.runlog.event("verify_moved", name=name, verdict=v, seconds=round(time.monotonic() - t0, 3), why=why, **info)
+        if v == "still" and os.environ.get("DDC_VERIFY_AFTER", "note") == "note":  # until checked on the real arm: log only
+            return {**result, "verified": False, "verify_note": "复核看着东西像还在原处（复核还在试运行，以他的结果为准）"}
         if v == "still":
             return {"ok": False, "error": "东西还在原处，可能没夹住", "teammate_said": result.get("summary"), "verified": True,
                     **({"seconds": result["seconds"]} if "seconds" in result else {})}
