@@ -121,17 +121,17 @@
 
 ## 6. 标定板规格（`calib/board.json`）
 
-现场的板子和仿真的不一样。`ddc.calibrate` 在真机上（含 `board` 生成打印图）读 `calib/board.json`，或环境变量 `DDC_CALIB_BOARD` 指向的文件；都没有就用默认的 7×5 / 30 mm（仿真渲染的就是这块，仿真始终用它）。S100P 上 12-06 用的板子：
+现场的板子和仿真的不一样。`ddc.calibrate` 在真机后端上读 `calib/board.json`，或环境变量 `DDC_CALIB_BOARD` 指向的文件；**没有就直接退出**（规格错了，标出来的平移会整体按比例缩放），不会退回默认板。仿真始终用默认的 7×5 / 30 mm（它渲染的就是这块）；`calibrate board` 生成打印图时没有配置文件也用默认板。S100P 上 12-06 用的板子：
 
 ```json
 {"squares": [12, 9], "square": 0.015, "marker": 0.01125, "dictionary": "DICT_5X5_100"}
 ```
 
-`squares` 是列 × 行的格数，长度单位米，`dictionary` 是 `cv2.aruco` 里的名字。`DDC_CALIB_BOARD` 指向的文件不存在会直接报错，不会悄悄退回默认板。板子在图里很小时（335 在 0.45 m 外看 15 mm 格，marker 只有约 13 px），`detect_board` 会自动在 2 倍放大图上用放宽的 ArUco 参数重找，角点缩回原图再用真实内参做 PnP + LM 精修（12-06：88/88 角点、重投影 0.3 px；默认参数只认出 8–16 个）。
+`squares` 是列 × 行的格数，长度单位米（会检查 marker < square < 0.1 m，防止写成毫米），`dictionary` 是 `cv2.aruco` 里的名字。板子在图里很小时（335 在 0.45 m 外看 15 mm 格，marker 只有约 13 px），`detect_board` 会自动在 2 倍放大图上用放宽的 ArUco 参数重找，角点缩回原图再用真实内参做 PnP + LM 精修（12-06：88/88 角点、重投影 0.3 px；默认参数只认出 8–16 个）。
 
 ## 7. 俯拍 335：标定与接入
 
-**接入**：`--backend ros` / `ros-readonly` 启动时，`calib/handeye.json` 里有 `T_base_overhead` 就加上俯拍相机（ROS 话题前缀 `/top`：`/top/color/image_raw`、`/top/depth/image_raw`、`/top/color/camera_info`，深度已对齐到彩色），没有就只有腕部相机并在日志里打 warning。全局视角（`--overview` / `DDC_OVERVIEW`）默认：rig 有俯拍就用俯拍（臂停在视野外），没有才用腕部相机从示教点 `scan` 扫桌面；显式传参或设环境变量总是优先。
+**接入**：`--backend ros` / `ros-readonly` 启动时，`calib/handeye.json` 里有 `T_base_overhead` 就加上俯拍相机（ROS 话题前缀 `/top`：`/top/color/image_raw`、`/top/depth/image_raw`、`/top/color/camera_info`，深度已对齐到彩色），没有就只有腕部相机并在日志里打 warning。**有 `T_base_overhead` 时 335 的驱动必须在跑**（`/top` 话题在发），否则进程能起来，但每次读 335（全局视角看桌面、控制台预览）都会等 5 s 后报 `overhead camera_info` 超时，什么也做不了；335 暂时不用就先把 `T_base_overhead` 从 `handeye.json` 里挪走（先备份），或者启动时设 `DDC_OVERVIEW=wrist`（全局视角改用腕部，rig 仍会订阅 `/top` 但不读它）。全局视角（`--overview` / `DDC_OVERVIEW`）默认：rig 有俯拍就用俯拍（臂停在视野外），没有才用腕部相机从示教点 `scan` 扫桌面；显式传参或设环境变量总是优先。
 
 **标定（只读，不动臂）**：`T_base_overhead = T_base_flange · T_flange_wrist · T_wrist_board · inv(T_overhead_board)`，板子不用夹在爪上，前提是腕部已标好（第 5 节）。
 
@@ -143,8 +143,8 @@
    export PYTHONPATH=src:$PYTHONPATH   # 别写成 PYTHONPATH=src，会丢 env.sh 设的 ROS 路径（diagnostic_msgs）
    python3 -m ddc.calibrate overhead --via-wrist
    ```
-   先用腕部相机测 12 帧板子在底座系里的位姿，打印散布；然后提示把臂拖出俯拍视野，拖好回车，再用 335 测 20 帧。两步都要求至少一半帧看到板子（角点 ≥ 1/3、重投影 < 1 px），否则退出码 1、不写文件。
-4. 验收：两次测量的散布都应在 1 mm / 0.1° 量级（12-06：腕部 0.16 mm / 0.07°，335 0.20 mm / 0.07°）；有旧值时会打印新旧差。再用 335 自己的深度看桌面高度：底座前方桌面点的 base z 中位数应接近 TABLE_Z（−0.008 m，12-06 实测 −0.0077）。
+   先用腕部相机测 12 帧板子在底座系里的位姿（法兰位姿取关节角的 FK，和 `calibrate wrist` 解 `T_flange_wrist` 用的同一个模型，不用驱动的 `tcp_pose`），打印散布；然后提示把臂拖出俯拍视野，拖好回车，再用 335 测 20 帧。两步都要求至少一半帧看到板子（角点 ≥ 1/3、重投影 < 1 px），任一步散布超过 2 mm / 0.3° 就拒绝写入（说明板、臂或相机动了；确认无误可加 `--force`），否则退出码 1、不写文件。
+4. 验收：看命令输出的两行散布，都应在 1 mm / 0.1° 量级（12-06：腕部 0.16 mm / 0.07°，335 0.20 mm / 0.07°）；有旧值时会打印新旧差。最后一行 `check: ... base z p10/p25/p50` 是用新外参把 335 自己的深度换到底座系，底座 (0.25, 0) 周围 25 cm 内的点：中位数应接近 TABLE_Z（−0.008 m，12-06 实测 −0.0077），差出 1 cm 以上就别用这次结果。
 5. 重启读 `calib/handeye.json` 的进程（控制台等），它们启动时才加上俯拍。
 
 `overhead --backend ros --i-am-at-estop`（夹着板子动臂的手眼标定）只有在 rig 已有俯拍、即已有 `T_base_overhead` 时才能跑；S100P 首次标定用 `--via-wrist`。

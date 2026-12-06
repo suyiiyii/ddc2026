@@ -56,7 +56,7 @@ class Rig:
         path = calib.DEFAULT_PATH if path is None else path
         if Path(path).exists() and "T_base_overhead" in (c := calib.load(path)):
             return c["T_base_overhead"]
-        raise FileNotFoundError(f"{path}: run `python -m ddc.calibrate overhead --backend real` first")
+        raise FileNotFoundError(f"{path}: run `python -m ddc.calibrate overhead --via-wrist` first (S100P)")
 
     def T_base_wrist(self, path: Path | None = None) -> Callable[[], np.ndarray]:
         """The wrist camera's extrinsics, evaluated per frame: the flange pose times the calibrated

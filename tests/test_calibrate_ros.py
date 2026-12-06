@@ -37,6 +37,7 @@ def patch(monkeypatch, log, **kw):
         return rig(log, **kw)
 
     monkeypatch.setattr(calibrate, "open_rig", open_rig)
+    monkeypatch.setattr(calib, "load_board", lambda *a, **k: calib.BOARD)
     monkeypatch.setattr(calib, "detect_board", lambda *a, **k: log.append("detect") and None)
     monkeypatch.setattr(calib, "collect", lambda *a, **k: log.append("collect") or [])
 
@@ -76,7 +77,9 @@ def test_hardware_uses_the_configured_board(monkeypatch, tmp_path):
     (tmp_path / "calib").mkdir()
     (tmp_path / "calib/board.json").write_text('{"squares": [12, 9], "square": 0.015, "marker": 0.01125}')
     log, boards = [], []
+    load_board = calib.load_board
     patch(monkeypatch, log)
+    monkeypatch.setattr(calib, "load_board", load_board)
     monkeypatch.setattr(calib, "detect_board", lambda rgb, intr, board: boards.append(board) or True)
     monkeypatch.setattr(calib, "collect", lambda *a, board, **k: boards.append(board) or [])
     assert calibrate.main(["wrist", "--backend", "ros", "--i-am-at-estop"]) == 1  # no samples
@@ -92,12 +95,16 @@ def test_overhead_via_wrist_is_read_only_and_saves(monkeypatch, tmp_path):
     r = rig(log)
     r._closers = []
     monkeypatch.setattr(calibrate, "open_rig", lambda backend, **k: log.append(("open", backend)) or r)
-    monkeypatch.setattr(ros_backend, "RosCamera", lambda name, prefix: log.append((name, prefix)) or NS(close=lambda: None))
+    monkeypatch.setattr(ros_backend, "RosCamera", lambda name, prefix: log.append((name, prefix)) or NS(close=lambda: None, read=lambda: None))
+    monkeypatch.setattr(ros_backend, "fk", lambda q: log.append("fk") or np.eye(4))
     monkeypatch.setattr(calib, "load", lambda *a: {"T_flange_wrist": np.eye(4)})
+    monkeypatch.setattr(calib, "load_board", lambda *a, **k: calib.BOARD)
+    monkeypatch.setattr(calibrate, "table_z", lambda frame, T: log.append("table_z") or np.zeros(3))
     T = np.eye(4)
     T[:3, 3] = 0.24, -0.22, 0.46
 
-    def chain(arm, wrist, overhead, T_flange_wrist, board, between):
+    def chain(flange_pose, wrist, overhead, T_flange_wrist, board, between, force):
+        flange_pose()  # the flange from fk of the joints, not the driver's tcp_pose
         between()
         return T
 
@@ -105,5 +112,14 @@ def test_overhead_via_wrist_is_read_only_and_saves(monkeypatch, tmp_path):
     monkeypatch.setattr("builtins.input", lambda prompt: log.append("dragged"))
     out = tmp_path / "handeye.json"
     assert calibrate.main(["overhead", "--via-wrist", "--out", str(out)]) == 0
-    assert log[:3] == [("open", "ros-readonly"), ("overhead", "/top"), "dragged"] and "take_over" not in log
+    assert log[:5] == [("open", "ros-readonly"), ("overhead", "/top"), "fk", "dragged", "table_z"] and "take_over" not in log
     assert "T_base_overhead" in out.read_text()
+
+
+def test_hardware_without_a_board_file_stops_before_the_rig(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DDC_CALIB_BOARD", raising=False)
+    log = []
+    monkeypatch.setattr(calibrate, "open_rig", lambda *a, **k: log.append("open"))
+    assert calibrate.main(["wrist", "--backend", "ros", "--i-am-at-estop"]) == 1
+    assert "board.json" in capsys.readouterr().out and log == []

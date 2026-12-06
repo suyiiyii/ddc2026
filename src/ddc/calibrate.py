@@ -8,8 +8,9 @@ On hardware: put the board in place, drag the arm (teach mode) to a pose where t
 whole board, exit teach mode, then run this. That pose is the nominal; the arm visits random poses
 around it. Result goes to calib/handeye.json (T_base_overhead / T_flange_wrist).
 
-Board: the hardware commands (and ``board``, the printable PNG) use calib.load_board(): calib/board.json or the
-file in DDC_CALIB_BOARD, else the default 7 x 5 / 30 mm board; the sim always uses the default (it renders it).
+Board: the hardware commands use calib.load_board(): calib/board.json or the file in DDC_CALIB_BOARD, and refuse
+to run without one; ``board`` (the printable PNG) falls back to the default 7 x 5 / 30 mm board, which the sim
+always uses (it renders it).
 
 On the S100P only agx_arm_ros talks to CAN, so use ``--backend ros`` (never ``real``, direct CAN). It
 calls ``arm.take_over()`` first, so someone must stand at the e-stop (``--i-am-at-estop``). The ros rig
@@ -34,7 +35,7 @@ from scipy.spatial.transform import Rotation
 
 from . import calib, robot
 from .backend import open_rig
-from .geometry import invert, make_transform, rotation_error, top_down_rotation
+from .geometry import invert, make_transform, rotation_error, top_down_rotation, transform_points
 
 # Sim nominal for "overhead": board held across its long edge, facing the camera from ~(0.35, 0, 0.25).
 SIM_OVERHEAD_NOMINAL = np.array([0.0, 0.59, -0.63, 0.5, 0.0, -1.57])
@@ -43,7 +44,7 @@ SIM_OVERHEAD_NOMINAL = np.array([0.0, 0.59, -0.63, 0.5, 0.0, -1.57])
 def write_board(path: Path, dpi: int = 300, spec: calib.Board | None = None) -> int:
     """A4 page with the board (``spec``, default calib.load_board()) centred. Print at 100 % ("actual size"),
     then measure a square: it must match the spec, or the calibration's translations come out scaled."""
-    spec = spec or calib.load_board()
+    spec = spec or calib.load_board(default=calib.BOARD)
     px_per_m = dpi / 0.0254
     page = np.full((round(0.297 * px_per_m), round(0.210 * px_per_m)), 255, np.uint8)
     board = spec.image(px_per_m)
@@ -79,29 +80,47 @@ def board_poses(cam, board: calib.Board, frames: int, to_base=None) -> list[np.n
     return out
 
 
-def overhead_via_wrist(arm, wrist, overhead, T_flange_wrist: np.ndarray, board: calib.Board, between=lambda: None,
-                       frames: tuple[int, int] = (12, 20)) -> np.ndarray:
+MAX_SPREAD = (2.0, 0.3)  # mm, deg: a board measurement that moved more than this is not one to save
+
+
+def _measure(cam, board: calib.Board, n: int, what: str, force: bool, to_base=None) -> np.ndarray:
+    """Mean board pose over ``n`` frames; refuses too few detections, and a spread over MAX_SPREAD unless ``force``."""
+    Ts = board_poses(cam, board, n, to_base)
+    if len(Ts) < n // 2:
+        raise RuntimeError(f"{what} camera saw the board in only {len(Ts)}/{n} frames")
+    M, mm, deg = _mean_pose(Ts)
+    print(f"{what}: board origin {np.round(M[:3, 3], 4).tolist()}, {len(Ts)}/{n} frames, spread {mm:.2f} mm / {deg:.3f} deg")
+    if (mm > MAX_SPREAD[0] or deg > MAX_SPREAD[1]) and not force:
+        raise RuntimeError(f"{what} measurement spread {mm:.2f} mm / {deg:.3f} deg > {MAX_SPREAD[0]} mm / {MAX_SPREAD[1]} deg: "
+                           "something moved (board, arm, camera mount); fix and rerun, or --force")
+    return M
+
+
+def overhead_via_wrist(flange_pose, wrist, overhead, T_flange_wrist: np.ndarray, board: calib.Board, between=lambda: None,
+                       frames: tuple[int, int] = (12, 20), force: bool = False) -> np.ndarray:
     """``T_base_overhead`` through a board lying still on the table, never moving the arm:
-    T_base_board = T_base_flange · T_flange_wrist · T_wrist_board (wrist sees the board), ``between()`` (someone
-    drags the arm out of the overhead view), then T_base_overhead = T_base_board · inv(T_overhead_board).
-    Its error is the wrist calibration's plus the two board measurements' (printed)."""
-    Tb = board_poses(wrist, board, frames[0], lambda: arm.flange_pose() @ T_flange_wrist)
-    if len(Tb) < frames[0] // 2:
-        raise RuntimeError(f"wrist camera saw the board in only {len(Tb)}/{frames[0]} frames")
-    T_base_board, mm, deg = _mean_pose(Tb)
-    print(f"T_base_board origin {np.round(T_base_board[:3, 3], 4).tolist()}: {len(Tb)} frames, spread {mm:.2f} mm / {deg:.3f} deg")
+    T_base_board = T_base_flange · T_flange_wrist · T_wrist_board (wrist sees the board; ``flange_pose()`` from the
+    same model T_flange_wrist was solved with), ``between()`` (someone drags the arm out of the overhead view), then
+    T_base_overhead = T_base_board · inv(T_overhead_board). Either measurement spreading more than MAX_SPREAD
+    raises unless ``force``."""
+    T_base_board = _measure(wrist, board, frames[0], "wrist (base frame)", force, lambda: flange_pose() @ T_flange_wrist)
     between()
-    To = board_poses(overhead, board, frames[1])
-    if len(To) < frames[1] // 2:
-        raise RuntimeError(f"overhead camera saw the board in only {len(To)}/{frames[1]} frames (arm in the way?)")
-    T_top_board, mm, deg = _mean_pose(To)
-    print(f"overhead: board at {np.linalg.norm(T_top_board[:3, 3]):.3f} m, {len(To)} frames, spread {mm:.2f} mm / {deg:.3f} deg")
+    T_top_board = _measure(overhead, board, frames[1], "overhead (camera frame; arm out of the way?)", force)
     return T_base_board @ invert(T_top_board)
+
+
+def table_z(frame, T_base_cam: np.ndarray, centre=(0.25, 0.0), radius: float = 0.25) -> np.ndarray:
+    """Base-frame z percentiles (10, 25, 50) of the depth pixels within ``radius`` of ``centre`` on the table: with
+    a right T_base_cam the median sits at the table height (ros_backend.TABLE_Z)."""
+    v, u = np.nonzero(frame.depth_m > 0)
+    p = transform_points(T_base_cam, frame.intrinsics.deproject(u, v, frame.depth_m[v, u]))
+    p = p[np.linalg.norm(p[:, :2] - centre, axis=1) < radius]
+    return np.percentile(p[:, 2], (10, 25, 50)) if len(p) else np.full(3, np.nan)
 
 
 def _via_wrist(args) -> int:
     """S100P: read-only rig (the arm never moves), the 335 opened directly since the rig adds it only once calibrated."""
-    from .ros_backend import RosCamera
+    from .ros_backend import TABLE_Z, RosCamera, fk
 
     rig = open_rig("ros-readonly")
     try:
@@ -110,9 +129,14 @@ def _via_wrist(args) -> int:
             rig._closers.append(rig.cameras["overhead"].close)
         board = calib.load_board()
         print(f"board {board.squares} / {board.square * 1000:g} mm lying still on the table; the wrist camera must see it now")
-        T = overhead_via_wrist(rig.arm, rig.cameras["wrist"], rig.cameras["overhead"], calib.load()["T_flange_wrist"], board,
+        # fk of the measured joints, as RosArm.flange_pose (what calibrate wrist solved T_flange_wrist with), not tcp_pose
+        T = overhead_via_wrist(lambda: fk(rig.arm.joint_angles()), rig.cameras["wrist"], rig.cameras["overhead"],
+                               calib.load()["T_flange_wrist"], board, force=args.force,
                                between=lambda: input("drag the arm (teach mode) out of the overhead camera's view of the board, then press Enter "))
-    except RuntimeError as e:
+        z = table_z(rig.cameras["overhead"].read(), T)
+        print(f"check: table within 25 cm of base (0.25, 0) from the 335's depth, base z p10/p25/p50 = "
+              f"{z[0]:.4f} / {z[1]:.4f} / {z[2]:.4f} m (table {TABLE_Z}; the board sits a little higher)")
+    except (RuntimeError, FileNotFoundError, ValueError) as e:
         print(e)
         return 1
     finally:
@@ -136,6 +160,7 @@ def main(argv=None) -> int:
     ap.add_argument("--out", default=str(calib.DEFAULT_PATH))
     ap.add_argument("--via-wrist", action="store_true",
                     help="overhead on the S100P without moving the arm: board still on the table, seen by the wrist camera then the overhead one (ignores --backend)")
+    ap.add_argument("--force", action="store_true", help="--via-wrist: save even if a measurement spread more than 2 mm / 0.3 deg")
     ap.add_argument("--settle", type=float, help="seconds to wait after each move before the photo (default 0.6 on hardware, 0 on sim)")
     args = ap.parse_args(argv)
     if args.camera == "board":
@@ -148,6 +173,11 @@ def main(argv=None) -> int:
 
     eye_in_hand = args.camera == "wrist"
     hw = args.backend != "sim"
+    try:
+        board = calib.load_board() if hw else calib.BOARD  # the sim renders the default board
+    except (FileNotFoundError, ValueError) as e:
+        print(e)
+        return 1
     rig = open_rig(args.backend, board=("table" if eye_in_hand else "gripper") if not hw else None,
                    confirm_motion=args.i_am_at_estop)
     try:
@@ -172,7 +202,6 @@ def main(argv=None) -> int:
             nominal = rig.arm.joint_angles()
             print(f"nominal = current joints {np.round(nominal, 3).tolist()}")
 
-        board = calib.load_board() if hw else calib.BOARD  # the sim renders the default board
         first = cam.read()
         if calib.detect_board(first.rgb, first.intrinsics, board) is None and hw:
             print(f"board {board.squares} / {board.square * 1000:g} mm not visible at the nominal pose; reposition and retry")

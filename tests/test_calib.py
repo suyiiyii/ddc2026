@@ -88,7 +88,7 @@ def test_printable_board_detects_at_scale(tmp_path):
     from ddc.calib import BOARD
 
     out = tmp_path / "b.png"
-    assert calibrate.write_board(out) == 0
+    assert calibrate.write_board(out, spec=BOARD) == 0
     img = cv2.imread(str(out), cv2.IMREAD_GRAYSCALE)
     assert img.shape == (3508, 2480)
     corners, ids, _, _ = cv2.aruco.CharucoDetector(BOARD.cv()).detectBoard(img)
@@ -104,7 +104,9 @@ def test_board_config(tmp_path, monkeypatch):
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("DDC_CALIB_BOARD", raising=False)
-    assert calib.load_board() is calib.BOARD
+    with pytest.raises(FileNotFoundError):  # hardware: no silent fallback to the sim's board
+        calib.load_board()
+    assert calib.load_board(default=calib.BOARD) is calib.BOARD
     calib.BOARD_PATH.parent.mkdir()
     calib.BOARD_PATH.write_text('{"squares": [12, 9], "square": 0.015, "marker": 0.01125, "dictionary": "DICT_5X5_100"}')
     b = calib.load_board()
@@ -113,12 +115,13 @@ def test_board_config(tmp_path, monkeypatch):
     other.write_text('{"squares": [5, 4], "square": 0.04, "marker": 0.03}')
     monkeypatch.setenv("DDC_CALIB_BOARD", str(other))
     assert calib.load_board().squares == (5, 4)
-    other.write_text('{"squares": [5, 4], "square": 0.03, "marker": 0.04}')
-    with pytest.raises(ValueError):
-        calib.load_board()
+    for bad in ('{"squares": [5, 4], "square": 0.03, "marker": 0.04}', '{"squares": [5, 4], "square": 30, "marker": 22}'):
+        other.write_text(bad)  # marker >= square; millimetres instead of metres
+        with pytest.raises(ValueError):
+            calib.load_board()
     monkeypatch.setenv("DDC_CALIB_BOARD", str(tmp_path / "missing.json"))
-    with pytest.raises(FileNotFoundError):  # asked for by name: never fall back silently
-        calib.load_board()
+    with pytest.raises(FileNotFoundError):  # asked for by name: never fall back, not even with a default
+        calib.load_board(default=calib.BOARD)
 
 
 def test_small_far_board_is_found_whole():
@@ -159,14 +162,27 @@ def test_collect_waits_after_each_move_before_the_photo(monkeypatch):
 def test_overhead_via_wrist_chain_recovers_the_true_mount(table_board_world, capsys):
     """overhead --via-wrist in the sim: the board on the table, seen by the wrist camera, the arm moved out of the
     way in between (on site: dragged by hand), then by the overhead camera; never the overhead camera's true pose."""
-    from ddc.calibrate import overhead_via_wrist
+    from ddc.calibrate import overhead_via_wrist, table_z
 
     w = table_board_world
     assert w.arm.move_j(wrist_nominal(w))
     wrist, overhead = w.cameras["wrist"], w.cameras["overhead"]
     T_flange_wrist = invert(w.arm.flange_pose()) @ wrist.true_pose()
-    T = overhead_via_wrist(w.arm, wrist, overhead, T_flange_wrist, calib.BOARD,
+    T = overhead_via_wrist(w.arm.flange_pose, wrist, overhead, T_flange_wrist, calib.BOARD,
                            between=lambda: w.arm.move_j(robot.READY_JOINTS), frames=(3, 3))
     truth = overhead.true_pose()
     assert np.linalg.norm(T[:3, 3] - truth[:3, 3]) < 2e-3 and np.degrees(rotation_error(T[:3, :3], truth[:3, :3])) < 0.3
     assert "spread" in capsys.readouterr().out
+    assert abs(table_z(overhead.read(), T)[2]) < 3e-3  # the check printed on site: the table (sim z 0) from the depth
+
+
+def test_overhead_via_wrist_refuses_a_measurement_that_moved(monkeypatch):
+    """A board pose spreading over 2 mm across frames (something moved) is refused unless forced."""
+    from ddc import calibrate
+
+    poses = [make_transform(np.eye(3), (0.3 + dx, 0, 0)) for dx in (0, 0.005, 0, 0.005)]
+    monkeypatch.setattr(calibrate, "board_poses", lambda cam, board, n, to_base=None: poses)
+    with pytest.raises(RuntimeError, match="--force"):
+        calibrate.overhead_via_wrist(lambda: np.eye(4), None, None, np.eye(4), calib.BOARD, frames=(4, 4))
+    T = calibrate.overhead_via_wrist(lambda: np.eye(4), None, None, np.eye(4), calib.BOARD, frames=(4, 4), force=True)
+    np.testing.assert_allclose(T, np.eye(4), atol=1e-9)

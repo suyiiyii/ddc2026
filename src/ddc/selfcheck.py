@@ -163,7 +163,7 @@ def check_audio() -> Result:
 def check_calibration() -> Result:
     p = calib.DEFAULT_PATH
     if not p.exists():
-        return "FAIL", f"{p} missing: python -m ddc.calibrate overhead|wrist --backend real"
+        return "FAIL", f"{p} missing: python -m ddc.calibrate wrist --backend ros --i-am-at-estop, then overhead --via-wrist (docs/real-arm.md)"
     keys = set(calib.load(p))
     missing = {"T_base_overhead", "T_flange_wrist"} - keys
     return ("FAIL", f"missing {sorted(missing)}") if missing else ("PASS", f"{p}")
