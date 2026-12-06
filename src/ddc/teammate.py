@@ -120,7 +120,7 @@ def pick_cmd(obj: str, box: str) -> list[str]:
 
 
 def put_cmd(obj: str, drawer: str) -> list[str]:
-    return [str(ROOT / "drawer_pull/task.sh"), "put", _arg(obj), _drawer(drawer), "--close"]
+    return [str(ROOT / "drawer_pull/task.sh"), "put", _arg(obj), _drawer(drawer), "--close", "--no-inspect"]  # no VLM look into the drawer (12-07 speed)
 
 
 def pull_cmd(drawer: str) -> list[str]:

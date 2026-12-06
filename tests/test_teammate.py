@@ -220,7 +220,7 @@ def test_agent_runs_the_flow_and_looks_again(make_agent, fake, tmp_path):
     try:
         r = agent.run_tool("put_into_drawer", {"object": "积木玩具", "drawer": "右上"})
         assert r["ok"], r
-        assert calls == [[str(tmp_path / "drawer_pull/task.sh"), "put", "积木玩具", "右上", "--close"]]
+        assert calls == [[str(tmp_path / "drawer_pull/task.sh"), "put", "积木玩具", "右上", "--close", "--no-inspect"]]
         assert looked == ["put_into_drawer"] and agent.log[-1].ok
         fake(code=3)
         agent.skills.arm.lend = lambda cmd, timeout, on_line=None: 3
@@ -568,10 +568,29 @@ def test_xsl_uses_no_world_memory_and_never_parks(world, world_agent, fake, monk
     whys, perceive = [], agent._perceive
     monkeypatch.setattr(agent, "_perceive", lambda why, **kw: (whys.append(why), perceive(why, **kw))[1])
     assert agent.handle("桌上有什么") == "桌上有四样东西。"
-    assert whys == ["utterance"]  # one snapshot for the sentence; no settle look after it
+    assert whys == ["look"]  # the look's own snapshot; none at the sentence start, no settle look after it
     res = json.loads(s.requests[-1]["messages"][-1]["content"])
     assert len(res["objects"]) == 4 and not any("can_pick" in o for o in res["objects"]) and "changes" not in res
     assert agent._note_job is None and agent._snapping
+
+
+def test_xsl_looks_only_when_the_model_does(world, world_agent, fake, monkeypatch):
+    """主人 12-07「现在每一次操作，都要视觉理解，太慢了」: no look at the sentence start or after his flow; look is one view
+    unless full=true, and a second look in the same sentence reuses it until a flow moved things."""
+    s = Script({"content": "放笔。", "tool_calls": [call("pick_into_box", object="笔", box="工作区")]},
+               {"content": "看一下。", "tool_calls": [call("look", "c2")]},
+               {"content": "再看。", "tool_calls": [call("look", "c3")]},
+               {"content": "看全桌。", "tool_calls": [call("look", "c4", full=True)]},
+               {"content": "好了。"})
+    agent = world_agent(s)
+    agent.xsl = True
+    monkeypatch.setattr(agent.skills.arm, "lend", lambda *a, **k: 0, raising=False)
+    monkeypatch.setattr(teammate, "pick_result", lambda code, since: {"ok": True})
+    looks, perceive = [], agent._perceive
+    monkeypatch.setattr(agent, "_perceive", lambda why, **kw: (looks.append((why, kw.get("multi", True))), perceive(why, **kw))[1])
+    assert agent.handle("把笔给我，再看看桌面") == "好了。"
+    assert looks == [("look", False), ("look", True)]  # nothing before the flow or after it; the repeat look reused the snapshot
+    assert "full" in dict((n, p) for n, _, p in agent._prompt()[1])["look"]
 
 
 def test_xsl_hears_a_sentence_between_two_flows(make_agent, fake, monkeypatch):

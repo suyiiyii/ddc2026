@@ -193,6 +193,11 @@ TEAMMATE_TOOLS = frozenset({"pick_into_box", "put_into_drawer", "tidy_desk"})  #
 TEAMMATE_DRAWER = frozenset({"open_drawer", "close_drawer", "drawer_lookup"})
 # DDC_PROFILE=xsl on the real arm: of ours only these, then teammate.tools(); no motion of our own, no world note or view
 XSL_TOOL_NAMES = frozenset({"look", "recall"})
+# xsl: look takes the snapshot itself (主人 12-07「现在每一次操作，都要视觉理解，太慢了」); three views only when asked
+XSL_LOOK = ("look", "看一眼桌上现在有什么，列出物体（编号、名称、名字置信度、位置、大小）。query 不填列出全部，填了只列匹配的。"
+            "full=true 转三个角度看全桌（慢约 10 秒），只在用户问桌上整体有什么时用；平时不填，只看正前方一眼。",
+            {"query": {"type": "string", "description": "可选：物体描述，如 红色方块"},
+             "full": {"type": "boolean", "description": "可选：用户问桌上都有什么、看看桌面时填 true"}})
 # DDC_PROFILE=xsl: the model can e-stop and resume the arm on the user's word (主人 12-07「Agent 可以根据我们的命令触发急停，
 # 也可以通过命令让 Agent 主动去恢复」); same paths as the console's /api/estop and /api/resume
 ESTOP_TOOLS = [
@@ -204,6 +209,7 @@ XSL_SYSTEM = SYSTEM.split("你能用工具")[0] + """你的手就是队友写好
 你能用：look 看一眼桌上现在有什么（只是这一刻的画面，没有记忆）；pick_into_box 把一样东西放进一个盒子，box 写「工作区」就是放到用户面前的工作区（递东西给用户就放这里）；put_into_drawer 放进抽屉；open_drawer、close_drawer 开关抽屉；drawer_lookup 查抽屉记忆；tidy_desk 整理桌面；recall 查自己的操作记录和队友以前的对话。
 规则：
 - "给我 X""拿给我 X""递给我 X" = pick_into_box(object=X, box=工作区)。
+- 只在需要时 look；用户问桌上都有什么、看看桌面、都有哪些时用 look(full=true)，其余不填 full。抓、放之前不用 look：队友的工具会按名字自己找物体。
 - 要处理几样东西时：不确定桌上有什么就先 look 一次，想好哪几样、各放到哪（某个盒子、工作区、某个抽屉），然后一件一件调用工具，一次一个。
 - 每次调用工具，消息内容都写一句会马上念出来的短话（20 字以内，口语）：第一次说要做什么，之后说上一件的结果和这一件要做什么，如"笔放好了，接着放胶带。"；全部做完再用一句话说结果。
 - 每次调下一个工具之前，先看用户这期间有没有说新的话（会作为新的用户消息出现）：说了"不用了""别放了""算了"就停下，剩下的不做；说"换成…""放到…"就按新的意思改剩下的计划。工具返回"没有执行：用户刚说了新的话"时，按新话重新决定。
@@ -452,6 +458,7 @@ class Agent:
     scan_views_deg: float = field(default_factory=lambda: float(os.environ.get("DDC_SCAN_VIEWS_DEG", "24" if _env_xsl() else "0")))
     _snap_waited: bool = True  # snapshot mode: a tool already waited for this snapshot's catalog call (or there is none)
     _utterance: str = ""  # the one being handled (a stop word in it: the arm never moves to look)
+    _seen: str | None = None  # xsl: what this sentence's look saw since the last flow (None, "one", "full")
     _look_due: bool = False  # scan mode, overhearing: the utterance's look waits until a tool shows it was for us
     runlog: RunLog = field(default_factory=RunLog)
     summary: dict = field(default_factory=dict)  # last handle(): RunLog timing summary
@@ -586,8 +593,9 @@ class Agent:
         self.timings = []
         # The world as it is when the user speaks. Overheard chatter must not move the arm to the scan pose:
         # then the look waits for the first tool call (the model took it as meant for us).
-        self._look_due = bool(self.scan_pose and self.overhear)
-        if not self._look_due:
+        self._look_due = bool(self.scan_pose and self.overhear) and not self._xsl
+        self._seen = None  # xsl: what this sentence's look saw (None, "one", "full"); look snapshots lazily
+        if not self._look_due and not self._xsl:
             primed = time.monotonic() - getattr(self, "_primed_at", -PRIME_S) < PRIME_S
             if primed:  # looked while the user was still saying it (prime)
                 self.runlog.event("perceive_primed", ago_s=round(time.monotonic() - self._primed_at, 2))
@@ -599,7 +607,7 @@ class Agent:
         """The console heard the arm's name mid-sentence: look now, while the sentence goes on, so the utterance need not
         (12-06: the look at the start of an utterance took up to 3.6 s on the board). Never with a scan pose: that
         would move the arm before anyone asked."""
-        if self.scan_pose or self.fast is None:
+        if self.scan_pose or self.fast is None or self._xsl:
             return
         self._perceive("prime", wait=False, snapshot=True)
         self._primed_at = time.monotonic()
@@ -607,7 +615,7 @@ class Agent:
     def _prompt(self) -> tuple[str, list, bool]:
         """(system prompt, the TOOLS entries offered, whether each round sees the newest overhead view)."""
         if self._xsl:  # no motion of ours, no world note, no per-round view: the model looks with look
-            return XSL_SYSTEM + (OVERHEAR if self.overhear else ""), [t for t in TOOLS if t[0] in XSL_TOOL_NAMES] + ESTOP_TOOLS + teammate.tools(), False
+            return XSL_SYSTEM + (OVERHEAR if self.overhear else ""), [XSL_LOOK if t[0] == "look" else t for t in TOOLS if t[0] in XSL_TOOL_NAMES] + ESTOP_TOOLS + teammate.tools(), False
         system = SYSTEM + (OVERHEAR if self.overhear else "")
         if self._snapping:
             for old, new in SNAPSHOT_LINES.items():
@@ -649,7 +657,9 @@ class Agent:
         dt = time.monotonic() - t0
         self.timings.append((name, dt))
         moved = q0 is not None and np.max(np.abs(self.skills.arm.joint_angles() - q0)) > MOVED_RAD
-        if (self._snapping and q0 is not None and (moved or result.get("ok")) and not (self.scan_pose and name in KEEP_POSE)
+        if self._xsl:  # his flows: no look after them (_lend marks the snapshot stale; the next look takes a new one)
+            pass
+        elif (self._snapping and q0 is not None and (moved or result.get("ok")) and not (self.scan_pose and name in KEEP_POSE)
                 and not self.m.state()["holding"]):
             # Snapshot mode: after every arm action the world is rebuilt from a new look (with the camera on the arm not
             # after a move that is to stay where it is: the look would take the arm away from there). Not while holding:
@@ -769,8 +779,9 @@ class Agent:
             self.on_tool(name, args, result)
         return result
 
-    def _perceive(self, why: str, fresh: bool = True, wait: bool = True, snapshot: bool = False, keep_heights: bool = False) -> None:
-        """Run the fast layer; ``fresh=False`` skips it when it ran within its period (console idle loop).
+    def _perceive(self, why: str, fresh: bool = True, wait: bool = True, snapshot: bool = False, keep_heights: bool = False,
+                  multi: bool = True) -> None:
+        """Run the fast layer; ``multi=False``: one view even with ``scan_views_deg``; ``fresh=False`` skips it when it ran within its period (console idle loop).
         ``wait=False``: the height map updates in the background (the arm is not moving); ``_heights`` waits for it.
         With ``scan_pose`` the arm first goes there (the camera's pose comes from the flange, per frame); the
         time it takes is logged as ``scan_s``. No look if it cannot get there: another pose's view would not
@@ -790,7 +801,7 @@ class Agent:
             extra["scan_s"] = round(time.monotonic() - t0, 3)
         if snapshot and self._snapping:
             self._snapshot(why, keep_heights)
-            if self.scan_pose and self.scan_views_deg and hasattr(self.fast, "refresh_views"):
+            if multi and self.scan_pose and self.scan_views_deg and hasattr(self.fast, "refresh_views"):
                 self._scan_views(why)
         if (self.fast.step() if fresh else self.fast.maybe_step()) is not None:
             if (reg := getattr(getattr(self.fast, "camera", None), "registration", None)) is not None:
@@ -989,7 +1000,7 @@ class Agent:
         fn = getattr(self, f"_t_{name}", None)
         if fn is None:
             return {"ok": False, "error": f"unknown tool {name}"}
-        if not self._snap_waited and name not in NO_WORLD_TOOLS and self.world.snapped:
+        if not self._snap_waited and not self._xsl and name not in NO_WORLD_TOOLS and self.world.snapped:
             self._snap_waited = True  # once per snapshot: a model that is down must not cost every tool the wait
             self._await_catalog("重新看")  # the objects of this snapshot are in the catalog call in flight
         args, inner = dict(args), None
@@ -1131,14 +1142,20 @@ class Agent:
             out["naming"] = True
         return out
 
-    def _t_look(self, query: str = "") -> dict:
-        query = query.strip()
+    def _t_look(self, query: str = "", full: bool = False) -> dict:
+        query, waited = query.strip(), False
+        if self._xsl and self.fast is not None and self._seen not in (("full",) if full else ("one", "full")):
+            self._perceive("look", snapshot=True, multi=bool(full))  # xsl: the snapshot is taken here, not per sentence or flow
+            self._seen = "full" if full else "one"
+            if hasattr(self.fast, "settle") and self.world.snapped:
+                self._await_catalog("look")
+                waited = self._snap_waited = True
         if self.fast is not None:  # world mode: read the world model, no vision call unless a description needs one
             if not query and self.world.pending():
                 t0 = time.monotonic()
                 done = self.world.wait_named(LOOK_WAIT_S)
                 self.runlog.event("wait_naming", seconds=round(time.monotonic() - t0, 3), done=done)
-            if not query and not self.world.objects() and hasattr(self.fast, "settle"):
+            if not query and not waited and not self.world.objects() and hasattr(self.fast, "settle"):
                 self._await_catalog("空")
             ids = self._resolve(query) if query else [t.id for t in self.world.objects()]
         else:
@@ -1807,6 +1824,9 @@ class Agent:
         if (st := arm.status()["arm_status"]) == "NOT_TAKEN_OVER":
             result["retake"] = f"流程结束后没能重新接管机械臂（{arm.detail}），需要按恢复"
         self._record(f"{name}:{where}", obj, result["ok"])
+        if self._xsl:  # things moved: the snapshot is stale; the next look takes a new one (no look here, 12-07 ~10 s)
+            self._seen = None
+            return result
         if st != "NOT_TAKEN_OVER":  # things moved: look again; catalog mode: its background call on the new view
             self._perceive(name, wait=False)
         if hasattr(self.fast, "refresh") and not self.fast.refreshing and self.world.frame is not None:
