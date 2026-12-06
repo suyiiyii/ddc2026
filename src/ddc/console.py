@@ -187,6 +187,7 @@ class Console:
                         and not self._paused and now - self._last_fast >= IDLE_FAST_S):
                     self._last_fast = now
                     agent.fast.maybe_step()  # 快层: someone may move things while nobody talks; slow while idle
+                    agent._world_note()  # the planner's verdicts for this world ready before anyone speaks (cached per version)
                 self._annotate()
                 continue
             self.busy = True

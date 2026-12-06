@@ -46,6 +46,9 @@ class FakeAgent:
         self.on_tool("look", {}, {"ok": True})
         return f"收到：{text}"
 
+    def _world_note(self):
+        return ""
+
 
 def serve(token=None, build=FakeAgent, backend="sim"):
     console = Console(build)

@@ -306,6 +306,7 @@ def main(argv=None) -> int:
         if agent.fast is not None:
             t0 = time.monotonic()
             done = agent.world.wait_named(60)
+            agent._world_note()  # the planner's verdicts ready before the first utterance (cached per world version)
             log.info("慢层命名%s，用时 %.1f s：%s", "完成" if done else "超时", time.monotonic() - t0,
                      "，".join(f"{t.id}={t.name or '命名中'}" for t in agent.world.objects()))
         agent.overhear = args.voice and not args.wake

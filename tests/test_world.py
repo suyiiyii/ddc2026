@@ -401,7 +401,7 @@ def test_a_failed_tool_that_moved_nothing_does_not_look_again(world, world_agent
     agent = world_agent(s, resolver=Resolver())  # the vision model finds nothing
     whys = []
     perceive = agent._perceive
-    agent._perceive = lambda why, fresh=True: (whys.append(why), perceive(why, fresh))[1]
+    agent._perceive = lambda why, *a, **kw: (whys.append(why), perceive(why, *a, **kw))[1]
     agent.handle("把不存在的东西拿给我")
     assert not json.loads(s.requests[-1]["messages"][-1]["content"])["ok"] and "pick" not in whys
 

@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -346,8 +347,10 @@ class Agent:
     _plane: np.ndarray | None = None  # its table plane, fitted on the first frame
     _free: np.ndarray | None = None  # per cell never seen: the lowest height any view saw through its column (_see_through)
     _pts_cache: dict = field(default_factory=dict)  # id -> (frame key, its 3D points): one deprojection per frame
-    _pick_notes: dict = field(default_factory=dict)  # (id, frame_seq, held) -> the planner's 能抓 / 不能抓 for the world note
+    _pick_notes: dict = field(default_factory=dict)  # (id, world version, held) -> the planner's 能抓 / 不能抓 for the world note
     _close: dict = field(default_factory=dict)  # id -> (world frame_seq, its 3D points from the close-up look before the grasp)
+    _heights_job: threading.Thread | None = None  # the utterance look's height-map update, run while the LLM thinks
+    _note_job: threading.Thread | None = None  # after a reply: the planner's verdicts for the next world note, ahead of time
 
     @property
     def m(self) -> Manipulator:
@@ -368,6 +371,10 @@ class Agent:
                 log.exception("settle after a failed utterance")
             raise
         finally:
+            self._join("_heights_job")
+            if self.fast is not None:  # ~70 ms of planning per object, off the next utterance's path to its preface
+                self._note_job = threading.Thread(target=self._world_note, name="world-note", daemon=True)
+                self._note_job.start()
             self.summary = self.runlog.end(reply)
             log.info("%s %s", uid, self.summary["text"])
         return reply
@@ -379,7 +386,7 @@ class Agent:
         # then the look waits for the first tool call (the model took it as meant for us).
         self._look_due = bool(self.scan_pose and self.overhear)
         if not self._look_due:
-            self._perceive("utterance", fresh=bool(self.scan_pose))
+            self._perceive("utterance", fresh=bool(self.scan_pose), wait=False)  # the preface does not wait for the height map
         system = SYSTEM + (OVERHEAR if self.overhear else "")
         tools = TOOLS
         if self.drawers:
@@ -537,8 +544,9 @@ class Agent:
             self.on_tool(name, args, result)
         return result
 
-    def _perceive(self, why: str, fresh: bool = True) -> None:
+    def _perceive(self, why: str, fresh: bool = True, wait: bool = True) -> None:
         """Run the fast layer; ``fresh=False`` skips it when it ran within its period (console idle loop).
+        ``wait=False``: the height map updates in the background (the arm is not moving); ``_heights`` waits for it.
         With ``scan_pose`` the arm first goes there (the camera's pose comes from the flange, per frame); the
         time it takes is logged as ``scan_s``. No look if it cannot get there: another pose's view would not
         line up with the masks of earlier looks."""
@@ -557,7 +565,18 @@ class Agent:
         if (self.fast.step() if fresh else self.fast.maybe_step()) is not None:
             self.runlog.event("perceive", after=why, seconds=round(self.fast.seconds, 3), version=self.world.version, **extra)
             if getattr(self.world.frame, "depth_m", None) is not None:  # the mid-level tools' height map too, the arm as it is now
-                self._heights(self.world.frame, self.world.frame_T)
+                if wait:
+                    self._heights(self.world.frame, self.world.frame_T)
+                    return
+                try:  # the arm as it is with this frame: a tool may move it before the thread is done
+                    arm = arm_line(self.skills.arm), self.skills.tcp_pose()
+                except Exception:  # noqa: BLE001 - as in _heights: no map update, the mid-level tools refuse
+                    log.exception("height map: no arm state")
+                    return
+                self._join("_heights_job")
+                self._heights_job = threading.Thread(target=self._heights, args=(self.world.frame, self.world.frame_T, arm),
+                                                     name="heights", daemon=True)
+                self._heights_job.start()
 
     def _scan_blocked(self) -> str | None:
         """Why the arm must not go to the scan pose to look now, or None: stopped (e-stop, a stop word, a tool said
@@ -916,12 +935,13 @@ class Agent:
                                    source=planning.candidate_source if net else None)
 
     def _can_pick(self, t: Track) -> str:
-        """The planner's verdict for the world note and look(): 能抓, or 不能抓 and why. Cached per frame."""
+        """The planner's verdict for the world note and look(): 能抓, or 不能抓 and why. Cached per world version."""
         if self.readonly:  # no motion, no planner: only whether it lies in the reach ring
             return "够得着" if self.skills.ws.contains_xy(t.position) else "够不着"
-        key = (t.id, self.world.frame_seq, self.world.held)
+        self._join("_note_job")  # one writer of the verdict cache at a time
+        key = (t.id, self.world.version, self.world.held)  # a new frame of an unchanged world keeps the verdict
         if key not in self._pick_notes:
-            if any(k[1:] != key[1:] for k in self._pick_notes):  # a new frame: the old verdicts are stale
+            if any(k[1:] != key[1:] for k in self._pick_notes):  # the world changed: the old verdicts are stale
                 self._pick_notes.clear()
             plan = self._grasp_plan(t, n=1)
             self._pick_notes[key] = "能抓" if not isinstance(plan, planning.Failure) else "不能抓：" + self._why(plan)["error"]
@@ -1493,16 +1513,24 @@ class Agent:
                         f"至少要 {floor * 100:.1f} 厘米；先查 height_at，抬高一点再移")
         return None
 
-    def _heights(self, frame=None, T=None):
+    def _join(self, job: str) -> None:
+        """Wait for a background job (``_heights_job``, ``_note_job``) unless called from it."""
+        if (t := getattr(self, job)) is not None and t is not threading.current_thread():
+            t.join()
+            setattr(self, job, None)
+
+    def _heights(self, frame=None, T=None, arm=None):
         """The agent's height map (``occupancy.HeightMap``) updated from ``frame`` (taken with the arm as it is now) or
         the global camera now, the arm cut out by its joints, so every move is checked against a fresh look; None without
         a frame. Cells hidden now (under the hand) keep their last reading, never-seen cells stay unknown (``_top_in``
-        refuses them); every look (``_t_look``, ``_perceive``) feeds it too, with the arm out of the way.
+        refuses them); every look (``_t_look``, ``_perceive``) feeds it too, with the arm out of the way. ``arm``: (arm_line,
+        tcp_pose) read with the frame, when this runs later (``_perceive(wait=False)``).
         shortcut: a cell hidden now may keep a reading from before someone put something there; a second camera would see it."""
+        self._join("_heights_job")  # the background update first: the map sees the frames in order
         try:
             if frame is None:
                 frame, T = self.skills.overhead.read(), self.skills._T_overhead()
-            line, tcp = arm_line(self.skills.arm), self.skills.tcp_pose()
+            line, tcp = arm or (arm_line(self.skills.arm), self.skills.tcp_pose())
         except Exception:  # noqa: BLE001 - no frame: nothing to check against, the caller refuses
             log.exception("height map: no frame")
             return None
