@@ -17,7 +17,8 @@ objects):
    when nothing changed the step ends there (no YOLOE, no segmentation, the world model untouched), except
    for a full pass every ``FULL_EVERY_S`` (what neither signal shows) that also refits the table plane.
    Objects stay until their footprint is seen flat (``absent``): unseen (depth hole, the arm in front) or
-   still standing keeps them.
+   still standing keeps them. A known footprint seeds only while what stands there looks like that object: a box
+   laid where a tape was taken away is not cut in two.
 
 Known limits: flat objects (below the height threshold) still rely on YOLOE alone, and their removal shows
 only in colour; the arm is cut out as a strip around its joint line, no link meshes (``ddc.occupancy``); two
@@ -36,7 +37,7 @@ import numpy as np
 from scipy.ndimage import find_objects
 
 from .occupancy import ELEVATED_M, HeightMap, above, arm_line, base_xyz, fit_plane, height
-from .world import APPEARANCE_SAME, GONE_STANDING, Segment, Track, YoloeFastPerception, _hidden, _similarity, appearance, segment_of
+from .world import APPEARANCE_SAME, GONE_STANDING, Segment, Track, YoloeFastPerception, _claimed, _hidden, _similarity, appearance, segment_of
 
 MIN_OBJECT_M2 = 1.5e-4  # a standing region smaller than 1.5 cm² is noise (a depth speck, a cable edge)...
 SMALL_OBJECT_M2 = 0.3e-4  # ...unless it is 0.3 cm² or more and a YOLOE mask is about it (a screw, a nut)
@@ -94,8 +95,9 @@ class GeometryFastPerception(YoloeFastPerception):
             segs, cells, partial = self.instances(frame, T, line)
             self._claimed = np.unique(np.concatenate(cells)) if cells else np.zeros(0, int)
             before = set(self.world.tracks)
+            claimed = _claimed(segs, frame)
             self.ids = self.world.observe(segs, source=f"{self.name}@{frame.timestamp:.2f}", frame=frame,
-                                          hidden=lambda t: _hidden(t, frame, T) or self.unseen(t), absent=self.absent, T_base_cam=T)
+                                          hidden=lambda t: _hidden(t, frame, T, claimed) or self.unseen(t), absent=self.absent, T_base_cam=T)
             for k, c, s, p in zip(self.ids, cells, segs, partial):
                 if self.world.tracks[k].located is s.located:  # observe took this view (not a partial one it kept out)
                     self.footprint[k] = (c, s.located.position.copy())
@@ -143,7 +145,7 @@ class GeometryFastPerception(YoloeFastPerception):
         # must not carve its old shape out of whatever lies there now. Smallest first: where footprints overlap
         # (one grew over a piece of it), the smaller keeps its cells.
         known = sorted(((t.id, c) for t in self.world.objects() if t.id != self.world.held
-                        and len(c := self._cells(t, exact=True)) and self._still_there(c)), key=lambda e: len(e[1]))
+                        and len(c := self._cells(t, exact=True)) and self._still_there(c, t)), key=lambda e: len(e[1]))
         regions: list[np.ndarray] = []
         g = GAP_FILL_PX
         for i, box in enumerate(find_objects(lab), start=1):
@@ -253,19 +255,28 @@ class GeometryFastPerception(YoloeFastPerception):
         return [m]  # one object after all: the whole region (watershed lines included)
 
     def _cells(self, t: Track, exact: bool = False) -> np.ndarray:
-        """``t``'s footprint cells: as last seen, or, put down elsewhere since, the outline the arm put it down
-        with (``Track.footprint``: its known shape, a seed like a seen one); without either a 1 cm disc at its
+        """``t``'s footprint cells: as last seen here, or, put down elsewhere since, the outline the arm put it down
+        with (``Located.footprint``: its known shape, a seed like a seen one); without either a 1 cm disc at its
         position, or nothing with ``exact`` (no seed from a guess)."""
         cells, at = self.footprint.get(t.id, (None, None))
         if cells is not None and np.linalg.norm(at[:2] - t.position[:2]) <= 0.01:
             return cells
-        if t.footprint is not None:
-            return self.map.cells(t.footprint)
+        if t.located.footprint is not None:
+            return self.map.cells(t.located.footprint)
         return np.zeros(0, int) if exact else self.map.disc(t.position, 0.01)
 
-    def _still_there(self, cells: np.ndarray) -> bool:
+    def _still_there(self, cells: np.ndarray, t: Track) -> bool:
+        """Most of ``t``'s seen footprint still stands, in its colours: a box laid where a tape was taken away is no
+        reason to cut the tape's shape out of the box."""
         seen = cells[self.map.seen.ravel()[cells]]
-        return len(seen) < 0.5 * len(cells) or float(self.map.standing(seen).mean()) >= 0.5
+        if len(seen) < 0.5 * len(cells):
+            return True
+        up = seen[self.map.standing(seen)]
+        if len(up) < 0.5 * len(seen):
+            return False
+        col = self.map.colour[up]
+        col = col[~np.isnan(col[:, 0])].astype(np.uint8)
+        return len(col) < 5 or _similarity(appearance(col[None], np.ones((1, len(col)), bool)), t.appearance) >= APPEARANCE_SAME
 
     def unseen(self, t: Track) -> bool:
         """Most of ``t``'s footprint has no reading this frame (depth hole, the arm in front, out of view)."""

@@ -6,8 +6,11 @@ perception, the Agent, the console and the run log. It only describes the presen
 - 快层 ``YoloeFastPerception``: segmentation + tracking, geometry only. YOLOE hands over instance masks
   (its names are not used): on the S100P BPU, in the sim the same model as ONNX on the rendered frame
   (仿真只模拟硬件; MuJoCo segmentation rendering is ground truth for tests only); masks + depth + extrinsics give each
-  object's position and size, and ``WorldModel.observe`` associates them with known objects by 3D
-  position (plus appearance for objects that moved far). New or moved objects become 待命名.
+  object's position (the centre of its footprint) and size, and ``WorldModel.observe`` associates them with
+  known objects by footprint overlap, then distance (plus appearance for objects that moved far). New or moved
+  objects become 待命名. An object missing from a frame is gone only when its footprint says so
+  (``FastPerception.vacated``): flat, something that does not look like it there, or what another object was
+  seen to cover there (a piece split off its whole); a segmenter's miss or a neighbour's mask grown over it is not.
 - 慢层 ``Namer``: a background thread that names every pending object with one vision-LLM call per
   batch (numbered crops tiled into one image; qwen4-max via ``DDC_VLM_*``) and writes the names back.
 
@@ -35,7 +38,8 @@ from .perception import Detection, Located, _footprint, locate
 
 log = logging.getLogger(__name__)
 
-ASSOC_M = 0.03  # an observation this close (xy) to a known object (or on its footprint) is that object
+ASSOC_M = 0.03  # an observation overlapping a known object's footprint (or this close, xy) can be that object
+KEY_M = 0.005  # footprints are compared on a grid of this pitch
 MOVED_M = 0.01  # ...and counts as moved (world.jsonl "moved") past this
 APPEARANCE_SAME = 0.6  # histogram intersection: a far-moved or returning object must look this alike
 OCCLUDED = 0.5  # a mask below this share of the object's last full area is partly hidden: keep the old geometry
@@ -90,8 +94,7 @@ class Track:
     frame_seq: int = -1  # world.frame_seq of the frame its mask came from
     confirmed: bool = False  # inspect() saw it again close up
     asked_turn: int | None = None  # Agent turn in which pick first answered need_confirm
-    footprint: np.ndarray | None = None  # (N, 2) base xy it covers, as the arm put it down (release); a fresh view replaces it
-    whole: bool = False  # the arm has held it: one rigid object, never a piece of another
+    cover: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int64))  # footprint keys it has been seen on at this place, none of another object's
 
     @property
     def position(self) -> np.ndarray:
@@ -166,20 +169,24 @@ class WorldModel:
                 self.frame, self.frame_T, self.frame_seq, self.frame_at = frame, T_base_cam, self.frame_seq + 1, now
             free = {k: t for k, t in self.tracks.items() if k != self.held}
             out: list[str | None] = [None] * len(segs)
-            # Nearest pairs first; a gone object only comes back if it also looks the same.
+            keys = {k: _keys(footprint_xy(t.located)) for k, t in free.items()}
+            seg_keys = [_keys(footprint_xy(s.located)) for s in segs]
+            # Most overlapping footprints first (then nearest): a mask over two objects goes to the one it mostly is,
+            # the arm hiding most of a tool leaves a piece on its footprint far from its centre. A gone object only
+            # comes back if it also looks the same; nothing is taken for an object it neither looks like nor matches in size.
             pairs = sorted(
-                (np.linalg.norm(t.position[:2] - s.located.position[:2]), i, k)
+                (-_iou(keys[k], seg_keys[i]), float(np.linalg.norm(t.position[:2] - s.located.position[:2])), i, k)
                 for i, s in enumerate(segs) for k, t in free.items()
             )
-            for d, i, k in pairs:
+            for neg_iou, d, i, k in pairs:
                 t = free.get(k)
-                # Anywhere on its footprint (+1 cm: that footprint may itself be from a partial view):
-                # the arm hiding most of a tool leaves a piece far from its centre.
-                if out[i] is not None or t is None or d > max(ASSOC_M, math.hypot(t.located.length, t.located.width) / 2 + 0.01):
+                # shortcut: a far piece with no footprint overlap still counts within half the diagonal + 1 cm (synthetic
+                # views have no top-face points, only a rectangle); drop the radius once every view carries its footprint.
+                if out[i] is not None or t is None or (neg_iou == 0 and d > max(ASSOC_M, math.hypot(t.located.length, t.located.width) / 2 + 0.01)):
                     continue
-                if t.footprint is not None and not _same_size(t, segs[i]):
-                    continue  # we put it down and know its size: a segment much bigger or smaller is something else (a mask over it and a neighbour)
                 s = segs[i]
+                if not (_same_size(t, s) or _similarity(t.appearance, s.appearance) >= APPEARANCE_SAME):
+                    continue  # a box laid where a tape was is not that tape (a longer view of the same colour can be)
                 if t.present or _alike(t, s):
                     out[i] = k
                     free.pop(k)
@@ -216,6 +223,16 @@ class WorldModel:
                     self._update(t, s, source, now, moved=True, force=True)
                 else:
                     out[i] = self._add(s, source, now)
+            # What each object has been seen to cover at this place, minus what other objects covered before this
+            # frame: a mask over it and a neighbour (a merge) does not make the neighbour part of it.
+            for i, k in enumerate(out):
+                t = self.tracks[k]
+                if t.located is not segs[i].located:
+                    continue  # kept its geometry (a partial view)
+                mine = np.setdiff1d(seg_keys[i], np.concatenate([c for j, c in keys.items() if j != k and self.tracks[j].present] or [np.zeros(0, np.int64)]))
+                # A view mostly on what it covered (a part of it) adds to it; one mostly elsewhere (it moved) starts over.
+                same_place = len(np.intersect1d(seg_keys[i], t.cover, assume_unique=True)) >= 0.8 * len(seg_keys[i])
+                t.cover = np.union1d(t.cover, mine) if same_place else mine
             if full:
                 for t in free.values():
                     if t.present and absent is not None and not absent(t):
@@ -245,7 +262,6 @@ class WorldModel:
         if _occluded(t, s, hidden) and not (back or force):
             return  # partly hidden (the arm in front of it): keep the geometry from the full view
         t.located, t.bbox, t.mask, t.area, t.appearance, t.frame_seq = s.located, s.bbox, s.mask, s.area, s.appearance, self.frame_seq
-        t.footprint = None
         if s.crop is not None and (t.pending or t.crop is None):
             t.crop = s.crop
         if s.name is not None:
@@ -286,15 +302,14 @@ class WorldModel:
         with self._lock:
             t = self.tracks[tid]
             self.held, self.held_from = tid, t.position.copy()
-            t.whole = True
             self._emit("held", t)
 
     def release(self, tid: str, at: np.ndarray | None, outline: np.ndarray | None = None) -> None:
         """The arm put ``tid`` down, letting go at ``at`` (the grip point, on its top); None = off the bench (tool
         box). ``outline``: the base xy its footprint covers there (the shape it was picked with, moved as the gripper
         moved). That is a fact, not a guess: its position is the outline's centre, its grip point ``at``, and the
-        outline stands for it (known occupancy, a segmentation seed) until a view of it replaces it. Without an
-        outline ``at`` is its new position. No renaming: we moved it ourselves."""
+        outline is its footprint (known occupancy, a segmentation seed) until a view of it replaces it. Without an
+        outline ``at`` is its new position (and grip point). No renaming: we moved it ourselves."""
         with self._lock:
             t = self.tracks.get(tid)
             self.held = self.held_from = None
@@ -307,25 +322,41 @@ class WorldModel:
             at = np.asarray(at, float).copy()
             if outline is not None and len(outline) >= 3:
                 length, width, yaw, c = _footprint(outline)
-                t.located = replace(t.located, position=np.array([c[0], c[1], at[2]]), length=length, width=width, grasp_yaw=yaw, aim=at)
-                t.footprint = np.asarray(outline, float)
+                t.located = replace(t.located, position=np.array([c[0], c[1], at[2]]), length=length, width=width, grasp_yaw=yaw,
+                                    aim=at, footprint=np.asarray(outline, float))
             else:
-                t.located = replace(t.located, position=at)
-                t.footprint = None
+                t.located = replace(t.located, position=at, aim=at, footprint=None)
+            t.cover = _keys(footprint_xy(t.located))
             t.present, t.missed, t.last_seen = True, 0, time.time()
             t.mask = None  # it was drawn where the object used to be; the next frame brings the new one
             self._emit("placed", t)
 
 
-def footprint_xy(t: Track, step: float = 0.005) -> np.ndarray:
-    """(N, 2) base xy that ``t`` covers: the outline it was put down with, else its footprint rectangle (length x
-    width around its position, along its axes) on a ``step`` grid."""
-    if t.footprint is not None:
-        return t.footprint
-    loc = t.located
+def footprint_xy(t: Track | Located, step: float = 0.005) -> np.ndarray:
+    """(N, 2) base xy that an object (or one view of it) covers: its top-face points (or the outline the arm put it
+    down with), else its footprint rectangle (length x width around its position, along its axes) on a ``step`` grid."""
+    loc = t.located if isinstance(t, Track) else t
+    if loc.footprint is not None and len(loc.footprint):
+        return loc.footprint
     a = np.array([np.cos(loc.grasp_yaw), np.sin(loc.grasp_yaw)])  # short axis
     s, l = np.meshgrid(np.arange(-loc.width / 2, loc.width / 2 + 1e-9, step), np.arange(-loc.length / 2, loc.length / 2 + 1e-9, step))
     return loc.position[:2] + s.reshape(-1, 1) * a + l.reshape(-1, 1) * np.array([-a[1], a[0]])
+
+
+def _point_keys(xy: np.ndarray) -> np.ndarray:
+    """The ``KEY_M`` grid cell (an int64 key) each point of ``xy`` (N, 2) falls in."""
+    ij = np.floor(np.asarray(xy, float).reshape(-1, 2) / KEY_M).astype(np.int64) + 100_000
+    return ij[:, 0] * 1_000_000 + ij[:, 1]
+
+
+def _keys(xy: np.ndarray) -> np.ndarray:
+    """Sorted unique grid cells the points ``xy`` fall in."""
+    return np.unique(_point_keys(xy))
+
+
+def _iou(a: np.ndarray, b: np.ndarray) -> float:
+    n = len(np.intersect1d(a, b, assume_unique=True))
+    return n / max(len(a) + len(b) - n, 1)
 
 
 def _occluded(t: Track, s: Segment, hidden: Callable[[Track], bool] | None) -> bool:
@@ -403,9 +434,10 @@ def box_mask(shape, bbox) -> np.ndarray:
     return m
 
 
-def _hidden(t: Track, frame: RGBDFrame, T_base_cam: np.ndarray) -> bool:
+def _hidden(t: Track, frame: RGBDFrame, T_base_cam: np.ndarray, claimed: np.ndarray | None = None) -> bool:
     """Something is in front of where ``t`` was (depth there reads > 2 cm nearer than its top), or the
-    spot is out of view: not seeing it says nothing about whether it is still there."""
+    spot is out of view: not seeing it says nothing about whether it is still there. Not when what stands
+    there is one of this frame's objects (``claimed`` pixels): a box laid over its spot is seen, not the arm."""
     p = (np.linalg.inv(T_base_cam) @ np.append(t.position, 1.0))[:3]
     if p[2] <= 0:
         return True
@@ -414,7 +446,16 @@ def _hidden(t: Track, frame: RGBDFrame, T_base_cam: np.ndarray) -> bool:
     if not (0 <= u < W and 0 <= v < H):
         return True
     d = frame.depth_m[int(v), int(u)]
-    return 0 < d < p[2] - 0.02
+    return 0 < d < p[2] - 0.02 and not (claimed is not None and claimed[int(v), int(u)])
+
+
+def _claimed(segs: list[Segment], frame: RGBDFrame) -> np.ndarray:
+    """Pixels of this frame's segments."""
+    out = np.zeros(frame.depth_m.shape, bool)
+    for s in segs:
+        if s.mask is not None and s.mask.shape == out.shape:
+            out |= s.mask
+    return out
 
 
 class FastPerception:
@@ -454,38 +495,43 @@ class FastPerception:
         frame, masks = self.read()
         T = self.T() if callable(self.T) else self.T
         segs = self.segments(frame, masks, T)
-        claimed = np.zeros(frame.depth_m.shape, bool)
-        for s in segs:
-            if s.mask is not None:
-                claimed |= s.mask
-        ids = self.world.observe(segs, source=f"{self.name}@{frame.timestamp:.2f}", frame=frame, hidden=lambda t: _hidden(t, frame, T),
-                                 absent=lambda t: self.vacated(t, frame, T, claimed), T_base_cam=T)
+        claimed = _claimed(segs, frame)
+        ids = self.world.observe(segs, source=f"{self.name}@{frame.timestamp:.2f}", frame=frame, hidden=lambda t: _hidden(t, frame, T, claimed),
+                                 absent=lambda t: self.vacated(t, frame, T), T_base_cam=T)
         self._last = time.monotonic()
         self.seconds = self._last - t0
         return ids
 
-    @staticmethod
-    def vacated(t: Track, frame: RGBDFrame, T: np.ndarray, claimed: np.ndarray) -> bool:
-        """``t`` (missing from this frame's segments) has left: its footprint is in view and what stands there (over
-        half its height) is gone or belongs to this frame's other segments (``claimed`` pixels: a piece YOLOE once
-        split off its whole). A low score is not leaving: it stays. Nor is one the arm has held (``Track.whole``: one
-        rigid object, not a piece) that a neighbour's mask swallowed. Unseen (no depth, out of view) keeps it too; a
-        flat object (only colour shows it) counts as missing whenever it is not segmented."""
+    def vacated(self, t: Track, frame: RGBDFrame, T: np.ndarray) -> bool:
+        """``t`` (missing from this frame's segments) has left. Read off its footprint in this frame: nothing there at
+        its height (the table, or something taller or lower in its place); what stands there does not look like it
+        (taken away, another thing put down); or what stands there lies where another object has been seen at this
+        place (a piece YOLOE once split off its whole). Otherwise it stays: a low score, or a neighbour's mask grown
+        over it (that neighbour never covered this spot before), is the segmenter, not the object. Unseen (no depth,
+        out of view) keeps it too; a flat object (only colour shows it) counts as missing whenever it is not segmented."""
         top = t.located.top_z
         if top < 2 * ELEVATED_M:
             return True
         xy = footprint_xy(t)
         p = transform_points(np.linalg.inv(T), np.c_[xy, np.full(len(xy), top)])
-        p = p[p[:, 2] > 0]
         H, W = frame.depth_m.shape
-        uv = np.round(frame.intrinsics.project(p)).astype(int).reshape(-1, 2)
-        uv = uv[(uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)]
-        uv = uv[frame.depth_m[uv[:, 1], uv[:, 0]] > 0]
-        if len(uv) < 0.5 * len(xy):
+        uv = np.full((len(p), 2), -1)
+        front = p[:, 2] > 0
+        uv[front] = np.round(frame.intrinsics.project(p[front])).astype(int).reshape(-1, 2)
+        ok = (uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)
+        ok[ok] = frame.depth_m[uv[ok, 1], uv[ok, 0]] > 0
+        if ok.sum() < 0.5 * len(xy):
             return False
-        z = transform_points(T, frame.intrinsics.deproject(uv[:, 0], uv[:, 1], frame.depth_m[uv[:, 1], uv[:, 0]]))[:, 2]
-        free = (z > top / 2) & (t.whole or ~claimed[uv[:, 1], uv[:, 0]])
-        return float(free.mean()) < GONE_STANDING
+        u, v = uv[ok, 0], uv[ok, 1]
+        z = transform_points(T, frame.intrinsics.deproject(u, v, frame.depth_m[v, u]))[:, 2]
+        at = np.abs(z - top) <= max(0.01, top / 2)  # not the table, not the arm over it
+        if at.mean() < GONE_STANDING:
+            return True
+        if _similarity(appearance(frame.rgb[v[at], u[at]][None], np.ones((1, int(at.sum())), bool)), t.appearance) < APPEARANCE_SAME:
+            return True
+        others = [o.cover for o in self.world.tracks.values() if o is not t and o.present and o.id != self.world.held]
+        theirs = np.isin(_point_keys(xy[ok][at]), np.concatenate(others) if others else np.zeros(0, np.int64))
+        return float((~theirs).mean()) * at.mean() < GONE_STANDING
 
     def maybe_step(self) -> list[str] | None:
         """``step()`` unless it ran within ``period`` s; None when skipped."""

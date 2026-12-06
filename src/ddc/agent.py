@@ -833,7 +833,7 @@ class Agent:
             elif self.m.state()["holding"]:  # closed on it but the lift failed: still in the hand, place() must work
                 self._record("pick", target, False, cand.point)
                 self.world.hold(k)
-                self._held_shape = None  # place() works its footprint out from the object
+                self._held_shape = (planning.held_shape(pts, cand.point), self.m.state()["tcp_pose"][5], cand.width, float(cand.point[2]))
                 return self._failed("夹住了但没能抬起来")
             elif self.m.state()["arm_status"] not in ("NORMAL", "NO_SOLUTION"):
                 self._record("pick", target, False, loc.position)

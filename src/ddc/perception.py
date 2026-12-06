@@ -100,6 +100,7 @@ class Located:
     width: float = 0.0
     grasp_yaw: float = 0.0
     aim: np.ndarray | None = None  # a top-face point on the object itself (not in a ring's hole or a U's gap): where to aim a grip
+    footprint: np.ndarray | None = None  # (N, 2) base xy of its top face, one point per 3 mm cell: the area it covers
 
 
 def locate(
@@ -165,7 +166,8 @@ def locate(
     top = pts[on_top]
     aim = _inside_point(us[on_top], vs[on_top], top[:, :2], (H, W))
     length, width, yaw, c = _footprint(top[:, :2])
-    return Located(np.array([c[0], c[1], top_z]), top_z, len(pts), length, width, yaw, np.array([aim[0], aim[1], top_z]))
+    _, first = np.unique(np.floor(top[:, :2] / 0.003).astype(np.int64), axis=0, return_index=True)
+    return Located(np.array([c[0], c[1], top_z]), top_z, len(pts), length, width, yaw, np.array([aim[0], aim[1], top_z]), top[first, :2])
 
 
 def _inside_point(us, vs, xy, shape) -> np.ndarray:

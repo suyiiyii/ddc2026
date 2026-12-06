@@ -374,14 +374,76 @@ def test_ring_pushed_two_cm_keeps_its_id(kind):
     assert np.linalg.norm(tape.position[:2] - (0.30, -0.10)) < 0.005
 
 
-def test_yoloe_piece_goes_once_the_whole_is_segmented_but_a_missed_object_stays():
+def _yoloe(bench, dets):
+    return YoloeFastPerception(WorldModel(), bench, SimpleNamespace(infer=lambda rgb: list(dets)), T_DOWN, Arm(), Workspace())
+
+
+def test_yoloe_fragment_goes_once_the_whole_is_segmented_again_a_missed_object_stays():
+    """YOLOE's gone semantics: a missing object is gone only when its spot is flat, holds something that does not
+    look like it, or holds what another object was seen to cover there. A piece split off the scissors (the
+    scissors covered it before) goes; a box YOLOE stops seeing stays."""
     bench = Bench((*SCISSORS, YELLOW), (0.30, 0.34, -0.15, -0.11, 0.03, RED))
-    box = bench.pixels(0.30, 0.34, -0.15, -0.11, 0.03)
-    halves = [bench.pixels(0.26, 0.33, -0.03, 0.0275, 0.03), bench.pixels(0.33, 0.40, -0.03, 0.0275, 0.03)]
-    dets = [Detection("a", (0, 0, 1, 1), 0.5, halves[0]), Detection("b", (0, 0, 1, 1), 0.4, halves[1]), Detection("c", (0, 0, 1, 1), 0.3, box)]
-    fp = YoloeFastPerception(WorldModel(), bench, SimpleNamespace(infer=lambda rgb: list(dets)), T_DOWN, Arm(), Workspace())
-    assert len(fp.step()) == 3  # the scissors in two pieces
-    dets[:] = [Detection("s", (0, 0, 1, 1), 0.5, halves[0] | halves[1])]  # whole again; the box's score dips
+    whole, box = bench.pixels(*SCISSORS), bench.pixels(0.30, 0.34, -0.15, -0.11, 0.03)
+    tip = bench.pixels(0.35, 0.40, -0.03, 0.0275, 0.03)
+    dets = [Detection("s", (0, 0, 1, 1), 0.5, whole), Detection("b", (0, 0, 1, 1), 0.3, box)]
+    fp = _yoloe(bench, dets)
+    assert len(fp.step()) == 2
+    dets[0] = Detection("s", (0, 0, 1, 1), 0.5, whole & ~tip)
+    dets.append(Detection("t", (0, 0, 1, 1), 0.4, tip))  # YOLOE splits the tip off for a frame
+    assert len(set(fp.step())) == 3
+    dets[:] = [Detection("s", (0, 0, 1, 1), 0.5, whole)]  # whole again; the box's score dips under the threshold
     for _ in range(MISS_LIMIT + 1):
         fp.step()
-    assert len(fp.world.objects()) == 2  # the piece left with the whole, the box is still standing there
+    assert len(fp.world.objects()) == 2  # the tip went with the whole, the box still stands there
+
+
+@pytest.mark.parametrize("kind", ["geometry", "yoloe"])
+@pytest.mark.parametrize("height", [0.04, 0.025])  # taller than the tape (over its spot), about as tall (in its place)
+def test_object_taken_away_and_its_spot_covered_by_another_is_gone(kind, height):
+    """Someone takes the tape and lays a long box over its spot: the tape is gone (not hidden behind the box), and
+    its footprint does not cut a piece off the box."""
+    bench = Bench()
+    bench.rings = [(0.33, 0.06, *TAPE, BLACK)]
+    fp = _both(bench)[1][kind]
+    (tape,) = fp.step()
+    bench.rings = []
+    bench.boxes.append((0.30, 0.36, 0.03, 0.20, height, BLUE))
+    for _ in range(MISS_LIMIT + 2):
+        fp.step()
+    (box,) = fp.world.objects()
+    assert box.id != tape and box.located.length == pytest.approx(0.165, abs=0.01)
+
+
+def test_whole_carried_with_part_of_its_shape_known_is_one_object():
+    """The agent only knew half the scissors' shape when it carried them: the whole mask at the new spot is that
+    object, not a second one beside it."""
+    bench = Bench((*SCISSORS, YELLOW))
+    half = (0.26, 0.33, -0.03, 0.0275, 0.03)
+    dets = [Detection("a", (0, 0, 1, 1), 0.5, bench.pixels(*half)), Detection("b", (0, 0, 1, 1), 0.4, bench.pixels(0.33, 0.40, -0.03, 0.0275, 0.03))]
+    fp = _yoloe(bench, dets)
+    a, _ = sorted(fp.step(), key=lambda i: fp.world.get(i).position[0])
+    fp.world.hold(a)
+    bench.boxes, dets[:] = [], []
+    fp.step()
+    dy = -0.15
+    bench.boxes = [(0.26, 0.40, -0.03 + dy, 0.0275 + dy, 0.03, YELLOW)]
+    fp.world.release(a, np.array([0.295, dy, 0.03]), outline=np.mgrid[0.26:0.33:0.005, -0.03:0.0275:0.005].reshape(2, -1).T + (0, dy))
+    dets[:] = [Detection("s", (0, 0, 1, 1), 0.5, bench.pixels(0.26, 0.40, -0.03 + dy, 0.0275 + dy, 0.03))]
+    for _ in range(MISS_LIMIT + 2):
+        fp.step()
+    (t,) = fp.world.objects()
+    assert t.id == a and t.located.length == pytest.approx(0.135, abs=0.01)
+
+
+def test_yoloe_object_a_neighbours_mask_grows_over_stays_whoever_put_it_there():
+    """A tape the user put flush against the scissors, seen on its own once; then YOLOE hands out one mask over both:
+    the scissors never covered that spot, so the tape stays (a merge, not a fragment), arm or no arm."""
+    bench = Bench((*SCISSORS, YELLOW))
+    bench.rings = [(0.33, 0.06, *TAPE, BLACK)]
+    merge, layers = _both(bench)
+    fp = layers["yoloe"]
+    ids = set(fp.step())
+    merge[0] = True
+    for _ in range(MISS_LIMIT + 2):
+        fp.step()
+    assert {t.id for t in fp.world.objects()} == ids
