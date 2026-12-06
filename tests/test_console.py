@@ -236,6 +236,7 @@ class FakeASR:
         self.words, self.out, self.audio = words, __import__("queue").Queue(), 0
 
     def __call__(self, rate):
+        self.out, self.started = __import__("queue").Queue(), False  # a fresh session
         return self, "task"
 
     def __enter__(self):
@@ -249,7 +250,8 @@ class FakeASR:
 
     def send(self, data):
         if isinstance(data, bytes):
-            if not self.audio:
+            if not self.started:
+                self.started = True
                 self._say(False)
             self.audio += len(data)
         else:  # finish-task
@@ -310,3 +312,18 @@ def test_stop_word_halts_the_arm_while_the_button_is_held(monkeypatch):
     assert req(base + "/api/ptt/stop", {}) == {"ok": True, "text": "停停停"}
     assert [e["kind"] for e in console.events].count("estop") == 1 and console.inbox.empty()
     go.set()
+
+
+def test_a_press_never_released_ends_without_acting(monkeypatch):
+    fake_voice(monkeypatch, "把红色胶带拿给我")
+    monkeypatch.setattr(console_mod, "MAX_PTT_S", 0.3)
+    console, base = serve()
+    assert req(base + "/api/ptt/start", {})["ok"]  # ...and the tab closes
+    assert wait_for(lambda: any(e["kind"] == "ptt_expired" for e in console.events))
+    assert console.ptt is None and console.mic._p is None  # card released, ASR stream ended
+    assert not any(e["kind"] == "user" for e in console.events)  # nobody watching: not handed to the agent
+    monkeypatch.setattr(console_mod, "MAX_PTT_S", 30)
+    assert req(base + "/api/ptt/start", {})["ok"]  # the next press works
+    time.sleep(0.3)
+    r = req(base + "/api/ptt/stop", {})
+    assert r["ok"], r

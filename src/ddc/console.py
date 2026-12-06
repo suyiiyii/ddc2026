@@ -46,6 +46,7 @@ log = logging.getLogger(__name__)
 FRAME_PERIOD = 1 / float(os.environ.get("DDC_CONSOLE_FPS", "10"))  # preview refresh; set DDC_CONSOLE_FPS=0.3 on slow boards (a sim render costs ~1.1 s on the X5 CPU)
 IDLE_S = float(os.environ.get("DDC_CONSOLE_IDLE_S", "10"))  # stop previews / unsubscribe pausable (ROS) cameras after this long with no viewer and no utterance
 IDLE_FAST_S = float(os.environ.get("DDC_CONSOLE_IDLE_FAST_S", "5"))  # idle: fast layer at most this often (utterances still step it at once)
+MAX_PTT_S = 30.0  # a press longer than this lost its release (tab closed, network gone): end it, do not act on it
 BANNERS = {"sim": ("仿真 · MBA", "sim"), "ros-readonly": ("真机 · S100P · 只读", "real"), "real": ("真机 · S100P", "real live"), "ros": ("真机 · S100P · ROS 可动", "real live")}  # backend -> (text, css class)
 
 
@@ -231,8 +232,25 @@ class Console:
         with self._ptt_lock:
             if self.ptt is not None:
                 return "已经在听了"
-            self.ptt = voice.PushToTalk(self.mic, self._heard)
+            self.ptt = ptt = voice.PushToTalk(self.mic, self._heard)
+        timer = threading.Timer(MAX_PTT_S, self._expire, args=(ptt,))
+        timer.daemon = True
+        timer.start()
         return None
+
+    def _expire(self, ptt) -> None:
+        """A press never released (tab closed, network dropped, focus lost with the space bar down) would hold the
+        card and stream to the ASR for good: end it, and do not hand its words to the agent, nobody may be watching."""
+        with self._ptt_lock:
+            if self.ptt is not ptt:
+                return
+            self.ptt = None
+        try:
+            text = ptt.finish()
+        except Exception as e:  # noqa: BLE001
+            text = f"（识别失败：{e}）"
+        log.warning("push-to-talk held over %.0f s, ended without acting: %s", MAX_PTT_S, text)
+        self.emit("ptt_expired", text=text)
 
     def ptt_stop(self) -> dict:
         """Stop recording, recognise, and queue the sentence for the agent like typed text."""
@@ -435,6 +453,7 @@ function show(e){const t=new Date(e.t*1000).toLocaleTimeString();
  else if(e.kind==='tool')line(e.result&&e.result.ok?'okc':'bad','← '+e.name+' '+fmt(e.result));
  else if(e.kind==='reply')line('reply',t+' 机械臂：'+e.text+'（'+e.seconds+' s）');
  else if(e.kind==='summary')line('think',e.text);
+ else if(e.kind==='ptt_expired')line('bad',t+' 按住说话超过 30 秒没有松开，已自动结束，没有交给机械臂：'+e.text);
  else if(e.kind==='estop')line('bad',t+' 已急停');else if(e.kind==='resume')line('okc',t+' 已恢复');else if(e.kind==='resume_failed')line('bad',t+' 恢复失败，仍在急停');}
 async function poll(){try{const ev=await (await fetch(q('/api/events?after='+after),{headers:H})).json();
  if(Array.isArray(ev))for(const e of ev){show(e);after=e.seq}
@@ -454,14 +473,18 @@ for(const n of ['overhead','wrist'])document.getElementById(n).src=q('/api/strea
 document.getElementById('f').onsubmit=async ev=>{ev.preventDefault();const i=document.getElementById('t');const text=i.value.trim();if(!text)return;
  const r=await (await fetch(q('/api/say'),{method:'POST',headers:H,body:JSON.stringify({text})})).json();if(r.ok)i.value='';else line('bad',r.error)};
 const ptt=document.getElementById('ptt'),heard=document.getElementById('heard');let pttP=null;
+function pttReset(){ptt.classList.remove('on');ptt.textContent='按住说话'}
 async function pttStart(){if(pttP)return;ptt.classList.add('on');ptt.textContent='松开发送';heard.textContent='正在听…';
- pttP=fetch(q('/api/ptt/start'),{method:'POST',headers:H}).then(r=>r.json()).catch(()=>({ok:false,error:'连接断开'}))}
-async function pttStop(){if(!pttP)return;const p=pttP;ptt.classList.remove('on');ptt.textContent='按住说话';
- const s=await p;pttP=null;if(!s.ok){heard.textContent=s.error;return}heard.textContent='识别中…';
+ const p=pttP=fetch(q('/api/ptt/start'),{method:'POST',headers:H}).then(r=>r.json()).catch(()=>({ok:false,error:'连接断开'}))
+  .then(s=>{if(!s.ok){heard.textContent=s.error;pttReset();if(pttP===p)pttP=null}return s})}  // a failed start frees the button at once
+async function pttStop(){if(!pttP)return;const p=pttP;pttReset();
+ const s=await p;pttP=null;if(!s.ok)return;heard.textContent='识别中…';
  try{const r=await (await fetch(q('/api/ptt/stop'),{method:'POST',headers:H})).json();heard.textContent=r.text?'听到：'+r.text:'';if(!r.ok)line('bad',r.error)}
  catch(e){heard.textContent='连接断开'}}
 ptt.onpointerdown=e=>{e.preventDefault();ptt.setPointerCapture(e.pointerId);pttStart()};
-ptt.onpointerup=ptt.onpointercancel=pttStop;ptt.oncontextmenu=e=>e.preventDefault();
+ptt.onpointerup=ptt.onpointercancel=pttStop;
+addEventListener('blur',pttStop);document.addEventListener('visibilitychange',()=>{if(document.hidden)pttStop()});  // no keyup / pointerup will come
+addEventListener('pagehide',()=>{if(pttP)navigator.sendBeacon(q('/api/ptt/stop'))});ptt.oncontextmenu=e=>e.preventDefault();
 const typing=()=>document.activeElement&&document.activeElement.tagName==='INPUT'&&document.activeElement.type==='text';
 addEventListener('keydown',e=>{if(e.code==='Space'&&!typing()){e.preventDefault();if(!e.repeat)pttStart()}});
 addEventListener('keyup',e=>{if(e.code==='Space'&&!typing()){e.preventDefault();pttStop()}});
