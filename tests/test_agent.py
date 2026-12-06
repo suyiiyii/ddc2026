@@ -988,3 +988,28 @@ def test_history_is_a_bounded_timeline_per_object(make_agent):
     assert len(w.events) == EVENTS_KEPT and w.events[-1]["version"] == w.version
     latest = agent.run_tool("history", {})["events"]
     assert len(latest) == 30 and all(e["kind"] == "changed" for e in latest)
+
+
+@pytest.fixture
+def wide_reach_env(monkeypatch):  # before make_agent, whose Skills reads the environment when built
+    monkeypatch.setenv("DDC_REACH_M", "0.50")
+    monkeypatch.setenv("DDC_USER_ZONE_X", "0.43")
+
+
+def test_user_zone_x_env_moves_the_zone(wide_reach_env, world, make_agent):
+    agent = make_agent(Script())
+    np.testing.assert_allclose(agent._grid((0, 0), user=True)[0], 0.43)
+    assert agent.run_tool("pick", {"target": "红色方块"})["ok"]
+    assert agent.run_tool("place", {"where": "user"})["ok"]
+    world.settle(0.3)
+    assert world.object_pose("red_block")[0, 3] >= 0.40  # default zone x 0.365: it lands at 0.36
+
+
+def test_user_zone_x_default_and_range(make_agent, monkeypatch):
+    from ddc.skills import Workspace
+
+    np.testing.assert_allclose(make_agent(Script())._grid((0, 0), user=True)[0], 0.365)
+    for bad in ("0.28", "0.43"):  # below the grid centre; past the default reach 0.42
+        monkeypatch.setenv("DDC_USER_ZONE_X", bad)
+        with pytest.raises(ValueError):
+            Workspace()

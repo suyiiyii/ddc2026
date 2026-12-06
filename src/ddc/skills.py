@@ -71,6 +71,12 @@ class Workspace:
     min_z: float = 0.01  # never drive the TCP into the table
     transit_z: float = field(default_factory=lambda: env_m("DDC_TRANSIT_Z", 0.14, 0.06, 0.25))  # travel height between targets
     hover_clearance: float = 0.05  # pointing height above an object's top face
+    # User-zone centre x ("拿给我" / "我的X"), along the image-down axis; DDC_USER_ZONE_X. Lower bound is agent.GRID_CENTRE_X_M.
+    user_zone_x: float = field(default_factory=lambda: env_m("DDC_USER_ZONE_X", 0.365, 0.285))
+
+    def __post_init__(self):
+        if self.user_zone_x > self.r_max and "DDC_USER_ZONE_X" in os.environ:  # default 0.365 may exceed a short reach
+            raise ValueError(f"DDC_USER_ZONE_X must be at most the reach {self.r_max} m, got {self.user_zone_x}")
 
     def contains_xy(self, p) -> bool:
         r = float(np.hypot(p[0], p[1]))

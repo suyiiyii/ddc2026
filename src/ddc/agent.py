@@ -200,7 +200,7 @@ GRID = {"左上": (-1, -1), "上": (0, -1), "右上": (1, -1), "左": (-1, 0), "
 # 主人 2026-12-05：「放到桌子上，靠近人的地方，比如说"放到我的右上角"」— "我的X" is X within the
 # user zone, a strip along the image bottom edge; plain X is X on the whole-table grid.
 GRID_CENTRE_X_M = 0.285  # table grid centre: (r_min 0.15 + r_max 0.42) / 2, pinned so a longer reach (DDC_REACH_M) keeps "near me" put
-USER_ZONE_M = 0.08  # user-zone centre: this far image-down of the table grid centre
+# user-zone centre: Workspace.user_zone_x (DDC_USER_ZONE_X, default 0.365 = grid centre + 0.08 image-down)
 USER_ROW_M = 0.035  # row pitch inside the (shallow) user zone; columns keep GRID_STEP_M
 # 抓前近景复检: fingertips this high over the object's top put it mid-image ~19 cm under the wrist camera (its axis
 # crosses the tool axis ~12 cm past the fingertips); lower ones are fallbacks, as for inspect().
@@ -1137,7 +1137,7 @@ class Agent:
         """Centre of a 3x3 grid cell over the whole table, or over the user zone (``user``), laid out
         along the overhead image's right/down directions."""
         right, down = self._user_axes()
-        centre = np.array([GRID_CENTRE_X_M, 0.0]) + (USER_ZONE_M * down if user else 0)
+        centre = np.array([GRID_CENTRE_X_M, 0.0]) + ((self.skills.ws.user_zone_x - GRID_CENTRE_X_M) / down[0] * down if user else 0)
         return centre + GRID_STEP_M * cell[0] * right + (USER_ROW_M if user else GRID_STEP_M) * cell[1] * down
 
     def _user_axes(self) -> tuple[np.ndarray, np.ndarray]:
