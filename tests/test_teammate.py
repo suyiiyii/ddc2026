@@ -5,6 +5,7 @@ import os
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -191,3 +192,72 @@ def test_agent_runs_the_flow_and_looks_again(make_agent, fake, tmp_path):
         assert not r["ok"] and "退出码 3" in r["error"]
     finally:
         del agent.skills.arm.lend
+
+
+def test_lend_pauses_our_perception_and_resumes_it_after(make_agent, fake, tmp_path):
+    """Board 12-06: the teammate's flow failed at its close-up move (max joint error 13.5 deg) with the CPU saturated.
+    While the arm is lent: the background jobs are done, the cameras unsubscribed, the fast layer starts nothing; all
+    back after, also when lend raises, then one fresh look."""
+
+
+    agent = make_agent(Script())
+    log: list[str] = []
+
+    class Pausable(SimpleNamespace):
+        def pause(self):
+            log.append(f"pause {self.name}")
+
+        def resume(self):
+            log.append(f"resume {self.name}")
+
+    cams = Pausable(name="overhead"), Pausable(name="wrist")
+    saved = agent.skills.overhead, agent.skills.wrist, agent.fast
+    agent.skills.overhead, agent.skills.wrist = cams
+    agent.fast = Pausable(name="fast", refreshing=False)
+    done = threading.Event()
+    agent._heights_job = threading.Thread(target=lambda: (time.sleep(0.2), done.set()))
+    agent._heights_job.start()
+    looked = []
+    agent._perceive = lambda why, **k: looked.append(why)
+
+    def lend(cmd, timeout, on_line=None):
+        assert done.is_set()  # the height-map job finished first
+        assert log == ["pause overhead", "pause wrist", "pause fast"]
+        log.append("lent")
+        if fail:
+            raise RuntimeError("boom")
+        return 0
+
+    agent.skills.arm.lend = lend
+    try:
+        fail = False
+        agent.run_tool("pick_into_box", {"object": "笔", "box": "盒子"})
+        assert log[4:] == ["resume overhead", "resume wrist", "resume fast"]
+        assert looked == ["pick_into_box"]  # one fresh look, after
+        log.clear()
+        fail = True
+        with pytest.raises(RuntimeError):
+            agent._lend("pick_into_box", ["x"], teammate.pick_result, "笔", "盒子")
+        assert log[4:] == ["resume overhead", "resume wrist", "resume fast"]
+    finally:
+        del agent.skills.arm.lend
+        agent.skills.overhead, agent.skills.wrist, agent.fast = saved
+
+
+def test_catalog_paused_starts_no_call_and_drops_one_in_flight(monkeypatch):
+    """Lent arm: refresh() starts nothing; a call whose frame was taken before the pause is dropped after the model
+    answers (no YOLOE / merge, its bench is stale) and asks for one more."""
+    from ddc import catalog
+
+    fl = catalog.CatalogFastPerception.__new__(catalog.CatalogFastPerception)
+    fl._job, fl._again, fl.paused, fl._paused_at, fl.calls, fl.done = None, False, False, -1e18, 0, threading.Condition()
+    fl.pause()
+    fl.refresh(None, None)
+    assert fl._job is None and fl._again
+    fl.resume()
+    fl._again = False
+    monkeypatch.setattr(catalog, "find", lambda *a: ([], None))
+    fl.vlm, fl.entries = None, []
+    fl.instances_of = lambda *a: pytest.fail("merged a call from before the lend")
+    fl._run(SimpleNamespace(rgb=None), None, fl._paused_at - 1)
+    assert fl._again and fl.calls == 1

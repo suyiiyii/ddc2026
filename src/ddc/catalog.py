@@ -283,6 +283,8 @@ class CatalogFastPerception(GeometryFastPerception):
         self.miss_limit = MISSES
         self._seen: tuple | None = None  # (frame, T_base_cam) of the call being merged
         self._dropped: set[str] = set()  # entries that call reported but whose box was dropped on the way
+        self.paused = False  # the arm is lent (Agent._quiet): no call starts, one in flight is dropped
+        self._paused_at = -np.inf  # time.time() of the last pause: a frame taken before it shows the bench before the lend
 
     @property
     def refreshing(self) -> bool:
@@ -302,9 +304,15 @@ class CatalogFastPerception(GeometryFastPerception):
         self.seconds = self._last - t0
         return self.ids if self.ids is not None else []
 
+    def pause(self) -> None:
+        self.paused, self._paused_at = True, time.time()
+
+    def resume(self) -> None:
+        self.paused = False
+
     def refresh(self, frame, T) -> None:
-        """A catalog call on ``frame`` in the background; one in flight already: one more on the next step."""
-        if self.refreshing:
+        """A catalog call on ``frame`` in the background; one in flight already (or paused): one more on the next step."""
+        if self.refreshing or self.paused:
             self._again = True
             return
         self._again, self._refresh_at, self._view = False, time.monotonic(), np.array(T, float)
@@ -352,6 +360,9 @@ class CatalogFastPerception(GeometryFastPerception):
         try:
             found, _ = find(self.vlm, frame.rgb, self.entries)
             self.vlm_seconds = time.monotonic() - t0
+            if self._paused_at >= taken:  # lent since this frame: no YOLOE / merge CPU now, and its bench is stale
+                self._again = True
+                return
             segs, cells, ents = self.instances_of(frame, T, found)
             n_found, n_kept = Counter(k for k, _ in found), Counter(e.id for e in ents)
             with self._mx:

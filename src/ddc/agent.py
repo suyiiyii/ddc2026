@@ -16,6 +16,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -1411,7 +1412,8 @@ class Agent:
         if frame is not None and box.frame_seq == self.world.frame_seq and getattr(frame, "depth_m", None) is not None:
             table = planning.mask_points(box_mask(frame.depth_m.shape, box.bbox), frame, self._frame_T(), table=True)
         res = planning.plan_into(self._points(box), grip_z, st["tcp_pose"][5], shape, shape_yaw, width,
-                                 self._others(box.id), self.skills.feas, j6=st["joints"][5], table=table)
+                                 self._others(box.id), self.skills.feas, j6=st["joints"][5], table=table,
+                                 container=bool(box.attributes.get("container")))
         geom = res.detail.get("_geom") if isinstance(res, planning.Failure) else None
         self.runlog.event("into_plan", box=box.id, ok=not isinstance(res, planning.Failure), reason=getattr(res, "reason", None),
                           box_points="this frame" if table is not None else "older look", **(geom or {}))
@@ -1598,7 +1600,8 @@ class Agent:
             log.info("%s| %s", name, text)  # run.log
             tail[:] = (tail + [text])[-15:]
 
-        code = arm.lend(cmd, teammate.TIMEOUT_S, on_line=line)
+        with self._quiet():
+            code = arm.lend(cmd, teammate.TIMEOUT_S, on_line=line)
         dt = round(time.monotonic() - t0, 1)
         self.runlog.event("lend", name=name, cmd=cmd, code=code, seconds=dt, tail=tail)
         if arm.halted:
@@ -1615,6 +1618,28 @@ class Agent:
         if hasattr(self.fast, "refresh") and not self.fast.refreshing and self.world.frame is not None:
             self.fast.refresh(self.world.frame, self.world.frame_T)
         return result
+
+    @contextmanager
+    def _quiet(self):
+        """Our perception paused while the arm is lent: the teammate's flow failed on the board 12-06 (max joint error
+        13.5 deg) when its CPU was saturated, /feedback lagged > 0.3 s and the trajectory plugin stopped forwarding.
+        The background jobs finish first; the cameras' subscriptions (30 fps colour + depth each) are dropped, the fast
+        layer starts no call and drops one in flight (``pause``). The console's loop (frame grabs, MJPEG encoding, idle
+        fast steps) runs on the thread that is in this tool, so it does nothing meanwhile. All back in ``finally``; the
+        caller looks again after."""
+        self._join("_heights_job")
+        self._join("_note_job")
+        quiet = [x for x in {id(x): x for x in (self.skills.overhead, self.skills.wrist, self.fast)}.values() if hasattr(x, "pause")]
+        try:
+            for x in quiet:
+                x.pause()
+            yield
+        finally:
+            for x in quiet:
+                try:
+                    x.resume()
+                except Exception:  # one camera failing to resubscribe must not keep the rest paused
+                    log.exception("resume after lend failed: %r", x)
 
     def _t_recall(self, question: str, keywords: list[str] | None = None) -> dict:
         out: dict = {"ok": True, "robot_log": [e.describe() for e in self.log[-20:]], "slots": self._slots()}

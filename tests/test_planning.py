@@ -6,7 +6,7 @@ import pytest
 from ddc import poses, robot
 from ddc.feasibility import Approach, Feasibility, Infeasible, wrap
 from ddc.perception import ColorDetector
-from ddc.planning import REGRASP_MARGIN, Failure, GraspCandidate, plan_grasp, plan_place
+from ddc.planning import REGRASP_MARGIN, Failure, GraspCandidate, plan_grasp, plan_into, plan_place
 from ddc.skills import Skills, Workspace, grasp_heights
 
 
@@ -373,6 +373,65 @@ def test_into_refusals(feas):
     box = open_box_cloud(inner=(0.09, 0.15))
     posts = np.array([(0.30 + sx * 0.042, y, 0.13) for sx in (-1, 1) for y in np.arange(-0.06, 0.061, 0.003)])
     assert into(np.vstack([box, posts]), feas, j6=None).reason == "fingers_hit_rim"
+
+
+def test_catalog_container_is_never_closed(feas):
+    """Owner 12-06 「你能不能定义一下，盒子不可能是盖着的」: the white box (2.3 cm rim, 9.5 x 12.2 cm, run 20261206-205911
+    u002) seen slanted read 不是开着口的容器（顶上是平的）: its far inner walls and the depth's smear put over half the
+    inner points near rim height, and rim-height points 1.9 cm in made the walls that thick. A catalog container skips the
+    lid test, its own points in the wall band are walls, not contents; a wall's top is capped at 1 cm; a 3.9 x 6.0 cm
+    object goes in."""
+    from ddc.planning import WALL_T_MAX_M
+
+    box = open_box_cloud(inner=(0.085, 0.112), depth=0.023, floor=0.003)
+    xy = box[:, :2] - (0.30, 0.0)
+    # The inner walls and the depth's smear on white plastic: the floor within 2 cm of the walls reads 1.6-2.2 cm high.
+    near = np.minimum(0.0425 - np.abs(xy[:, 0]), 0.056 - np.abs(xy[:, 1]))
+    smear = (box[:, 2] < 0.01) & (near < 0.02)
+    box[smear, 2] = 0.022 - 0.006 * near[smear] / 0.02
+    held = np.mgrid[-0.0195:0.0196:0.004, -0.03:0.0301:0.004].reshape(2, -1).T
+    assert isinstance(into(box, feas, shape=held, grip_z=0.02), Failure)  # not known to be a box: refused (the real frame: not_open, below)
+    res = plan_into(box, 0.02, 0.0, held, 0.0, 0.04, {}, feas, j6=0.0, container=True)
+    assert not isinstance(res, Failure), res
+    # The real checks stay: too small, full.
+    assert plan_into(open_box_cloud(inner=(0.045, 0.045), depth=0.023), 0.02, 0.0, held, 0.0, 0.04, {}, feas, j6=0.0,
+                     container=True).reason == "opening_small"
+    inside = np.column_stack([BLOCK * 1.6 + (0.30, 0.0), np.full(len(BLOCK), 0.02)])
+    assert plan_into(open_box_cloud(depth=0.023), 0.02, 0.0, held, 0.0, 0.04, {"X": inside}, feas, j6=0.0,
+                     container=True).reason == "container_full"
+    assert WALL_T_MAX_M <= 0.01
+
+
+def test_into_real_wrist_frame_of_the_empty_white_box(feas):
+    """Real wrist frame 12-06 20:30 (tests/data/real-wrist-look-1206): the empty white box, ~3 cm over the table, read
+    not_open (rim 2.0, walls 1.5 cm) and, past that, 盒口太小 (room 2.9 cm). As a catalog container: it goes in."""
+    import json
+    from pathlib import Path
+
+    import cv2
+
+    from ddc.interfaces import CameraIntrinsics, RGBDFrame
+    from ddc.planning import mask_points
+
+    d = Path(__file__).parent / "data" / "real-wrist-look-1206"
+    meta = json.loads((d / "meta.json").read_text())
+    k = meta["K"]
+    rgb = cv2.imread(str(d / "rgb.jpg"))
+    depth = cv2.imread(str(d / "depth.png"), cv2.IMREAD_UNCHANGED).astype(np.float32) / 1000
+    frame = RGBDFrame(rgb[..., ::-1].copy(), depth, CameraIntrinsics(int(k[0]), int(k[1]), *k[2:]), 0.0)
+    T = np.array(meta["T_base_flange"]) @ np.array(meta["T_flange_wrist"])
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_BGR2HSV)
+    _, lab, st, _ = cv2.connectedComponentsWithStats(((hsv[..., 1] < 50) & (hsv[..., 2] > 150)).astype(np.uint8))
+    mask = lab == 1 + np.argmax(st[1:, 4])  # the box: the biggest white blob
+    pts, table = mask_points(mask, frame, T), mask_points(mask, frame, T, table=True)
+    held = np.mgrid[-0.0195:0.0196:0.004, -0.03:0.0301:0.004].reshape(2, -1).T
+
+    def plan(**kw):
+        return plan_into(pts, 0.02, 0.0, held, 0.0, 0.04, {}, feas, j6=0.0, table=table, **kw)
+
+    assert plan().reason == "not_open"
+    res = plan(container=True)
+    assert not isinstance(res, Failure), res
 
 
 def test_reach_env_parsed_and_validated(monkeypatch):

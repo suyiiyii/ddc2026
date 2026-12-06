@@ -461,14 +461,15 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
 INTO_RIM_M = 0.01  # the opening lies at least this far under the rim; a top no lower than that is closed
 INTO_DROP_M = 0.015  # into a container: let go with the held object's bottom this far over the rim
 WALL_BAND_M = 0.025  # a container's walls: its points within this of its outline
+WALL_T_MAX_M = 0.01  # a wall's top is never thicker: rim-height points deeper in are contents or the depth's smear
 WALL_MIN_M = 0.01  # every side of the outline must rise this far over the table: a box, not a board
 WALL_SECTORS = 8  # sides checked around the outline
 CONTENT_M = 0.01  # inside the opening, anything this far over the floor is in the way
 
 
 def plan_into(box: np.ndarray, grip_z: float, yaw: float, shape: np.ndarray, shape_yaw: float, width: float,
-              others: dict[str, np.ndarray], feas: Feasibility, j6: float | None = None, table: np.ndarray | None = None
-              ) -> tuple[np.ndarray, Approach, float] | Failure:
+              others: dict[str, np.ndarray], feas: Feasibility, j6: float | None = None, table: np.ndarray | None = None,
+              container: bool = False) -> tuple[np.ndarray, Approach, float] | Failure:
     """(grip point where L1 lets go, its checked approach, the release top z L1 takes) for putting the held object into
     the open container whose points are ``box``.
 
@@ -488,7 +489,10 @@ def plan_into(box: np.ndarray, grip_z: float, yaw: float, shape: np.ndarray, sha
     fingertips, its bottom ``INTO_DROP_M`` over the rim; carried at transit height it must already clear the rim.
     ``grip_z``: the fingers' height over the object's bottom (as gripped on the table); the rest as ``plan_place``.
     Refuses with not_open / opening_unseen / opening_small / container_full / box_too_high / fingers_hit_rim /
-    out_of_reach; each with ``_geom`` (sizes, rim, wall, floor) for the run log."""
+    out_of_reach; each with ``_geom`` (sizes, rim, wall, floor) for the run log.
+    ``container``: a catalog container (白盒子): never closed (owner 12-06 「盒子不可能是盖着的」), so no lid test; seen
+    from the side its inner walls and the depth's smear on white plastic read near rim height (real wrist frame 12-06:
+    over half its inner points), they are floor / contents, and its own points in the wall band are walls, not contents."""
     if len(box) < 10:
         return Failure("not_open", {"why": "看到的点太少"})
     try:
@@ -510,12 +514,13 @@ def plan_into(box: np.ndarray, grip_z: float, yaw: float, shape: np.ndarray, sha
         return Failure("not_open", {"why": "四周没有一圈围边"})
     rim = float(np.percentile(rims, 25))  # a lid or a leaning thing raises a few sides, not this
     tops = (dep < WALL_BAND_M) & (np.abs(box[:, 2] - rim) < 0.005)
-    wall_t = max(float(np.percentile(dep[tops], 90)), 0.003) if tops.any() else WALL_BAND_M
+    # Capped: on a slanted view rim-height points reach 1.5-1.9 cm in (12-06), eating the opening (false 盒口太小).
+    wall_t = min(max(float(np.percentile(dep[tops], 90)), 0.003), WALL_T_MAX_M) if tops.any() else WALL_BAND_M
     inner = box[dep > wall_t + 0.003]  # past the walls' inner faces
     geom = {"points": len(box), "extent_xy_cm": [round(float(v) * 100, 1) for v in np.ptp(box[:, :2], 0)],
             "rim_cm": round(rim * 100, 1), "wall_t_cm": round(wall_t * 100, 1), "tops": int(tops.sum()), "inner": len(inner),
             "held_cm": [round(float(v) * 100, 1) for v in np.ptp(shape, 0)] if len(shape) else [0.0, 0.0]}
-    if len(inner) >= 10 and (inner[:, 2] >= rim - INTO_RIM_M).mean() > 0.5:
+    if not container and len(inner) >= 10 and (inner[:, 2] >= rim - INTO_RIM_M).mean() > 0.5:
         return Failure("not_open", {"why": "顶上是平的，像是盖着", "_geom": geom})
     seen_floor = None if table is None else int((depth(table[:, :2]) > wall_t + 0.003).sum()) if len(table) else 0
     # No depth inside it at all: never assume the table shows through. No frame to check (``table`` None: an older
@@ -526,7 +531,10 @@ def plan_into(box: np.ndarray, grip_z: float, yaw: float, shape: np.ndarray, sha
     floor = float(np.percentile(floor_pts, 10)) if len(floor_pts) else 0.0  # only its thin floor seen: the table level
     geom.update(floor_cm=round(floor * 100, 1), floor_seen=seen_floor)
     O = np.concatenate(list(others.values())) if others else np.zeros((0, 3))
-    in_way = np.vstack([inner[inner[:, 2] > floor + CONTENT_M], box[box[:, 2] > rim + INTO_RIM_M],
+    # A catalog container's own points in the wall band are its slanted inner walls, not contents (what lies in it is
+    # in ``others`` or further in).
+    own = inner[(inner[:, 2] > floor + CONTENT_M) & ~(container & (depth(inner[:, :2]) < WALL_BAND_M))]
+    in_way = np.vstack([own, box[box[:, 2] > rim + INTO_RIM_M],
                         O[depth(O[:, :2]) > 0] if len(O) else O])
     c = shape.mean(0) if len(shape) else np.zeros(2)
     turns = [wrap(yaw)] + ([wrap(yaw + d) for d in CARRY_TURNS] if j6 is not None else [])
