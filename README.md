@@ -1,72 +1,198 @@
-# ddc2026
+# 有求臂应 · 会听会动手的工作台机械臂
 
-DDC 2026 地瓜机器人黑客松：工作台机械臂助手（PiPER-X + Gemini 335/305 + RDK S100P 主控，RDK X5 第二块）。
+DDC 2026 地瓜机器人黑客松作品（队伍：有求臂应）。
 
-- 计划与任务清单：[docs/plan.md](docs/plan.md)
-- 抽屉零件箱：[配置、仿真验收与真机闸门](docs/drawers.md)
-- 厂商 SDK 离线包：`vendor/`（不进 git，见 `vendor/README.md`）
+一个**长了真手的语音 Agent**。它一直在工作台边旁听大家说话（alldayrec 录音转写 + 记忆），叫到它时，它从刚才的对话里推断大家接下来要做什么、要用到桌上哪些东西，再用 PiPER-X 机械臂把东西拿过来。
 
-## 控制台（M1）
+> A：明天初赛前得把这块扩展板焊好
+> B：嗯，排针还没焊，焊完再把多出来的脚剪掉
+> A：我去拿烙铁，桌上的东西先准备一下
+> B：**小B，帮我们准备一下**
+>
+> 机械臂：「要焊排针，我把焊锡丝和斜口钳拿过来。」然后去拿。
 
-浏览器里看俯拍 / 腕部画面、Agent 每一步（想法 → 调用的技能 → 结果），输入指令，急停 / 恢复。只用标准库。
+没有人对它说「拿焊锡丝」，物品是它从对话里推出来的。做到一半有人改主意（「等等，先理线，把胶带和剪刀拿过来」），它做完当前这一步就按新意思继续。
 
-```bash
-# 板子上（X5 仿真）：先 set -a; . ~/ddc.env; set +a; source scripts/env.sh
-python3 -m ddc.console --backend sim                                  # 只本机：http://127.0.0.1:8080/（--perception world）
-python3 -m ddc.console --backend sim --perception vlm                 # 旧路径对照：每次 look 整图问视觉大模型
-DDC_CONSOLE_TOKEN_SIM=... python3 -m ddc.console --host 0.0.0.0       # 局域网：http://<板子IP>:8080/?token=...
-# S100P 只读真机（腕部相机 + 机械臂状态，只订阅 ROS 话题、不发布）：
-DDC_CONSOLE_TOKEN_REAL=... python3 -m ddc.console --backend ros-readonly --perception hybrid --host 0.0.0.0 --port 8090
+## 架构
+
+```
+ 麦克风（USB 免提）──► 语音识别（百炼流式 ASR）──► 旁听缓冲 / 唤醒词「小B」
+                                                        │
+ alldayrec 对话记忆（recall：最近 30 分钟 + 关键词搜以前几天）──┤
+                                                        ▼
+                Agent（OpenAI Agents SDK 引擎，或原生工具调用循环；OpenAI 兼容大模型）
+                  工具：look / view / pick / place / point / inspect / recall / history …
+                                                        │
+        世界模型 WorldModel（桌上有什么、各在哪、多大、手里拿着什么；唯一真源）
+          ├ 语义：预定义物品清单 + 视觉大模型找框（DDC_FAST=catalog）或 YOLOE 分割 + 后台命名
+          └ 几何：深度高度图做占用、避障、变化检测（occupancy）
+                                                        │
+        规划层 planning：从哪夹、放到哪能放下（含放下间距、手指扫过区）；IK / 可达性检查
+                                                        │
+        技能层 Skills（只依赖 ddc.interfaces，仿真和真机同一份代码）
+                                                        │
+        后端：RosArm（真机，经 agx_arm_ros 驱动，带安全区 / 限速 / 跟踪误差 / 接管）
+              或 MuJoCo 仿真（SimArm + 仿真 RGB-D 相机）
+                                                        │
+                       语音合成（百炼流式 TTS）──► 喇叭
 ```
 
-页面顶部横幅和标签页标题按 `--backend` 标明在操作哪套：仿真「仿真 · MBA」（蓝）、只读真机「真机 · S100P · 只读」（红）、真机「真机 · S100P」（红色条纹，更醒目）。仿真和真机的 token 分开（`DDC_CONSOLE_TOKEN_SIM` / `DDC_CONSOLE_TOKEN_REAL`），仿真链接打不开真机；两个都没设时暂时回退旧的 `DDC_CONSOLE_TOKEN` 并打一行警告，ddc-ops 的 `secrets.env` 加上新 key 后删掉这个回退。真机 ROS 相机只在有网页开着视频流或正在处理一句话时订阅，空闲 `DDC_CONSOLE_IDLE_S`（默认 10）秒后退订省 CPU（`/api/state` 的 `cameras_paused` 可看）。空闲时（没人说话）预览只在有网页开着视频流时渲染，打开页面立即刷新；快层（YOLOE + 世界模型更新）降到每 `DDC_CONSOLE_IDLE_FAST_S`（默认 5）秒一次，说话和动作时照旧立即更新。
+| 层 | 代码 | 说明 |
+|---|---|---|
+| 语音 | `src/ddc/voice.py`、`src/ddc/console.py` | 旁听模式下一直收音，叫到「小B」（ASR 常写成 小臂 / 小毕 / 小度…，表在 `voice.WAKE_WORDS`）才开一轮，带上这段时间的对话；含「停」立即急停 |
+| 记忆 | `src/ddc/memory.py` | 接 alldayrec（`ALLDAYREC_URL`），给 Agent 的 `recall` 工具用；不设就不接 |
+| Agent | `src/ddc/agent.py`、`src/ddc/sdk_engine.py` | `DDC_AGENT_ENGINE=sdk` 用 OpenAI Agents SDK（流式开口、中途插话）；`native`（默认）是自写的工具调用循环。回复按「当面说话」写，坐标和编号只显示不念 |
+| 感知 | `src/ddc/world.py`、`catalog.py`、`occupancy.py`、`yoloe.py`、`geomperception.py` | 世界模型由感知持续更新，只描述现在、不做预测。清单模式下语义只回答「清单里的东西各在哪」，几何高度图只管占用和变化；抓前腕部相机凑近复检 |
+| 规划 | `src/ddc/planning.py`、`feasibility.py`、`kinematics.py` | 规划器的经验规则是建议：不满足时返回风险，模型可以带理由越过；IK 无解、关节限位和硬件安全层不能越过 |
+| 技能 / 接口 | `src/ddc/skills.py`、`interfaces.py`、`manipulator.py` | L1 接口 `grasp` / `release_at` / `move_to` / `stop` / `state` |
+| 后端 | `src/ddc/ros_backend.py`、`src/ddc/real/`、`src/ddc/sim/` | `--backend sim | real | ros-readonly | ros`；真机安全区和接管流程见 [docs/real-arm.md](docs/real-arm.md) |
+| 控制台 | `src/ddc/console.py` | 浏览器看相机画面、Agent 每一步、字幕，文字 / 语音输入，急停 / 恢复；只用标准库 |
+| 运行日志 | `src/ddc/runlog.py`、`trace.py` | 每次启动写 `runs/<时间>/`，可逐句回放 |
 
-Agent 工具：`look`（编号 A、B、C… 跨轮不变）、`pick`（认不准先 `inspect` 或问人）、`place(where)`（`user` 放到桌上靠近人的一侧、九宫格方位按俯拍画面、`back`、`slot_N`、`next_to:编号`、`x,y`）、`point`、`inspect`、`go_home`、`recall`。L1 接口 v2（`grasp` / `release_at` / `move_to` / `stop` / `state`）见 `src/ddc/manipulator.py`；仿真里由 `Skills` 实现，真机（M2）改为调用队友的 ROS 2 技能。
+**仿真只模拟硬件**：应用代码只拿真机也给得出的东西（彩色 + 对齐深度 + 内参、机械臂状态、夹爪反馈）。仿真相机按现场机位放，深度加了真机那样的噪声和空洞，外参在仿真里也走手眼标定。MuJoCo 的分割和物体真值只给测试和评测用，`tests/test_sim_boundary.py` 守住这条线。
 
-## 世界模型（World Model）
+## 硬件
 
-世界模型是机器人对当前工作台的共享状态：有哪些物体、各在哪、多大、叫什么、手里拿着什么。它由感知持续更新，是识别、Agent、控制台、日志共用的唯一真源，**只描述现在，不做预测**（状态估计意义上的世界模型，不是 Cosmos 那种预测型）。代码：`src/ddc/world.py` 的 `WorldModel`。
+| 设备 | 用途 |
+|---|---|
+| RDK S100P | 主控：跑 Agent、控制台、感知、ROS 2 驱动和 alldayrec 记忆服务 |
+| 松灵 PiPER-X 六轴臂 + 两指夹爪 | 执行；经队友的 ROS 2 栈（`agx_arm_ros`）驱动，CAN 直连路径（`--backend real`，pyAgxArm）也保留 |
+| Orbbec Gemini 305（腕部） | 主要的全局视角（每句话开头到示教的扫描位看一眼）和抓前近景复检 |
+| Orbbec Gemini 335（俯拍） | 固定全局视角；需要 `calib/handeye.json` 里有 `T_base_overhead` 才接入，现场没做自动外参 |
+| USB 免提（杰理方案） | 收音和播放；播放时固件会压麦，结尾补一段静音避免卡死 |
+| RDK X5 | 备用板，跑过仿真和测试 |
 
-- **物体**：一条带稳定编号（A、B…）的记录（`Track`）：位置、尺寸、名字、类别、属性、名字置信度、最后看到的时间和来源帧。
-- **快层**（`YoloeFastPerception`）：分割 + 跟踪，只出几何。真机和仿真是同一个类、同一个模型：YOLOE-11s-seg-pf（无提示词版），板子上跑 S100P BPU 的 `.hbm`，仿真在笔记本上跑导出的 ONNX（onnxruntime，Mac 上走 CoreML，一帧约 50 ms），只用掩码、不用它的名字；去掉背景、重复掩码、桌面范围外的和机械臂自身（按机械臂报告的位姿）。按 3D 位置（远距离移动再看外观）关联已有物体；新出现、被别人挪远的物体标为待命名；被机械臂挡住的不算消失。
-- **慢层**（`Namer`）：后台把待命名物体的特写拼成一张带编号的图，调一次 qwen4-max（`DDC_NAMER_MODEL` 可换），写回名字。
-- **版本**：世界模型每变一次加 1。
+**BPU 上跑什么**：
 
-**仿真只模拟硬件**：应用代码只拿真机也给得出的东西——相机帧（彩色 + 对齐深度 + 内参）、机械臂状态、夹爪反馈。仿真相机按现场全览 335 的机位放（离桌 33.9 cm、光轴偏竖直 47.1°，从人这一侧斜看机械臂；`DDC_SIM_OVERHEAD="x,高度,倾角"` 可调，x=0.59 m 是按照片估的），深度加了真机那样的噪声和空洞（有效率约 86% / 腕部 91%）；俯拍外参在仿真里也走和真机一样的手眼标定（夹爪拿标定板，`sim.world.calibrated_overhead`）。MuJoCo 分割渲染、物体真实位姿、相机真值位姿只给测试和评测（`scripts/eval_perception.py`），`tests/test_sim_boundary.py` 守住这条线。
+- YOLOE-11s-seg-pf（无提示词版，S100P 预装的 `.hbm`）：快层的分割和抓前近景复检（`src/ddc/yoloe.py`，板上用 `hbm_runtime`，仿真用同一模型导出的 ONNX）。
+- 工具词表版 YOLOE（65 类，我们用 OpenExplorer 3.7.0 编译成 nash-m 的 `.hbm`）：比预装版快、名字更贴近工位物品，但名字还不能直接信，见 [docs/bpu-vocab.md](docs/bpu-vocab.md)。
+- 队友抓取 / 跟随栈里的 Grasp-Anything、手掌检测、Depth-Anything-V2-Small 也编译成了 `.hbm` 放到板上（板上测速约 1.4 / 1.1 / 6.6 ms 一帧）；这些模型在队友的代码里加载，不在本仓库。
+- 大模型（对话、视觉找框、命名）和语音识别 / 合成走云端 API，不在板上。
 
-YOLOE 的 ONNX 不进 git，自己导出：`scripts/fetch_yoloe_onnx.sh` 打印步骤——在一台装得了 PyTorch 的 Linux 机器上下载 Ultralytics 官方 `yoloe-11s-seg-pf.pt`，用 `scripts/export_yoloe_onnx.py` 导出（输出布局和板子 `.hbm` 一致），放到 `models/`。队内捷径：`scripts/fetch_yoloe_onnx.sh --fetch` 从队里的构建机直接拷（带 sha256 校验）。YOLOE 权重和导出脚本里改写自 Ultralytics 的部分是 AGPL-3.0，见 `THIRD_PARTY.md`。
+## 快速开始
 
-**全局视角**（`--overview` / `DDC_OVERVIEW`；没设时 rig 有俯拍相机就默认 `overhead`（仿真、`real`；`ros` / `ros-readonly` 在 `calib/handeye.json` 有 `T_base_overhead` 时才接上 335，见 `docs/real-arm.md` 第 7 节），没有才默认 `wrist`，显式设置优先）：`wrist` 用腕部相机当全局——每句话开头机械臂走到示教的扫描位 `scan`（真机必须先示教 `python -m ddc.poses record scan`，没有就拒绝启动；仿真默认关节 `[0,40,-60,80,0,-165]°`：相机在夹爪前方、离桌约 36 cm、偏竖直 18°）。句子里有「停」、旁听到的闲聊、急停、机械臂报错、手里拿着东西时都不去扫描位，拍一帧进快层，相机位姿 = 当前法兰位姿 × 手眼标定的 `T_flange_wrist`（仿真也走标定，`sim.world.calibrated_wrist`），拍完直接去抓，句末照旧回 park；耗时记在 run log 的 `perceive.scan_s`。**抓前近景复检**（`DDC_CLOSEUP=on|off`，默认 on）：每次抓取前腕部相机移到目标上方约 19 cm 只跑 YOLOE 看一帧，按全局视角里该物体的点投影找回同一物体，用近景的点和几何规划这次抓取；找不回、只认出一部分就用全局的，记 `close_up`。搬运时手腕锁定抓起时的朝向，下降最后 3 cm 单独一段慢速。**开发档开关**（默认值即现行行为）：`DDC_PICK_CONFIDENT`（0–1，默认 0.5）名字置信度低于它时 pick 先让人确认或 inspect，调低就少问；`DDC_AUTO_PARK=on|off`（默认 on）设 off 后每句回复结束时仍放下手里的东西，但不再回 park、也不再为此重新看一遍桌面。
-
-Agent 每轮把世界模型清单放进系统提示，`look` 直接读它，不再每次问视觉大模型；描述对不上名字时 `resolve` 让视觉大模型在当前编号图上挑一次。`--perception` 选项：`world`（仿真默认）、`color`、`vlm`（按需整图识别，留作对照）、`yoloe`、`hybrid`（板子）。
-
-每句话结束时手里不留东西：模型没放下的，Agent 自己放（先放到用户要的位置，再放到用户面前，最后放回原处），回复里说放哪了；然后机械臂回 park 让出俯拍视野，快层再看一眼（指给人看的 `point` 之后、只读和抽屉模式除外）。`user`、「我的…」是一片区域：选中的点够不着时，在用户区域里换最近的空位再试；精确的 `x,y` 够不着照旧失败。
-
-每次启动写 `runs/<时间>/`：`events.jsonl`（每步）、`llm.jsonl`（每次模型调用，图片存 `frames/`，不记密钥）、`world.jsonl`（世界模型每次变化）、`frames/`、`run.log`。每句话结束有一条耗时汇总。回放一句话：
+### 仿真（笔记本即可，Python 3.10）
 
 ```bash
-python -m ddc.trace runs/20261205-203956          # 每句话和耗时汇总
-python -m ddc.trace runs/20261205-203956 u002     # 这句话的完整时间线
+uv sync --extra sim --extra sdk
+scripts/fetch_yoloe_onnx.sh          # 打印怎么从 Ultralytics 官方权重导出 models/yoloe-11s-seg-pf.onnx（需要一台能装 PyTorch 的机器）
+
+export DDC_LLM_BASE_URL=https://<openai-compatible-gateway>/v1 DDC_LLM_API_KEY=... DDC_LLM_MODEL=...   # 对话模型，要支持工具调用
+export DDC_VLM_BASE_URL=$DDC_LLM_BASE_URL DDC_VLM_API_KEY=$DDC_LLM_API_KEY DDC_VLM_MODEL=...          # 视觉模型
+export DASHSCOPE_API_KEY=...         # 可选：语音识别 / 合成（不设就只能打字）
+
+DDC_AGENT_ENGINE=sdk DDC_FAST=catalog uv run python -m ddc.console --backend sim --scene real
+# 打开 http://127.0.0.1:8080/ ，在输入框打字，或勾「旁听」后说话
 ```
+
+`--scene real` 是按现场物品建的仿真桌面（焊锡丝、镊子、斜口钳、剪刀、胶带…）。不联网的检查：`uv run pytest -q`（测试不调用任何真实服务）。
+
+### 真机（RDK S100P）
+
+照 [docs/real-arm.md](docs/real-arm.md) 做，**必须有人守着急停**。概要：先只读确认没有别的进程在用臂，示教 `scan` / `park` / `hand_over` 点位，source 好 ROS 2 环境（第 4 节），然后
+
+```bash
+DDC_CONSOLE_TOKEN_REAL=... python3 -m ddc.console --backend ros --i-am-at-estop --host 0.0.0.0 --port 8092
+```
+
+在控制台点「恢复」接管后才会动。不加 `--i-am-at-estop` 不会启动。现场上手顺序、标定和降级方案见 [docs/demo.md](docs/demo.md)。离线安装（板子没网时）：`bash scripts/install_rdk.sh`；接线后先跑 `python3 -m ddc.selfcheck`。
+
+## 关键开关
+
+| 变量 | 取值（默认） | 作用 |
+|---|---|---|
+| `DDC_AGENT_ENGINE` | `native` / `sdk` | 对话引擎；`sdk` = OpenAI Agents SDK，流式开口、中途插话 |
+| `DDC_FAST` | `yoloe` / `geometry` / `catalog` | 世界模型快层：YOLOE 分割 / 深度占用优先 / 预定义物品清单（`calib/catalog.json`，`DDC_CATALOG` 可换） |
+| `DDC_CATALOG_MODEL`、`DDC_NAMER_MODEL` | `qwen4-max` | 清单找框 / 后台命名用的视觉模型 |
+| `DDC_OVERVIEW` | `overhead` / `wrist` | 全局视角来自俯拍 335 还是腕部 305（有俯拍外参时默认 overhead） |
+| `DDC_CLOSEUP` | `on` / `off` | 抓前腕部相机凑近复检 |
+| `DDC_AGENT_IMAGE` | `on` / `off` | 对话模型每轮是否看一张带编号的全局图 |
+| `DDC_LISTEN` | `off` / `on` | 控制台启动即开旁听 |
+| `DDC_PICK_CONFIDENT` | `0.5` | 名字置信度低于它时先确认或凑近看 |
+| `DDC_AUTO_PARK` | `on` / `off` | 每句话结束是否回 park 让出俯拍视野 |
+| `DDC_GRASP_NET` | `off` | 抓空后用 GR-ConvNet 给备选抓取点（目前只在仿真验证） |
+| `DDC_ROS_SPEED_SCALE` | `0.25`（上限 0.3） | 真机关节速度系数 |
+| `DDC_REACH_M`、`DDC_TRANSIT_Z`、`DDC_MAX_RADIUS` | `0.50`、`0.10`、`0.58` | 规划常用半径、移动高度、真机硬限半径（米） |
+| `DDC_FINGER_EXT_M` | `0` | 指尖加长套长度，装套之前必须先设 |
+| `DDC_LLM_*`、`DDC_VLM_*` | — | 对话 / 视觉模型的 OpenAI 兼容接口 |
+| `DASHSCOPE_API_KEY`、`DDC_TTS_*`、`DDC_AUDIO_IN/OUT` | — | 语音识别 / 合成、ALSA 设备 |
+| `ALLDAYREC_URL`、`ALLDAYREC_TOKEN` | — | 对话记忆服务 |
+| `DDC_CONSOLE_TOKEN_SIM` / `_REAL` | — | 控制台监听非本机地址时必填 |
+
+完整列表见 [docs/demo.md](docs/demo.md) 第 4 节和 `src/ddc/backend.py`。密钥只从环境变量读，仓库里没有。
+
+## 演示台本与回放
+
+台本 [docs/demo-script-solder.txt](docs/demo-script-solder.txt)：焊板子 → 叫小B准备 → 改主意理线。不想现场说话时，把台本当「旁听到的对话」逐句送进控制台：
+
+```bash
+DDC_AGENT_ENGINE=sdk uv run python -m ddc.console --backend sim --scene real --port 8098
+uv run python -m ddc.script docs/demo-script-solder.txt --url http://127.0.0.1:8098   # 走 POST /api/hear，和真麦克风同一路
+```
+
+事后回放某次运行：
+
+```bash
+uv run python -m ddc.trace runs/<时间>          # 每句话和耗时汇总
+uv run python -m ddc.trace runs/<时间> u002     # 某一句的完整时间线（模型调用、工具、世界模型变化）
+```
+
+记忆演示用的 alldayrec 历史是**全部虚构**的一周对话，在 [mock/alldayrec/](mock/alldayrec/README.md)。
+
+## 局限和已知问题
+
+说实话：
+
+- **真机验证范围小**。真机上做过的是少量物品（焊锡丝等）的抓放，不能外推到任意物品；抽屉柜整套动作主要在仿真里验证。清单感知（`DDC_FAST=catalog`）是比赛第二天才加的，真机上还在调。
+- **慢**。12-06 下午真机实测一句「把胶带拿上来」端到端约 1–2 分钟：动作限速（0.25）、视觉大模型每次 5–15 s、动作被拒后模型反复重试、回复长挡住下一句。
+- **薄的东西夹不住**。指尖最低停在桌面上方 5 mm，识别和安全检查用的桌面高度还没统一，1–2 cm 高的胶带卷、钳子会抓空。
+- **细小工具认不准**。预装 YOLOE 是通用词表，镊子、焊锡丝这类没有对应类别；名字靠清单和视觉大模型。镊子在清单里标成不可抓。
+- **依赖网络**。对话、视觉、语音都走云端 API，断网时 Agent 不能工作，板上只剩 YOLOE 分割和机械臂本身。
+- **唤醒词靠 ASR 文本匹配**，会把「小B」听成别的字（已把常见错字加进表），也可能误触发。
+- **真机 `stop()` 是驱动层的原地保持**，不是断电急停；物理急停是硬件按钮。
+- 俯拍 335 的外参要手工标定，现场没做自动外参，真机演示主要用腕部相机当全局视角。
+- 量子算力（metis）只用在**离线**的跨对话声纹归并原型，没接进实时流程，见 [docs/quantum-usage.md](docs/quantum-usage.md)。
 
 ## 量子算力（数耀量生 metis）
 
-用在跨对话声纹归并，说明见 [docs/quantum-usage.md](docs/quantum-usage.md)。客户端在 `ddc.qubo`：`metis()` 只用 SA（`qubo.solve(..., "metis")` 和对照表走这里，不扣额度）；CIM 会扣团队额度，只能显式调用 `submit(M, "cim")`，例如下面的 `--submit cim`。凭据只从环境变量读，仓库里没有：
-
-| 变量 | 含义 |
-|---|---|
-| `METIS_API_KEY` | 必填。metis 控制台「API 密钥」页新建的团队密钥；不设时 `qubo.solve(..., "metis")` 自动改用经典解，原因写「metis 未接入」 |
-| `METIS_BASE_URL` | 可选，默认 `https://metis.quantsparkle.cn` |
+跨对话声纹归并写成带约束的 QUBO，交给 metis 的 SA / CIM 求解，与 alldayrec 现有贪心对比。客户端在 `src/ddc/qubo/`，凭据只从 `METIS_API_KEY` 读：
 
 ```bash
 uv run python scripts/metis_voice.py               # 离线复现：核对已记录的 CIM 任务，不联网
-export METIS_API_KEY=...                           # 下面两条会真的调用平台
-uv run python scripts/metis_voice.py --submit sa   # 同一道题交给 metis SA
-uv run python scripts/metis_voice.py --submit cim  # 交给 CIM Fast，扣 10 次采样
+uv run python scripts/metis_voice.py --submit sa   # 需要 METIS_API_KEY；CIM 会扣团队额度，只能显式 --submit cim
 ```
 
-测试不会碰真平台：`tests/conftest.py` 在每个测试前清掉 `METIS_API_KEY` 和 `METIS_BASE_URL`。
+数据（`data/metis/`）只有脱敏后的两两相似度，没有声纹和人名。结果和方法见 [docs/quantum-usage.md](docs/quantum-usage.md)、[docs/quantum.md](docs/quantum.md)。
+
+## 更多文档
+
+[docs/real-arm.md](docs/real-arm.md) 真机接管与安全区 · [docs/demo.md](docs/demo.md) 演示与现场手册 · [docs/drawers.md](docs/drawers.md) 抽屉零件箱 · [docs/bench.md](docs/bench.md) 回归基准 · [docs/grasp-net.md](docs/grasp-net.md) 抓取网络对照 · [docs/bpu-vocab.md](docs/bpu-vocab.md) BPU 工具词表 · [docs/plan.md](docs/plan.md) 赛前计划
+
+## 致谢与第三方
+
+- **队友**：xushenglin 搭了 S100P 上的 ROS 2 底层（PiPER-X 驱动、腕部相机节点、手眼标定、Grasp-Anything 抓取和抽屉流程脚本），本仓库的真机后端读写的就是他的话题和服务；toby 做了量子算力方案 A（`src/ddc/arrange.py` 的出发点）、现场工具识别实验、夹爪加长件和路演材料。
+- **alldayrec**（`vendor/alldayrec/`，MIT）：对话录音、转写和记忆服务，硬分叉自 <https://github.com/suyiiyii/alldayrec>。
+- **模型**（权重都不随仓库分发，由脚本从官方来源获取或导出）：
+  - YOLOE-11s-seg-pf，Ultralytics，AGPL-3.0；
+  - GR-ConvNet Jacquard 权重，skumra/robotic-grasping，BSD-3-Clause（可选的抓空重试）；
+  - Grasp-Anything（andvg3/Grasp-Anything，代码 MIT，权重未声明许可）、Depth-Anything-V2-Small（Apache-2.0）：只在队友的板上栈里用，本仓库不含、不分发；
+  - 对话、视觉、语音模型通过云端 API 调用。
+- **厂商代码与素材**：PiPER-X 的 MuJoCo 模型由 agilexrobotics/agx_arm_urdf（MIT）转换；D-Robotics YOLOE 示例的前后处理（Apache-2.0）；pyAgxArm、pyorbbecsdk2 作为依赖安装、不在仓库里；仿真物品网格来自 YCB / Google Scanned Objects / Sketchfab（CC BY 4.0，每件的 `SOURCE.md` 写明作者和改动）。
+
+逐项许可见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
 ## 许可证
 
-AGPL-3.0-only，见 `LICENSE`（选它是因为快层用的 YOLOE 权重和导出代码来自 Ultralytics，是 AGPL-3.0）。第三方组件和素材各自的许可证见 `THIRD_PARTY.md`：模型权重不随仓库分发，由脚本从官方来源获取。
+AGPL-3.0-only，见 `LICENSE`（因为快层用的 YOLOE 权重和导出代码来自 Ultralytics，是 AGPL-3.0）。
+
+---
+
+## English
+
+**有求臂应** (a pun on "ask and it answers", with 臂 = arm) is a voice agent with a real hand, built for the DDC 2026 D-Robotics hackathon. It overhears the team at the workbench (speech recognition plus [alldayrec](https://github.com/suyiiyii/alldayrec) conversation memory). When someone says "小B, get things ready for us", it infers from the conversation what the team is about to do and which tools that needs, then fetches them with a PiPER-X arm. Nobody names the items.
+
+Stack: voice (cloud ASR / TTS, wake word) → agent (OpenAI Agents SDK or a native tool-calling loop, any OpenAI-compatible LLM) → world model (a predefined item catalog found by a vision LLM, plus a depth height map for occupancy; YOLOE-11s-seg on the RDK S100P BPU) → planning and IK → skills → `RosArm` on the real arm, or a MuJoCo sim that only simulates the hardware. Hardware: RDK S100P, PiPER-X, Orbbec Gemini 305 (wrist) and 335 (overhead), a USB speakerphone.
+
+Quick start (sim, Python 3.10): `uv sync --extra sim --extra sdk`, export `models/yoloe-11s-seg-pf.onnx` as `scripts/fetch_yoloe_onnx.sh` describes, set `DDC_LLM_*` / `DDC_VLM_*`, then `DDC_AGENT_ENGINE=sdk DDC_FAST=catalog uv run python -m ddc.console --backend sim --scene real` and open http://127.0.0.1:8080/. Replay the demo conversation with `uv run python -m ddc.script docs/demo-script-solder.txt --url http://127.0.0.1:8080`. Real arm: [docs/real-arm.md](docs/real-arm.md), with someone at the e-stop.
+
+Limits: tested on the real arm with a handful of objects only; one request takes 1–2 minutes end to end; thin objects (under ~2 cm) are often missed; everything except YOLOE runs on cloud APIs. Licence: AGPL-3.0-only; third-party licences in [THIRD_PARTY.md](THIRD_PARTY.md).
