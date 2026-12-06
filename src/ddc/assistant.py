@@ -172,6 +172,9 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
     overview = overview or os.environ.get("DDC_OVERVIEW") or ("overhead" if "overhead" in rig.cameras else "wrist")
     if overview not in OVERVIEWS:
         raise ValueError(f"overview must be one of {OVERVIEWS}, got {overview!r}")
+    if overview not in rig.cameras:  # only an explicit choice gets here: the default picks a camera the rig has
+        raise SystemExit(f"全局视角 {overview}：{rig.backend} 没有这台相机（有 {sorted(rig.cameras)}）"
+                         + ("；335 要先标定 python -m ddc.calibrate overhead --via-wrist" if overview == "overhead" else ""))
     close_up = os.environ.get("DDC_CLOSEUP", "on")
     if close_up not in ("on", "off"):
         raise ValueError(f"DDC_CLOSEUP must be on or off, got {close_up!r}")
@@ -203,9 +206,9 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
     if scan and "scan" not in arm_poses:
         raise SystemExit(f"{poses.DEFAULT_PATH} 缺少示教点 scan（腕部相机当全局时每句话先到这里看桌面）：先在真机上示教"
                          "（python -m ddc.poses record scan），或用 --overview overhead")
-    # The global view: the overhead camera, or the wrist camera (scan; or a rig with no overhead camera, the ros ones),
-    # its pose from the flange on every frame (Rig.T_base_wrist).
-    wrist_global = wrist_cam is not None and (scan or "overhead" not in rig.cameras)
+    # The global view: the overhead camera, or the wrist camera (from the scan pose when the arm may move), its pose
+    # from the flange on every frame (Rig.T_base_wrist).
+    wrist_global = overview == "wrist"
     T_wrist = rig.T_base_wrist() if wrist_cam is not None and (wrist_global or (perception == "world" and moving)) else None
     view, T_view = (wrist_cam, T_wrist) if wrist_global else (rig.cameras["overhead"], rig.T_base_overhead())
     skills = Skills(rig.arm, view, T_view, det, wrist=wrist_cam if moving else None, poses=arm_poses,

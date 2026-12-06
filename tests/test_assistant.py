@@ -335,6 +335,15 @@ def test_overview_default_by_backend_and_close_up_switch(monkeypatch, tmp_path):
         top = Rig("ros", rig.arm, {"wrist": rig.cameras["wrist"], "overhead": rig.cameras["overhead"]}, rig.world)
         a = build(top)
         assert a.scan_pose is None and a.skills.overhead is rig.cameras["overhead"] and a.skills.wrist is rig.cameras["wrist"]
+        # An explicit choice wins over what the rig has: wrist with the 335 present, overhead refused without it.
+        monkeypatch.setenv("DDC_OVERVIEW", "wrist")
+        a = build(top, arm_poses=taught)
+        assert a.scan_pose == "scan" and a.skills.overhead is rig.cameras["wrist"]
+        a = build(Rig("ros-readonly", rig.arm, dict(top.cameras), rig.world))
+        assert a.scan_pose is None and a.skills.overhead is rig.cameras["wrist"]  # read-only: wrist where it stands
+        monkeypatch.setenv("DDC_OVERVIEW", "overhead")
+        with pytest.raises(SystemExit, match="via-wrist"):
+            build(ros, arm_poses=taught)
     finally:
         for a in agents:
             a.namer.close()
