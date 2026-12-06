@@ -654,3 +654,14 @@ def test_the_name_mid_sentence_primes_a_look_and_the_woken_sentence_gets_an_ack(
     assert said and said[0] == console_mod.WAKE_ACK
     console._heard("小臂再来")  # a new sentence primes again
     assert wait_for(lambda: len(primed) == 2)
+
+
+def test_partials_from_another_mic_cut_our_speech_on_a_hush_word():
+    """12-07: the worn mic on the X5 still hears while the board speaks; 别说了 there stops the speech."""
+    console, base = serve()
+    cut = []
+    console.speaker = SimpleNamespace(clear=lambda: None, say=lambda t: None, hush=lambda: cut.append(1) or True)
+    console.speaking = True
+    assert req(base + "/api/partial", {"text": "小臂别说了"}) == {"ok": True, "hushed": True} and cut
+    console.speaking = False
+    assert req(base + "/api/partial", {"text": "别说了"}) == {"ok": True, "hushed": False}

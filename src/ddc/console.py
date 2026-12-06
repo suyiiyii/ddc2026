@@ -62,6 +62,7 @@ MAX_PTT_S = 30.0  # a press longer than this lost its release (tab closed, netwo
 HEAR_S, HEAR_N = 180.0, 40  # listening: the conversation a woken round gets, at most this old / this many sentences
 HEARD_HEAD = "以下是刚才桌边的对话，最后一句叫了你："
 PRIME = object()  # inbox marker: the name heard mid-sentence; look at the table while the sentence goes on (12-06 latency)
+HUSH_WORDS = ("别说了", "等一下", "停")  # said over our speech (a separate mic, 12-07): stop talking at once
 WAKE_ACK = os.environ.get("DDC_WAKE_ACK", "嗯，")  # spoken the moment a woken sentence ends, while the model thinks ("" = off)
 BANNERS = {"sim": ("仿真 · MBA", "sim"), "ros-readonly": ("真机 · S100P · 只读", "real"), "real": ("真机 · S100P", "real live"), "ros": ("真机 · S100P · ROS 可动", "real live")}  # backend -> (text, css class)
 
@@ -317,6 +318,13 @@ class Console:
             self.emit("waking", text=text)
             self.inbox.put(PRIME)
 
+    def partial(self, text: str) -> dict:
+        """An interim transcript from a mic that is not ours (the worn mic on the X5, 12-07): the name primes a look,
+        a stop word halts a moving arm, and a hush word cuts our speech (that mic still hears while we speak)."""
+        hushed = bool(self.speaking and self.speaker and any(w in text for w in HUSH_WORDS) and self.speaker.hush())
+        self._heard(text)
+        return {"ok": True, "hushed": hushed}
+
     def hear(self, text: str, who: str = "") -> dict:
         """A sentence heard at the table (the listener's, or /api/hear's): into the buffer; a stop word e-stops; one that
         calls the arm hands it the conversation since its last round (new round when idle, else joins the running one)."""
@@ -549,6 +557,9 @@ def make_handler(console: Console, token: str | None, backend: str = "sim"):
                     return self._json({"ok": True, "listen": console.listen(bool(body.get("on")))})
                 r = console.hear(str(body.get("text") or ""), str(body.get("who") or ""))
                 return self._json(r, 200 if r["ok"] or r.get("speaking") else 400)
+            if path == "/api/partial":
+                n = int(self.headers.get("Content-Length") or 0)
+                return self._json(console.partial(str(json.loads(self.rfile.read(n) or b"{}").get("text") or "")))
             if path == "/api/hush":
                 return self._json({"ok": True, "cut": bool(console.speaker and console.speaker.hush())})
             if path == "/api/tts":
