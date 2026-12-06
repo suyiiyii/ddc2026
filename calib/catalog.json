@@ -18,6 +18,7 @@
   {"id": "parts_box", "name": "透明零件盒", "aliases": ["零件盒", "透明盒子"], "prompt": "clear plastic parts box", "look": "small clear transparent plastic box for parts, on the bench (not the drawer cabinet)", "size_m": [0.15, 0.1, 0.04], "graspable": false, "container": true},
   {"id": "drawer_cabinet", "name": "抽屉柜", "aliases": ["抽屉", "柜子"], "prompt": "clear plastic drawer cabinet", "look": "stack of clear transparent plastic drawers with white frame", "size_m": [0.34, 0.16, 0.278], "graspable": false, "fixture": true},
   {"id": "dev_board", "name": "开发板", "aliases": ["电路板", "主板", "开发版"], "prompt": "circuit board", "look": "electronics development board / circuit board, often black heatsink with a fan in a clear case, cables attached", "size_m": [0.12, 0.09, 0.04], "graspable": false, "fixture": true},
-  {"id": "rdk_x5_box", "name": "RDK X5 包装盒", "aliases": ["RDK盒子", "包装盒", "黑盒子", "开发板盒子"], "prompt": "black product box", "look": "black cardboard product box printed RDK X5", "size_m": [0.16, 0.085, 0.05], "graspable": true}
+  {"id": "rdk_x5_box", "name": "RDK X5 包装盒", "aliases": ["RDK盒子", "包装盒", "黑盒子", "开发板盒子"], "prompt": "black product box", "look": "black cardboard product box printed RDK X5", "size_m": [0.16, 0.085, 0.05], "graspable": true},
+  {"id": "charger", "name": "充电头", "aliases": ["充电器", "电源适配器", "插头", "USB充电头", "白色充电头"], "prompt": "white USB wall charger", "look": "a small white USB wall charger (power adapter) cube about 4 cm across, with two flat metal plug prongs sticking out of one side", "size_m": [0.045, 0.04, 0.03], "graspable": true}
  ]
 }
