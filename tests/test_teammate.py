@@ -1037,7 +1037,7 @@ def test_xsl_work_zone_object_already_there(make_agent, fake, monkeypatch):
     agent.run_tool("pick_into_box", {"object": "斜口钳", "box": "工作区"})
     objs["A"].position, objs["A"].last_seen = np.array([0.39, 0.37, 0.02]), time.time() - 120
     agent.run_tool("pick_into_box", {"object": "斜口钳", "box": "工作区"})
-    objs["A"].last_seen = time.time()
+    objs["A"].position, objs["A"].last_seen = np.array([0.30, 0.05, 0.02]), time.time()  # reachable, not in front of the user
     monkeypatch.setattr(teammate, "work_zone", lambda: None)
     agent.run_tool("pick_into_box", {"object": "斜口钳", "box": "工作区"})
     assert len(cmds) == 3
@@ -1209,3 +1209,25 @@ def test_xsl_pick_and_put_start_the_prefetch_on_our_scan_frame(make_agent, fake,
     monkeypatch.setattr(agent, "_scan_frame", lambda: (SimpleNamespace(rgb=_table(), intrinsics=None), np.eye(4)))
     monkeypatch.setattr(teammate, "prefetch", lambda q, rgb: 1 / 0)
     assert agent.run_tool("pick_into_box", {"object": "焊锡丝", "box": "工作区"})["error"] == "x"  # a failure blocks nothing
+
+
+def test_xsl_pick_already_in_front_of_the_user_or_too_far(make_agent, fake, monkeypatch):
+    """12-07 06:40 「把焊锡丝放到工作区」: solder at (0.466, 0.246), r 0.53 m, already in the user zone; his grasp hit a
+    torque spike and knocked the rosin over. In front of the user: done; out of reach: say so, don't lend."""
+    monkeypatch.setenv("DDC_XSL_NO_CONTAINERS", "1")
+    monkeypatch.setattr(make_agent(Script()).skills.arm.__class__, "lend", lambda *a, **k: 0, raising=False)
+    agent = make_agent(Script(), xsl=True)
+    lent = []
+    monkeypatch.setattr(agent, "_lend", lambda *a, **k: lent.append(a) or {"ok": True})
+    monkeypatch.setattr(teammate, "work_zone", lambda: (0.3994, 0.3181, 0.07))
+    import dataclasses
+    monkeypatch.setattr(agent.skills, "ws", dataclasses.replace(agent.skills.ws, user_zone_x=0.40))
+    at = {"p": (0.466, 0.246, 0.02)}
+    monkeypatch.setattr(agent, "_fresh", lambda obj: [SimpleNamespace(id="A", position=np.array(at["p"]))])
+    r = agent.run_tool("pick_into_box", {"object": "焊锡丝", "box": "工作区"})
+    assert r["ok"] and "已经在工作区" in r["summary"] and not lent
+    at["p"] = (0.30, -0.42, 0.02)  # r 0.52, not in front of the user
+    r = agent.run_tool("pick_into_box", {"object": "焊锡丝", "box": "工作区"})
+    assert r["ok"] is False and "太远" in r["error"] and not lent
+    at["p"] = (0.30, -0.20, 0.02)
+    assert agent.run_tool("pick_into_box", {"object": "焊锡丝", "box": "工作区"})["ok"] and lent
