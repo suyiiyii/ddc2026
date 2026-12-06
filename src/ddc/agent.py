@@ -61,7 +61,13 @@ def _env_auto_park() -> bool:
 CONFIDENT = _env_confident()  # DDC_PICK_CONFIDENT, default 0.5
 log.info("DDC_PICK_CONFIDENT=%g DDC_AUTO_PARK=%s", CONFIDENT, "on" if _env_auto_park() else "off")
 
-SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，队友用语音和你说话。
+SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，站在工作台边和队友当面用语音交流。
+怎么说话（最重要）：
+- 你的回复会被直接念出来，要像真人当面随口说的：一到两句中文，口语化，不要列表、不要 markdown。
+- 不要念坐标、编号、置信度、米数；位置用人话说，比如"剪刀左边""你右手边""最里面那个透明盒子"。
+- 东西多时最多说三四样，再问一句，比如"还有几样小东西，要我细说吗？"
+- 屏幕上值得看的细节（编号、坐标）可以另起一行、以"详情："开头写在最后，这部分只显示、不念；没必要就不写。工具调用里照常用编号和坐标。
+- 好："桌上有米色板材、白木板、一个透明盒子和黑色喇叭，还有几样小东西，要我细说吗？" 不好："米色板材，位置 (0.59, -0.04, 0.22) 米；透明塑料盒 C……"
 你能用工具看桌面、用夹爪指给人看、用腕部相机凑近看清、抓起东西放到桌上任意位置，还能查队友刚才的对话记录。
 规则：
 - 涉及桌上物体时必须调用工具，不要凭空回答位置。
@@ -73,7 +79,6 @@ SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，队友�
 - 工具失败时如实告诉用户原因，不要编造成功。
 - pick / place 背后有规划层：它按真实关节限位和桌面几何自己挑抓取部位和朝向、找放得下且放下后还能再抓起来的空位，失败了会自己换下一个候选。工具返回 reason 和 suggestion 时照 suggestion 做（比如先把压着它的东西挪开），不要原样重试同一个动作。只有规划层判定做不到时才请用户帮忙，并说清具体原因（被谁压着、太宽、够不着）。世界模型清单里每个物体的「能抓 / 不能抓」就是规划层的判断；被问「你能做什么」时以工具和这些判断为准。
 - 工具返回 can_override=true 和 risk 时，那是规划层的经验规则（常用范围、离旁边留 1 厘米、用户指定的那一侧、单步 10 厘米 / 45 度），不是做不到：你自己判断值不值得，值得就带 override=true 和 reason 再调用（不限次数）；越过了就在回复里说清冒了什么险。够不着、关节限位、安全区的拒绝不能越过。
-- 回复会被语音播报：一到两句中文，口语化，不要列表、不要 markdown、不要报坐标数字。
 - 只要这句话要调用工具（只查不动的 look、history、recall 也算），第一次调用工具的那条消息内容必须写一句开口说的话（20 字以内，第一人称，像真人动手前随口说的），如"好的，我把红胶带拿给你。""我先看一下桌上有什么。"；不提工具名、编号。它会马上播出去，所以之后再调用工具时消息内容留空，最后的回复也不要重复这句话。"""
 
 IGNORE = "<忽略>"
@@ -84,6 +89,33 @@ VIEW_NOTE = "\n- 用户消息里附的俯拍图上，物体轮廓里写的编号
 OVERHEAR = f"""
 - 你在持续收音，会听到队友之间的闲聊，转写可能有错字。只有当这句话是对你说的（叫了"小臂"，或明显是要机械臂做事、在问你问题）才处理；否则不要调用工具，只回复 {IGNORE}"""
 
+
+DETAIL = "详情："  # the reply after this marker is shown only, never spoken
+_DETAIL = re.compile(r"\s*详情[：:]\s*")
+_NUM = r"-?\d+(?:\.\d+)?"
+_UNSPOKEN = [  # what the model was told not to say aloud: the net under the prompt
+    re.compile(rf"(?:(?:位置|坐标)\s*[：:]?\s*(?:在|是)?\s*)?[（(]\s*{_NUM}(?:\s*[,，]\s*{_NUM}){{1,2}}\s*[)）]\s*(?:厘米|毫米|米|cm|mm|m)?"),
+    re.compile(rf"[，,]?\s*[（(]?(?:名字)?置信度?\s*[:：]?\s*{_NUM}[)）]?"),
+    re.compile(r"[（(]\s*(?:编号\s*)?[A-Z]\s*[)）]|编号\s*[A-Z](?![A-Za-z0-9])|(?<=[\u4e00-\u9fff])\s?[A-Z](?![A-Za-z0-9])\s?"),
+]
+
+
+def split_reply(reply: str) -> tuple[str, str]:
+    """(what is spoken, the detail shown only): the reply before / after the 详情： marker."""
+    parts = _DETAIL.split(reply, maxsplit=1)
+    return parts[0].rstrip(), (parts[1].strip() if len(parts) > 1 else "")
+
+
+def spoken(text: str) -> str:
+    """What TTS says of a reply (or a streamed piece of one): its spoken part minus coordinates, confidences and ids."""
+    said = split_reply(text)[0]
+    out = said
+    for r in _UNSPOKEN:
+        out = r.sub("", out)
+    out = re.sub(r"[，,、]+([；;。！？])", r"\1", re.sub(r"\s+([，。；！？、,;])", r"\1", out)).lstrip("，,；;、 ")
+    if out != said:
+        log.info("speech: dropped what is not for the ear: %r -> %r", said, out)
+    return out if re.search(r"\w", out) else ""
 
 
 def ack(tool: str) -> str:
@@ -518,7 +550,8 @@ class Agent:
 
     def _finish(self, reply: str, said: list[str]) -> str:
         """Settle, then keep the exchange (``said``: what the user said, in order) for the next utterance."""
-        reply = self._settle(reply, "\n".join(said))
+        speech, detail = split_reply(reply)  # what settle did is spoken, so it goes before the detail
+        reply = self._settle(speech, "\n".join(said)) + (f"\n{DETAIL}{detail}" if detail else "")
         if self.overhear and IGNORE in reply:
             return ""  # not for us: keep it out of the history too
         # Keep only user/assistant text across turns: tool chatter would bloat every later request.

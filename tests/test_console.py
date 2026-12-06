@@ -487,3 +487,18 @@ def test_sdk_engine_speaks_itself_takes_a_sentence_mid_run_and_halts_on_estop(mo
     time.sleep(0.2)
     assert played == ["好，", "看完了。"]  # the engine spoke the reply; the console does not say it again
     assert [e["text"] for e in console.events if e["kind"] == "preface"] == ["好，我看看。"]
+
+
+def test_the_native_reply_is_spoken_without_its_detail_or_numbers(monkeypatch):
+    class DetailAgent(FakeAgent):
+        def handle(self, text):
+            return "剪刀 B 在你右手边，位置 (0.31, 0.12) 米。\n详情：B 剪刀 (0.31, 0.12) 米"
+
+    said = []
+    fake_tts(monkeypatch, said.append)
+    console = Console(DetailAgent, tts=True)
+    threading.Thread(target=console.run, daemon=True).start()
+    console.ready.wait(5)
+    console.inbox.put("剪刀在哪")
+    assert wait_for(lambda: said == ["剪刀在你右手边。"])
+    assert [e["text"] for e in console.events if e["kind"] == "reply"] == ["剪刀 B 在你右手边，位置 (0.31, 0.12) 米。\n详情：B 剪刀 (0.31, 0.12) 米"]

@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from ddc import poses, robot
-from ddc.agent import LLM, Agent, tool_schemas
+from ddc.agent import LLM, Agent, split_reply, spoken, tool_schemas
 from ddc.perception import ColorDetector
 from ddc.skills import Skills, Workspace
 
@@ -1036,3 +1036,30 @@ def test_one_spoken_preface_before_the_first_tool(make_agent):
     agent.handle("进度到哪了")
     agent.handle("你好")
     assert order[:2] == [("preface", "我想想。"), ("tool", "recall")] and sum(k == "preface" for k, _ in order) == 1
+
+
+# 12-06 on the board (read-only, SDK engine), to 「桌上有什么」: right on screen, wrong out loud
+BOARD_REPLY = ("听得见哈。我这边现在只能看不能动，桌上摆的是这些：米色板材，位置 (0.59, -0.04, 0.22) 米；白色木板，位置 (0.59, 0.06, 0.22) 米；"
+               "透明塑料盒 C，位置 (0.54, -0.09, 0.15) 米；黑色喇叭，位置 (0.56, 0.18, 0.04) 米；……还有一小片 H，我不太确定它是不是白色纸片，位置 (0.60, 0.03, 0.22) 米。")
+
+
+def test_the_spoken_part_comes_before_the_detail_mark():
+    assert split_reply("桌上有三样东西，要我细说吗？\n详情：A 剪刀 (0.31, 0.12) 米") == ("桌上有三样东西，要我细说吗？", "A 剪刀 (0.31, 0.12) 米")
+    assert split_reply("剪刀在你右手边。") == ("剪刀在你右手边。", "")
+    assert spoken("桌上有三样东西。详情：A 剪刀") == "桌上有三样东西。"
+
+
+def test_speech_drops_coordinates_confidences_and_ids():
+    out = spoken(BOARD_REPLY)
+    assert out == "听得见哈。我这边现在只能看不能动，桌上摆的是这些：米色板材；白色木板；透明塑料盒；黑色喇叭；……还有一小片，我不太确定它是不是白色纸片。"
+    assert not any(c.isdigit() for c in out)
+    assert spoken("剪刀（置信 0.6）在你右手边，PCB 板在它左边，一共三样。") == "剪刀在你右手边，PCB 板在它左边，一共三样。"
+    assert spoken("就在这儿，位置：(0.31, 0.12)。") == "就在这儿。"
+    assert spoken("（0.31，0.12）米") == ""  # nothing left to say
+
+
+def test_native_reply_keeps_the_detail_for_the_screen(world, make_agent):
+    s = Script({"content": "红色方块在桌子中间。\n详情：A 红色方块 (0.31, 0.02) 米"})
+    reply = make_agent(s).handle("红色方块在哪")
+    speech, detail = split_reply(reply)
+    assert speech.startswith("红色方块在桌子中间。") and detail == "A 红色方块 (0.31, 0.02) 米"

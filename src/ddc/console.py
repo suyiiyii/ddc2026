@@ -45,7 +45,7 @@ from urllib.parse import parse_qs, urlparse
 import cv2
 
 from . import voice
-from .agent import STOP_WORDS, _env_engine
+from .agent import STOP_WORDS, _env_engine, spoken
 
 log = logging.getLogger(__name__)
 FRAME_PERIOD = 1 / float(os.environ.get("DDC_CONSOLE_FPS", "10"))  # preview refresh; set DDC_CONSOLE_FPS=0.3 on slow boards (a sim render costs ~1.1 s on the X5 CPU)
@@ -217,11 +217,11 @@ class Console:
             self.busy = False
             self._grab(force=True)
             if not sdk or failed:
-                self.on_speech_chunk(reply)  # after the preface, never over it: one queue
+                self.on_speech_chunk(spoken(reply))  # after the preface, never over it: one queue
 
     def on_speech_chunk(self, text: str) -> None:
         """Queue one segment to be spoken (in order, never overlapping); text only while the page toggle is off."""
-        if self.tts and self.speaker:
+        if text and self.tts and self.speaker:
             self.speaker.say(text)
 
     def _speaking(self, busy: bool) -> None:
@@ -231,7 +231,7 @@ class Console:
     def _preface(self, text: str) -> None:
         """The agent's line before its first tool: shown as the robot's, spoken in the background so the tools start at once."""
         self.emit("preface", text=text)
-        self.on_speech_chunk(text)
+        self.on_speech_chunk(spoken(text))
 
     # -- called from HTTP threads ------------------------------------------------------------------
     def estop(self) -> None:

@@ -121,3 +121,20 @@ def test_too_many_rounds_is_the_native_reply(world, make_agent):
     agent = sdk(make_agent(s, max_steps=2), s)
     assert agent.handle("一直看").startswith(TOO_LONG)
     assert np.isfinite(agent.summary["total_s"])
+
+
+def test_only_the_spoken_part_is_said_without_numbers(world, make_agent):
+    from tests.test_agent import BOARD_REPLY
+
+    s = Script({"content": BOARD_REPLY + "\n详情：A 米色板材 (0.59, -0.04, 0.22) 米"})
+    said = []
+    agent = make_agent(s)
+    agent.on_speech_chunk = said.append
+    reply = sdk(agent, s).handle("桌上有什么")  # streamed: the first response is the reply
+    assert "详情：A 米色板材" in reply
+    text = "".join(said)
+    assert "米色板材" in text and "白色纸片" in text and not any(c.isdigit() for c in text) and "详情" not in text
+    said.clear()  # after a tool: the reply is chunked at the end
+    s.queue += [{"content": "我看一下。", "tool_calls": [call("look")]}, {"content": "剪刀 B 在你右手边，位置 (0.31, 0.12) 米。\n详情：B 剪刀"}]
+    agent.handle("剪刀在哪")
+    assert "".join(said).rstrip("，。") == "我看一下。剪刀在你右手边"  # chunked: the clause with the coordinates says nothing

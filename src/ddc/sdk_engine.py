@@ -30,7 +30,7 @@ from agents.exceptions import MaxTurnsExceeded
 from agents.run_config import ModelInputData
 from openai import AsyncOpenAI
 
-from .agent import ack, tool_schemas
+from .agent import ack, split_reply, spoken, tool_schemas
 
 set_tracing_disabled(True)
 
@@ -44,13 +44,26 @@ def chunks(buf: str) -> tuple[list[str], str]:
     """The complete spoken chunks at the front of ``buf``, and what is left to wait for."""
     out = []
     while True:
-        i = next((k for k, c in enumerate(buf[:CHUNK_MAX]) if c in SPLIT), None)
-        if i is None and len(buf) < CHUNK_MAX:
+        if (cut := _cut(buf)) is None:
             return out, buf
-        cut = CHUNK_MAX if i is None else i + 1
         if c := buf[:cut].strip():
             out.append(c)
         buf = buf[cut:]
+
+
+def _cut(buf: str) -> int | None:
+    """Where the first chunk of ``buf`` ends; never inside brackets: a coordinate tuple stays whole for ``spoken``."""
+    depth, bracket = 0, False
+    for k, c in enumerate(buf):
+        if c in "(（":
+            depth, bracket = depth + 1, True
+        elif c in ")）":
+            depth -= 1
+        elif depth <= 0 and c in SPLIT:
+            return k + 1
+        if k + 1 >= (3 * CHUNK_MAX if bracket else CHUNK_MAX):
+            return k + 1
+    return None
 
 
 class SdkEngine:
@@ -142,8 +155,9 @@ class SdkEngine:
             items = result.to_input_list() + [{"role": "user", "content": t} for t in more]
         reply = a._finish(self._stop or reply, list(self._said))
         say = self._say()
-        if say and reply:  # the rest of the reply: what the first response already spoke is not said twice
-            out, tail = chunks(reply[len(voiced):] if voiced and reply.startswith(voiced) else reply)
+        speech = split_reply(reply)[0]  # the detail after 详情： is shown only
+        if say and speech:  # the rest of the reply: what the first response already spoke is not said twice
+            out, tail = chunks(speech[len(voiced):] if voiced and speech.startswith(voiced) else speech)
             for c in [*out, tail.strip()]:
                 if c:
                     self._speak(say, c)
@@ -154,13 +168,14 @@ class SdkEngine:
         return None if a.overhear else getattr(a, "on_speech_chunk", None)  # overheard: it may be the ignore mark
 
     def _speak(self, say, text: str) -> None:
-        self.agent.runlog.event("speech", text=text)
-        say(text)
+        if text := spoken(text):
+            self.agent.runlog.event("speech", text=text)
+            say(text)
 
     async def _stream(self, result) -> str:
         """Consume the run's events: speech, preface, think. Returns the words already spoken of a final reply."""
         a, say = self.agent, self._say()
-        first, text, buf, called, voiced = True, "", "", False, ""  # first: this round's first model response
+        first, text, fed, called, voiced = True, "", 0, False, ""  # first: this round's first model response; fed: its spoken part chunked
         async for ev in result.stream_events():
             if ev.type != "raw_response_event":
                 continue
@@ -168,7 +183,9 @@ class SdkEngine:
             if d.type == "response.output_text.delta":
                 text += d.delta
                 if first and say:
-                    out, buf = chunks(buf + d.delta)
+                    speech = split_reply(text)[0]
+                    out, rest = chunks(speech[fed:])
+                    fed = len(speech) - len(rest)
                     for c in out:
                         self._speak(say, c)
             elif d.type == "response.output_item.added" and getattr(d.item, "type", "") == "function_call" and not called:
@@ -177,9 +194,8 @@ class SdkEngine:
                     line = text.strip() or ack(d.item.name)
                     a.runlog.event("preface", text=line)
                     if say:
-                        if rest := (buf.strip() if text.strip() else line):
+                        if rest := (split_reply(text)[0][fed:].strip() if text.strip() else line):
                             self._speak(say, rest)
-                        buf = ""
                     if a.on_preface:  # with on_speech_chunk: to show it only, its words are spoken already
                         a.on_preface(line)
             elif d.type == "response.completed":
@@ -188,10 +204,10 @@ class SdkEngine:
                     if a.on_think:
                         a.on_think(text)
                 if first and say and not called:  # the first response is the final reply: spoken already
-                    if buf.strip():
-                        self._speak(say, buf.strip())
-                    voiced = text.strip()
-                first, text, buf, called = False, "", "", False
+                    if rest := split_reply(text)[0][fed:].strip():
+                        self._speak(say, rest)
+                    voiced = split_reply(text.strip())[0]
+                first, text, fed, called = False, "", 0, False
         return voiced
 
     def _tool(self, spec: dict) -> FunctionTool:

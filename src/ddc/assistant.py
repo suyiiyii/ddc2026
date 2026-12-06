@@ -38,7 +38,7 @@ import time
 from pathlib import Path
 
 from . import poses
-from .agent import LLM, STOP_WORDS, Agent
+from .agent import LLM, STOP_WORDS, Agent, spoken
 from .backend import open_rig
 from .drawers import ROUTINES_PATH, TAUGHT_ROUTINES_PATH, DrawerBox, DrawerSkills, Inventory, load_routines
 from .perception import ColorDetector
@@ -76,8 +76,8 @@ class Session:
         log.warning("急停: %s。说或输入“恢复”后继续", why)
 
     def say(self, text: str) -> None:
-        print(f"< {text}", flush=True)
-        if self.speak:
+        print(f"< {text}", flush=True)  # shown whole; only its spoken part is said
+        if self.speak and (text := spoken(text)):
             self._muted(self.speak, text)
 
     def _muted(self, fn, *a) -> None:
@@ -92,7 +92,7 @@ class Session:
     def _preface(self, text: str) -> None:
         """The agent's line before its first tool: spoken while the tools run; the reply waits for it (handle)."""
         print(f"< {text}", flush=True)
-        if self.speak:
+        if self.speak and (text := spoken(text)):
             self._ack = threading.Thread(target=self._muted, args=(self.speak, text), daemon=True)
             self._ack.start()
 
