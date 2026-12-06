@@ -188,6 +188,10 @@ class Console:
                 self._annotate()
                 continue
             self.busy = True
+            if callable(text):  # a console button's motion (ready_pose)
+                text()
+                self.busy = False
+                continue
             self._watched()  # resubscribe before the agent looks
             self.emit("user", text=text)
             t0 = time.monotonic()
@@ -280,6 +284,22 @@ class Console:
             return {"ok": False, "text": text, "error": f"听到“{text}”，但机械臂正忙，等这一句做完"}
         self.inbox.put(text)
         return {"ok": True, "text": text}
+
+    def ready_pose(self) -> bool:
+        """回到 READY: queued like an utterance, so it never runs beside one (the agent thread drives the arm)."""
+        if self.agent is None:
+            return False
+        self.inbox.put(self._ready_pose)
+        return True
+
+    def _ready_pose(self) -> None:
+        m = self.agent.m
+        try:
+            ok = (getattr(m, "recover", None) or m.move_to)("ready")
+        except Exception:  # noqa: BLE001 - e.g. ArmError from the real arm: report, keep serving
+            log.exception("ready pose failed")
+            ok = False
+        self.emit("ready_pose" if ok else "ready_pose_failed", arm_status=self.agent.skills.arm.status()["arm_status"])
 
     def state(self) -> dict:
         a = self.agent
@@ -399,6 +419,8 @@ def make_handler(console: Console, token: str | None, backend: str = "sim"):
                 n = int(self.headers.get("Content-Length") or 0)
                 console.tts = bool(json.loads(self.rfile.read(n) or b"{}").get("on"))
                 return self._json({"ok": True, "tts": console.tts})
+            if path == "/api/ready":
+                return self._json({"ok": console.ready_pose()})
             if path == "/api/say":
                 n = int(self.headers.get("Content-Length") or 0)
                 text = (json.loads(self.rfile.read(n) or b"{}").get("text") or "").strip()
@@ -424,7 +446,7 @@ PAGE = """<!doctype html>
 header{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--line)}
 h1{font-size:18px;margin:0;flex:1}#status{color:var(--mute);font-size:14px}
 button{font:inherit;border:0;border-radius:8px;padding:8px 14px;cursor:pointer}
-#estop{background:var(--bad);color:#fff;font-weight:700;padding:10px 22px}#resume{background:var(--line);color:var(--ink)}#resume.hot{background:var(--accent);color:#fff;font-weight:700;outline:3px solid var(--accent);outline-offset:2px}#ntnote{font-weight:700}
+#estop{background:var(--bad);color:#fff;font-weight:700;padding:10px 22px}#resume,#ready{background:var(--line);color:var(--ink)}#resume.hot{background:var(--accent);color:#fff;font-weight:700;outline:3px solid var(--accent);outline-offset:2px}#ntnote{font-weight:700}
 main{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:14px;padding:14px 16px}
 @media (max-width:820px){main{grid-template-columns:1fr}}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px}
@@ -439,7 +461,7 @@ form{display:flex;gap:8px;margin-top:10px}input{flex:1;font:inherit;padding:8px 
 .banner.live{padding:12px 16px;font-size:22px;background:repeating-linear-gradient(135deg,#c0392b 0 24px,#a52a1f 24px 48px)}
 </style></head><body>
 <p class="banner {{BANNER_CLASS}}">{{BANNER}}</p>
-<header><h1>有求臂应 · 控制台</h1><span id="status">连接中…</span><span id="ronote" class="bad" hidden>只读：本页不能停机械臂，真机急停请用硬件急停按钮或队友控制端</span><span id="ntnote" class="bad" hidden>机械臂未接管，点「恢复」</span><button id="resume">恢复</button><button id="estop">急停</button></header>
+<header><h1>有求臂应 · 控制台</h1><span id="status">连接中…</span><span id="ronote" class="bad" hidden>只读：本页不能停机械臂，真机急停请用硬件急停按钮或队友控制端</span><span id="ntnote" class="bad" hidden>机械臂未接管，点「恢复」</span><button id="resume">恢复</button><button id="ready">回到 READY</button><button id="estop">急停</button></header>
 <main>
 <section class="card"><div class="cams"><div><p id="overhead-label">俯拍</p><img id="overhead" alt="俯拍画面"></div><div><p>腕部</p><img id="wrist" alt="腕部画面"></div></div>
 <div class="det" hidden><p>世界模型（框上是编号和名字置信度，... = 命名中）</p><img id="detect" alt="识别结果"></div>
@@ -463,7 +485,8 @@ function show(e){const t=new Date(e.t*1000).toLocaleTimeString();
  else if(e.kind==='reply')line('reply',t+' 机械臂：'+e.text+'（'+e.seconds+' s）');
  else if(e.kind==='summary')line('think',e.text);
  else if(e.kind==='ptt_expired')line('bad',t+' 按住说话超过 30 秒没有松开，已自动结束，没有交给机械臂：'+e.text);
- else if(e.kind==='estop')line('bad',t+' 已急停');else if(e.kind==='resume')line('okc',t+' 已恢复');else if(e.kind==='resume_failed')line('bad',t+' 恢复失败，仍在急停');}
+ else if(e.kind==='estop')line('bad',t+' 已急停');else if(e.kind==='resume')line('okc',t+' 已恢复');else if(e.kind==='resume_failed')line('bad',t+' 恢复失败，仍在急停');
+ else if(e.kind==='ready_pose')line('okc',t+' 已回到 READY');else if(e.kind==='ready_pose_failed')line('bad',t+' 没回到 READY：机械臂 '+e.arm_status);}
 async function poll(){try{const ev=await (await fetch(q('/api/events?after='+after),{headers:H})).json();
  if(Array.isArray(ev))for(const e of ev){show(e);after=e.seq}
  const s=await (await fetch(q('/api/state'),{headers:H})).json();
@@ -471,7 +494,7 @@ async function poll(){try{const ev=await (await fetch(q('/api/events?after='+aft
  const nt=s.arm_status==='NOT_TAKEN_OVER';document.getElementById('ntnote').hidden=!nt;document.getElementById('resume').classList.toggle('hot',nt);
  if(s.global_cam==='wrist'&&!s.readonly)document.getElementById('overhead-label').textContent='腕部相机（当全局相机用，每句话先到扫描位拍）';
  if(s.readonly){document.getElementById('overhead-label').textContent='腕部相机（实时，只读模式下当桌面相机用）';
-  for(const id of ['estop','resume'])document.getElementById(id).hidden=true;document.getElementById('ronote').hidden=false}
+  for(const id of ['estop','resume','ready'])document.getElementById(id).hidden=true;document.getElementById('ronote').hidden=false}
  if(s.tts!==null&&s.tts!==undefined){document.getElementById('ttsl').hidden=false;document.getElementById('tts').checked=s.tts}
  if(s.speaking)document.getElementById('status').textContent+=' · 播报中';
  document.getElementById('objs').textContent=s.objects&&s.objects.length?'世界模型 v'+s.version+'：'+s.objects.map(o=>o.id+' '+o.name+' '+o.position_m.join(',')).join('　'):'';
@@ -502,6 +525,7 @@ document.getElementById('tts').onchange=e=>fetch(q('/api/tts'),{method:'POST',he
 setInterval(async()=>{if(!pttP)return;try{const s=await (await fetch(q('/api/state'),{headers:H})).json();if(s.listening)heard.textContent='正在听：'+s.listening}catch(e){}},300);
 document.getElementById('estop').onclick=()=>fetch(q('/api/estop'),{method:'POST',headers:H});
 document.getElementById('resume').onclick=()=>fetch(q('/api/resume'),{method:'POST',headers:H});
+document.getElementById('ready').onclick=()=>fetch(q('/api/ready'),{method:'POST',headers:H});
 </script></body></html>
 """
 

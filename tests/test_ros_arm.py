@@ -341,6 +341,8 @@ def test_owner_zone_limits_flange_and_camera(tmp_path):
     assert "z 0.1" in zone.why_not([0.3, 0.01, 0.1])
     assert "r 0.100" in zone.why_not([0.1, 0.001, 0.2])
     assert rb.Zone.load(tmp_path / "missing.json") is None
+    assert zone.excess([0.3, 0.01, 0.2]) == 0 and 0 < zone.excess([0.3, -0.01, 0.2]) < zone.excess([0.3, -0.05, 0.2])
+    assert zone.excess([0.3, 0.01, 0.1]) == pytest.approx(0.05)
     arm, state, ros = make(zone=p)
     assert arm.zone is not None
     assert arm.move_j(robot.READY_JOINTS + np.array([0.05, 0, 0, 0, 0, 0])) is True  # flange and camera (19 deg) stay in
@@ -412,6 +414,35 @@ def test_move_p_goes_through_ik_but_not_far():
     n = len(ros.sent)
     assert arm.move_p(rb.fk(robot.READY_JOINTS + np.array([-1.7, 0, 0, 0, 0, 0]))) is False  # joint 1 would swing 1.7 rad
     assert arm.status()["arm_status"] == "IK_TOO_FAR" and len(ros.sent) == n
+
+
+# -- recovery: back into the region ----------------------------------------------------------------
+
+OUT = robot.READY_JOINTS + np.array([0, 0.8, 0, 0, 0, 0])  # fingertips under the box floor
+
+
+def test_recover_to_ready_from_outside_only_ever_gets_closer():
+    arm, state, ros = make(state=FakeState(q=OUT))
+    assert arm._why_outside(OUT, 0.08)
+    assert arm.move_j(robot.READY_JOINTS) is False and ros.sent == []  # a normal move from outside: still refused
+    assert arm.status()["arm_status"] == "OUTSIDE_SAFETY_BOX"
+    assert arm.recover(robot.READY_JOINTS) is True
+    np.testing.assert_allclose(state.q, robot.READY_JOINTS, atol=1e-6)
+    v = [arm._violation(m.position, 0.08) for m in ros.sent if m.name == list(rb.JOINT_NAMES)]
+    k = next(i for i, x in enumerate(v) if x == 0)
+    assert k > 0 and all(b < a for a, b in zip(v[:k], v[1:k + 1])) and not any(v[k:])  # less outside each point, then inside
+    assert arm.recover(robot.READY_JOINTS) is False and "only for an arm outside" in arm.detail  # inside: move_j's job
+
+
+def test_recover_refuses_a_path_that_gets_further_out():
+    arm, state, ros = make(state=FakeState(q=OUT))
+    assert arm.recover(OUT + np.array([0, 0.1, 0, 0, 0, 0])) is False  # deeper under the floor
+    assert arm.status()["arm_status"] == "OUTSIDE_SAFETY_BOX" and "recovering" in arm.detail and ros.sent == []
+
+
+def test_recover_still_needs_the_take_over():
+    arm, state, ros = make(state=FakeState(q=OUT), take_over=False)
+    assert arm.recover(robot.READY_JOINTS) is False and arm.status()["arm_status"] == "NOT_TAKEN_OVER" and ros.sent == []
 
 
 # -- gripper ---------------------------------------------------------------------------------------

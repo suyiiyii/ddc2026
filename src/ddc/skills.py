@@ -151,6 +151,17 @@ class Skills:
                 return False
         return self.arm.move_j(q)
 
+    def recover(self, name: str) -> bool:
+        """``go_pose`` to "ready" or "park" (no other pose); refused because the arm is outside the safety region,
+        the arm's ``recover()`` (RosArm: back in only ever getting closer to the region)."""
+        if name not in ("ready", "park"):
+            raise ValueError(f"recover goes to ready or park, not {name!r}")
+        self._refused = self.infeasible = None
+        if self.go_pose(name):
+            return True
+        rec = getattr(self.arm, "recover", None)
+        return rec is not None and self.arm.status()["arm_status"] == "OUTSIDE_SAFETY_BOX" and rec(self.poses[name])
+
     def _yaw(self) -> float:
         """Current tool yaw for top-down moves (keeps joint 6 from spinning between steps)."""
         x = self.tcp_pose()[:3, 0]

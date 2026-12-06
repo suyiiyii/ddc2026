@@ -63,7 +63,7 @@ SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，队友�
 
 IGNORE = "<忽略>"
 STOP_WORDS = ("停", "别动", "stop", "Stop", "STOP")  # a sentence with one of these never makes the arm move on its own
-SETTLE_OK = ("NORMAL", "NO_SOLUTION")  # arm_status in which the agent still moves on its own (put down, park)
+SETTLE_OK = ("NORMAL", "NO_SOLUTION", "OUTSIDE_SAFETY_BOX")  # arm_status in which the agent still moves on its own (put down, park)
 OVERHEAR = f"""
 - 你在持续收音，会听到队友之间的闲聊，转写可能有错字。只有当这句话是对你说的（叫了"小臂"，或明显是要机械臂做事、在问你问题）才处理；否则不要调用工具，只回复 {IGNORE}"""
 
@@ -371,7 +371,7 @@ class Agent:
         if not self._pointed and park is not None and np.max(np.abs(self.skills.arm.joint_angles() - park)) > 0.05:
             if (why := self._fault()) is not None:
                 return reply + f"（机械臂报{why}，没有回待命位置。）"
-            self._auto("settle", {"to": "park"}, lambda: {"ok": self.m.move_to("park")})
+            self._auto("settle", {"to": "park"}, lambda: {"ok": (getattr(self.m, "recover", None) or self.m.move_to)("park")})
         if not self.scan_pose:  # a look from the scan pose would leave the arm there: the next utterance looks first
             self._perceive("settle")
         return reply

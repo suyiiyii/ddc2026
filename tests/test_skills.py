@@ -101,6 +101,12 @@ def test_release_at_named_pose_state_and_stop(world, skills):
     assert skills.move_to("park") and skills.state()["motion_status"] == "REACH_TARGET_POS_SUCCESSFULLY"
 
 
+def test_recover_goes_to_ready_or_park_only(skills):
+    with pytest.raises(ValueError):
+        skills.recover("hand_over")
+    assert skills.recover("ready")  # sim arm: no safety region, a plain go_pose
+
+
 def test_unreachable_targets_report_no_solution(skills):
     # Inside the workspace ring but above top-down reach (~0.19 m): our IK finds no solution.
     assert not skills.move_to((0.30, 0.0, 0.25))

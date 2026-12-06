@@ -410,6 +410,18 @@ class Zone:
             return f"z {z:.3f} outside {s['zmin']}..{s['zmax']} (sector {s['az0']:.0f})"
         return None
 
+    def excess(self, p) -> float:
+        """How far (m) ``p`` is outside the zone, 0 inside: to the nearest dragged sector (arc), its radii and z."""
+        x, y, z = map(float, p)
+        r, a = math.hypot(x, y), math.degrees(math.atan2(y, x)) + 180.0
+        best = math.inf
+        for k, s in enumerate(self.sectors):
+            if s is not None:
+                gap = max(0.0, abs((a - (k + 0.5) * self.sec + 180.0) % 360.0 - 180.0) - self.sec / 2)
+                out = r * math.radians(gap) + max(0.0, z - s["zmax"], s["zmin"] - z)
+                best = min(best, out + (max(0.0, r - s["rmax"]) if s["rmax"] is not None else 0.0))
+        return best + max(0.0, self.r_min - r)
+
 
 def fk(joints) -> np.ndarray:
     """``T_base_flange`` from the PiPER-X modified-DH model (pyAgxArm's, what the firmware uses)."""
@@ -595,14 +607,17 @@ class RosArm(ReadOnlyArm):
         w = self.state.status()["gripper_width"]
         return max(robot.GRIPPER_MAX_WIDTH if w is None else w, target)
 
-    def _why_outside(self, joints, opening: float) -> str | None:
-        """Both fingertips (half the opening + pad, at the actual wrist yaw/tilt), the flange origin and the
-        wrist camera must be inside the box and within MAX_RADIUS; flange and camera also inside the zone."""
+    def _points(self, joints, opening: float) -> dict:
         T = fk(joints)
         R, o = T[:3, :3], T[:3, 3]
         half = opening / 2 + FINGER_PAD
-        pts = {"fingertip +x": o + R @ [half, 0.0, robot.FINGERTIP_Z], "fingertip -x": o + R @ [-half, 0.0, robot.FINGERTIP_Z],
-               "flange": o, "camera": o + R @ self.camera}
+        return {"fingertip +x": o + R @ [half, 0.0, robot.FINGERTIP_Z], "fingertip -x": o + R @ [-half, 0.0, robot.FINGERTIP_Z],
+                "flange": o, "camera": o + R @ self.camera}
+
+    def _why_outside(self, joints, opening: float) -> str | None:
+        """Both fingertips (half the opening + pad, at the actual wrist yaw/tilt), the flange origin and the
+        wrist camera must be inside the box and within MAX_RADIUS; flange and camera also inside the zone."""
+        pts = self._points(joints, opening)
         lo, hi = self.box
         for name, p in pts.items():
             if np.any(p < lo) or np.any(p > hi):
@@ -613,6 +628,14 @@ class RosArm(ReadOnlyArm):
             if why := self.zone.why_not(pts[name]):
                 return f"{name} outside the owner's zone: {why}"
         return None
+
+    def _violation(self, joints, opening: float) -> float:
+        """How far (m, summed over ``_why_outside``'s points) ``joints`` are outside the safety region; 0 inside."""
+        lo, hi = self.box
+        pts = self._points(joints, opening)
+        v = sum(float(np.sum(np.maximum(lo - p, 0) + np.maximum(p - hi, 0))) + max(0.0, math.hypot(p[0], p[1]) - MAX_RADIUS)
+                for p in pts.values())
+        return v + sum(self.zone.excess(pts[n]) for n in ("flange", "camera")) if self.zone else v
 
     def _send(self, joints) -> bool:
         msg = self._JointState(name=list(JOINT_NAMES), position=[float(v) for v in joints])
@@ -627,7 +650,16 @@ class RosArm(ReadOnlyArm):
         self._send(self.joint_angles())
 
     # -- motion ----------------------------------------------------------------------------------
-    def move_j(self, joints, timeout: float = 10.0) -> bool:
+    def recover(self, joints, timeout: float = 10.0) -> bool:
+        """``move_j`` back to READY or park (only those: ``Skills.recover``) from a pose outside the safety
+        region, which ``move_j`` refuses: while outside, every streamed point must be less outside than the one
+        before (``_violation``); once one is inside, the normal check for the rest. Refused when already inside
+        (``go_pose`` was refused for its own path, e.g. the rise to transit height: no shortcut around it)."""
+        if self._why_outside(self.joint_angles(), self._opening()) is None:
+            return self._refuse("OUTSIDE_SAFETY_BOX", "recover() is only for an arm outside the safety region")
+        return self.move_j(joints, timeout, _recover=True)
+
+    def move_j(self, joints, timeout: float = 10.0, _recover: bool = False) -> bool:
         """Stream a low-speed joint path to ``joints``; True once within ``joint_tolerance``. ``timeout``
         counts after the path is sent (the path itself takes as long as the speed limit needs)."""
         target, lim = np.asarray(joints, float), robot.JOINT_LIMITS
@@ -639,9 +671,19 @@ class RosArm(ReadOnlyArm):
         q0, opening = self.joint_angles(), self._opening()
         n = max(1, math.ceil(1.875 * np.max(np.abs(target - q0)) / self.max_speed * self.RATE))
         path = [q0 + s * (target - q0) for s in quintic(np.arange(1, n + 1) / n)]
+        prev = self._violation(q0, opening) if _recover and self._why_outside(q0, opening) else None
         for q in path:
-            if why := self._why_outside(q, opening):
+            why = self._why_outside(q, opening)
+            if why and prev is not None:  # recovering: still outside, but less than the point before
+                if (v := self._violation(q, opening)) < prev:
+                    prev = v
+                    continue
+                why = f"recovering: {v:.4f} m outside, not less than {prev:.4f} m before ({why})"
+            if why:
                 return self._refuse("OUTSIDE_SAFETY_BOX", why)
+            prev = None  # inside: the normal check from here on
+        if prev is not None:
+            return self._refuse("OUTSIDE_SAFETY_BOX", "recovering: the path never gets back inside")
         self._refused, self.detail = None, ""
         for q in path:
             if (why := self._abort(q)) or not self._send(q):

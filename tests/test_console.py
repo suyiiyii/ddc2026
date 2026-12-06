@@ -28,6 +28,10 @@ class FakeArm:
     def status(self):
         return {"arm_status": "EMERGENCY_STOP" if self.halted else "NORMAL"}
 
+    def recover(self, name):
+        self.recovered = name
+        return True
+
 
 class FakeAgent:
     def __init__(self):
@@ -75,6 +79,13 @@ def test_estop_and_resume():
     assert req(base + "/api/state")["halted"] is True and req(base + "/api/state")["arm_status"] == "EMERGENCY_STOP"
     assert req(base + "/api/resume", {}) == {"ok": True}
     assert req(base + "/api/state")["halted"] is False and req(base + "/api/state")["arm_status"] == "NORMAL"
+
+
+def test_ready_button_runs_recover_on_the_agent_thread():
+    console, base = serve()
+    assert req(base + "/api/ready", {}) == {"ok": True}
+    wait_for(lambda: any(e["kind"] == "ready_pose" for e in req(base + "/api/events?after=-1")))
+    assert console.agent.m.recovered == "ready"
 
 
 def test_failed_resume_is_reported():
