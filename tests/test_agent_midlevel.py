@@ -150,3 +150,11 @@ def test_tool_sets_by_mode(make_agent):
     for name, args in [("move_tcp", {"x": 0.3, "y": 0, "z": 0.1}), ("nudge", {"dz": 0.01}), ("set_gripper", {"width_m": 0.05}),
                        ("go_pose", {"name": "ready"}), ("save_pose", {"name": "x"})]:
         assert agent.run_tool(name, args) == {"ok": False, "error": "只读模式：机械臂不能动"}
+
+
+def test_queries_and_the_gripper_leave_the_arm_where_it_is(world, make_agent):
+    s = Script({"tool_calls": [call("get_state"), call("set_gripper", "c2", width_m=0.05)]}, {"content": "好了。"})
+    agent = make_agent(s)
+    here = ready_and_looked(agent)
+    agent.handle("张开夹爪到 5 厘米")
+    np.testing.assert_allclose(agent.skills.tcp_pose()[:3, 3], here, atol=0.003)  # not parked

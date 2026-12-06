@@ -1229,6 +1229,7 @@ class Agent:
 
     # -- mid-level tools -------------------------------------------------------------------------
     def _t_get_state(self) -> dict:
+        self._pointed = True  # mid-level tools (even queries) leave the arm where it is: settle does not park it away
         st, arm = self.m.state(), self.skills.arm
         T = self.skills.tcp_pose()
         tip = (arm.flange_pose() @ [0.0, 0.0, robot.FINGERTIP_Z, 1.0])[:3]
@@ -1242,12 +1243,14 @@ class Agent:
                 "pose": next((k for k, v in self.skills.poses.items() if np.max(np.abs(q - v)) < 0.05), None)}
 
     def _t_height_at(self, x, y) -> dict:
+        self._pointed = True
         if (why := self._unseen()) is not None:
             return why
         top, what = self._top_at(np.array([float(x), float(y)]), PROBE_R_M)
         return {"ok": True, "top_m": round(top, 3), "what": what or "桌面"}
 
     def _t_grasp_options(self, target: str) -> dict:
+        self._pointed = True  # a pick after it still parks (pick resets this)
         hit = self._target("grasp_options", target)
         if isinstance(hit, dict):
             return hit
@@ -1314,6 +1317,7 @@ class Agent:
         return None
 
     def _t_set_gripper(self, width_m, force_n=None) -> dict:
+        self._pointed = True
         w, f = float(width_m), 1.0 if force_n is None else float(force_n)
         if not 0.0 <= w <= robot.GRIPPER_MAX_WIDTH:
             return {"ok": False, "error": f"开口要在 0 到 {robot.GRIPPER_MAX_WIDTH * 100:.1f} 厘米之间"}
@@ -1339,6 +1343,7 @@ class Agent:
         return {"ok": True, "pose": name}
 
     def _t_save_pose(self, name: str) -> dict:
+        self._pointed = True
         name = name.strip()
         if not name or name in FIXED_POSES:
             return {"ok": False, "error": f"位姿名不能为空，也不能是 {'、'.join(sorted(FIXED_POSES))}（系统自己要用）"}
