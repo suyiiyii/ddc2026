@@ -137,7 +137,8 @@ TOOLS += [
 ]
 _SHOVE = ("，沿水平方向 direction_deg（基座坐标系，0 = +x 离开底座，90 = +y）直线走 distance_m 米（最多 0.10），夹爪朝向保持现在的。"
           "height_m 可选：先竖直降 / 升到指尖离桌这么高（不低于 0.005）再走，不填保持现在的高度。降的那一段和走的那一段都要求指尖离桌面 5 毫米以上、"
-          "离其他物体顶面 2 厘米以上；走的那一段不算 target 这个物体（它就是被推的那个）。做不到就拒绝并说明原因。")
+          "离其他物体顶面 2 厘米以上；走的那一段不算 target 这个物体（它就是被推的那个），但必须真的碰到它（指尖低于它的顶面、路径经过它）。"
+          "做法：先 move_tcp / nudge 到它旁边的空地上方（离它 2 厘米以上），再调用这个工具并用 height_m 降到比它顶面低。做不到就拒绝并说明原因。")
 TOOLS += [
     ("push", "合上手指，用指尖把 target 这个物体推走" + _SHOVE,
      {"target": TARGET, "direction_deg": {"type": "number"}, "distance_m": {"type": "number"}, "height_m": {"type": "number", "description": "可选：指尖离桌高度，米"}}),
@@ -1364,9 +1365,12 @@ class Agent:
             return first
         T_low = T.copy()
         T_low[:3, 3] = low
-        second = self._line(T_low, low + d * np.array([np.cos(heading), np.sin(heading), 0.0]), skip=k, table=TABLE_MIN_M)
+        end = low + d * np.array([np.cos(heading), np.sin(heading), 0.0])
+        second = self._line(T_low, end, skip=k, table=TABLE_MIN_M)
         if isinstance(second, dict):
             return second
+        if k is not None and (why := self._misses(k, low, end, tip, 0.0 if kind == "push" else None)) is not None:
+            return {"ok": False, "error": why}
         if dry:
             return self._reach(first, second)
         if kind == "push" and not self.skills.arm.set_gripper(0.0):
@@ -1378,6 +1382,23 @@ class Agent:
             elif not self.scan_pose:  # shortcut: on the scan-pose camera the next utterance's look catches up
                 self._perceive(kind)
         return {**res, **({"id": k} if k else {})}
+
+    def _misses(self, k: str, a: np.ndarray, b: np.ndarray, tip_dz: float, width: float | None) -> str | None:
+        """Why the fingertips going from TCP ``a`` to ``b`` (fingertips ``tip_dz`` under the TCP, the gripper ``width``
+        open; None: as now) never meet object ``k``: none of its points within their span of the path and above them."""
+        t = self.world.get(k)
+        P = self._points(t)
+        if width is None:
+            width = self.skills.arm.status().get("gripper_width") or 0.0
+        ab = (b - a)[:2]
+        s = np.clip((P[:, :2] - a[:2]) @ ab / max(float(ab @ ab), 1e-12), 0.0, 1.0)
+        near = np.linalg.norm(P[:, :2] - (a[:2] + s[:, None] * ab), axis=1) <= width / 2 + planning.FINGER_T
+        tip_z = a[2] + tip_dz
+        if (near & (P[:, 2] > tip_z + 0.003)).any():
+            return None
+        top = float(P[:, 2].max())
+        return (f"这样走碰不到 {k}（{t.name or '命名中'}）：指尖离桌 {tip_z * 100:.1f} 厘米，它顶面 {top * 100:.1f} 厘米，"
+                "路径还要经过它。先移到它旁边的空地上方（离它 2 厘米以上），再用 height_m 降到比它顶面低")
 
     def _go(self, *lines) -> dict:
         """Drive the checked ``_line`` moves one after the other; the first refusal is the answer."""

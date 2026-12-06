@@ -233,7 +233,7 @@ def test_dry_run_checks_like_the_real_call_without_moving(world, make_agent):
     assert dry("nudge", dx=0.08, dy=0.08) == agent.run_tool("nudge", {"dx": 0.08, "dy": 0.08})  # same refusal
     assert dry("nudge", dz=-0.07)["ok"] and dry("nudge", tilt=40)["error"] == agent.run_tool("nudge", {"tilt": 40})["error"]
     assert dry("go_pose", name="park")["ok"] and "没有叫" in dry("go_pose", name="x")["error"]
-    assert dry("push", target="B", direction_deg=0, distance_m=0.03)["ok"]
+    assert "碰不到 B" in dry("push", target="B", direction_deg=0, distance_m=0.03)["error"]  # from ready: over it
     assert dry("pick", target="B")["ok"] and "手里没有东西" in dry("place", where="user")["error"]
     assert "只能检查" in dry("set_gripper", width_m=0.0)["error"]
     np.testing.assert_allclose(world.arm.joint_angles(), q, atol=1e-3)  # nothing moved
@@ -273,3 +273,14 @@ def test_the_height_map_counts_and_a_pushed_object_is_left_out_of_it(world, make
     assert agent._top_at(block[:2], 0.01) == (pytest.approx(0.05), "桌上的东西（高度图）")
     assert agent._top_at(block[:2], 0.01, skip="B") == (0.0, None)
     assert agent._top_at(block[:2] + [0.0, 0.08], 0.01, skip="B") == (pytest.approx(0.03), "桌上的东西（高度图）")
+
+
+def test_push_that_would_miss_the_object_is_refused(world, make_agent):
+    agent = make_agent(Script())
+    ready_and_looked(agent)
+    assert agent.run_tool("nudge", {"dy": 0.10})["ok"] and agent.run_tool("move_tcp", {"x": 0.245, "y": 0.10, "z": 0.10})["ok"]
+    assert agent.run_tool("set_gripper", {"width_m": 0.0})["ok"]  # else the open fingers' descent is already too close to it
+    over = agent.run_tool("push", {"target": "B", "direction_deg": 0, "distance_m": 0.06, "height_m": 0.05})  # over its 4 cm top
+    assert not over["ok"] and "碰不到 B" in over["error"]
+    aside = agent.run_tool("push", {"target": "B", "direction_deg": 90, "distance_m": 0.06, "height_m": 0.01})  # beside it, not at it
+    assert not aside["ok"] and "碰不到 B" in aside["error"]
