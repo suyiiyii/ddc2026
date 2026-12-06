@@ -14,9 +14,10 @@ E-stop while the arm moves: say "停" (with --voice), or Ctrl+C. Say or type "�
 
 --perception: world = 世界模型 (YOLOE fast layer + background naming); color / vlm / yoloe / hybrid = the
 detector looks on demand when the Agent asks.
---overview (env DDC_OVERVIEW): which camera the world model's global view comes from. overhead = the fixed
+--overview (env DDC_OVERVIEW): which camera the world model's global view comes from. overhead = the
 overhead camera with the arm parked out of its view (default whenever the rig has one: sim, real, and ros once
-calib/handeye.json has T_base_overhead); wrist = the arm's wrist camera from the taught "scan" pose at the start
+calib/handeye.json has overhead_tapes or T_base_overhead; with overhead_tapes the 335's pose is solved live from the
+two red tapes on the base plate, and if they cannot be found at start the global view falls back to wrist); wrist = the arm's wrist camera from the taught "scan" pose at the start
 of every utterance (default on a rig without the overhead camera). DDC_CLOSEUP=on|off (default on): the close-up look before each grasp.
 Every run logs to runs/<time>/ (see ddc.runlog; replay with ``python -m ddc.trace runs/<time>``).
 
@@ -174,6 +175,13 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
     if overview not in rig.cameras:  # only an explicit choice gets here: the default picks a camera the rig has
         raise SystemExit(f"全局视角 {overview}：{rig.backend} 没有这台相机（有 {sorted(rig.cameras)}）"
                          + ("；335 要先标定 python -m ddc.calibrate overhead --via-wrist" if overview == "overhead" else ""))
+    live = rig.cameras.get("overhead")
+    if overview == "overhead" and hasattr(live, "register") and not live.register():
+        # The 335 is placed from the base-plate tapes (tapes.py): not seen now (moved, covered) -> the wrist camera.
+        if "wrist" not in rig.cameras:
+            raise SystemExit(f"335 配准不上（{live.registration.quality}），也没有腕部相机可替")
+        log.warning("335 配准不上（%s）：全局视角改用腕部相机", live.registration.quality)
+        overview = "wrist"
     close_up = os.environ.get("DDC_CLOSEUP", "on")
     if close_up not in ("on", "off"):
         raise ValueError(f"DDC_CLOSEUP must be on or off, got {close_up!r}")

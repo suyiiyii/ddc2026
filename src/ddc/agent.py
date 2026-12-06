@@ -695,6 +695,8 @@ class Agent:
                 return
             extra["scan_s"] = round(time.monotonic() - t0, 3)
         if (self.fast.step() if fresh else self.fast.maybe_step()) is not None:
+            if (reg := getattr(getattr(self.fast, "camera", None), "registration", None)) is not None:
+                extra["overhead_reg"] = reg.quality  # live 335 pose from the base-plate tapes (tapes.py)
             self.runlog.event("perceive", after=why, seconds=round(self.fast.seconds, 3), version=self.world.version, **extra)
             if getattr(self.world.frame, "depth_m", None) is not None:  # the mid-level tools' height map too, the arm as it is now
                 if wait:

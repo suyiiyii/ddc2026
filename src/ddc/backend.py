@@ -2,8 +2,9 @@
 
 ``ros-readonly`` reads the cameras and arm state from the teammate's ROS 2 topics on the S100P and never
 moves the arm (``ros_backend.ReadOnlyArm``). Cameras: the wrist one (``/wrist``; ``T_base_wrist``: the live
-flange pose x calibrated ``T_flange_wrist`` on every look) and, once calib/handeye.json has ``T_base_overhead``,
-the overhead 335 (``/top``), which is then the agent's global view; without it the wrist camera stands in
+flange pose x calibrated ``T_flange_wrist`` on every look) and, once calib/handeye.json has ``overhead_tapes`` (its
+pose solved live from two tapes on the base plate, ``tapes.py``) or a fixed ``T_base_overhead``, the overhead 335
+(``/top``), which is then the agent's global view; without it the wrist camera stands in
 (``assistant.build_agent``: from the taught scan pose when the arm may move). ``ros`` is the same rig with
 an arm that moves (``ros_backend.RosArm``, through the agx_arm_ros driver); it needs
 ``confirm_motion=True`` (``--i-am-at-estop``: someone stands at the e-stop), see docs/real-arm.md.
@@ -44,10 +45,15 @@ class Rig:
     _closers: list[Callable[[], None]] = field(default_factory=list)
     _sim_T: np.ndarray | None = None  # sim: overhead extrinsics from the sim calibration run
 
-    def T_base_overhead(self, path: Path | None = None) -> np.ndarray:
+    def T_base_overhead(self, path: Path | None = None) -> np.ndarray | Callable[[], np.ndarray]:
         """Calibrated overhead extrinsics from ``path`` (default: calib/handeye.json on hardware). The sim,
         without a path, calibrates like the real rig (board in the gripper, once per rig), never reading the
-        camera's true pose."""
+        camera's true pose. An overhead registered live from the base-plate tapes (``tapes.LiveOverhead``) gives
+        its per-frame pose, a callable like ``T_base_wrist``."""
+        from .tapes import LiveOverhead
+
+        if path is None and isinstance(cam := self.cameras.get("overhead"), LiveOverhead):
+            return cam.T
         if path is None and self.world is not None:
             if self._sim_T is None:
                 from .sim.world import calibrated_overhead
@@ -207,18 +213,23 @@ def open_rig(backend: str, board: str | None = None, drawers: bool = False, scen
                       grip_force=(0.5, float(env("DDC_ROS_GRIP_FORCE_MAX", "1.5"))))
                if backend == "ros" else ReadOnlyArm(RosArmState()))
         rig = Rig(backend, arm, {}, None, [arm.close])  # extrinsics: Rig.T_base_wrist / Rig.T_base_overhead
-        # The overhead 335 (/top) only once calibrated: without T_base_overhead its frames could not be placed.
+        # The overhead 335 (/top) only once it can be placed: live from the base-plate tapes (overhead_tapes, the 335
+        # has no fixed mount: tapes.py), else a one-off T_base_overhead.
         cams = {"wrist": "/wrist"}
-        if "T_base_overhead" in extrinsics:
+        if "overhead_tapes" in extrinsics or "T_base_overhead" in extrinsics:
             cams["overhead"] = "/top"
         else:
-            log.warning("%s has no T_base_overhead: ros rig without the overhead camera (python -m ddc.calibrate overhead --via-wrist)",
-                        calib.DEFAULT_PATH)
+            log.warning("%s has neither overhead_tapes nor T_base_overhead: ros rig without the overhead camera "
+                        "(python -m ddc.calibrate tapes)", calib.DEFAULT_PATH)
         try:
             for name, prefix in cams.items():
                 cam = RosCamera(name, prefix)
-                rig.cameras[name] = cam
                 rig._closers.append(cam.close)
+                if name == "overhead" and "overhead_tapes" in extrinsics:
+                    from .tapes import LiveOverhead, TapeRegistration
+
+                    cam = LiveOverhead(cam, TapeRegistration(extrinsics["overhead_tapes"]))
+                rig.cameras[name] = cam
         except Exception:
             rig.close()
             raise

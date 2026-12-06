@@ -104,7 +104,7 @@ DDC_CONSOLE_TOKEN_REAL=... python3 -m ddc.console --backend ros --i-am-at-estop 
 | `DDC_AGENT_ENGINE` | `native` / `sdk` | 对话引擎；`sdk` = OpenAI Agents SDK，流式开口、中途插话 |
 | `DDC_FAST` | `yoloe` / `geometry` / `catalog` | 世界模型快层：YOLOE 分割 / 深度占用优先 / 预定义物品清单（`calib/catalog.json`，`DDC_CATALOG` 可换） |
 | `DDC_CATALOG_MODEL`、`DDC_NAMER_MODEL` | `qwen4-max` | 清单找框 / 后台命名用的视觉模型 |
-| `DDC_OVERVIEW` | `overhead` / `wrist` | 全局视角来自俯拍 335 还是腕部 305（有俯拍外参时默认 overhead） |
+| `DDC_OVERVIEW` | `overhead` / `wrist` | 全局视角来自俯拍 335 还是腕部 305（有俯拍外参或 `overhead_tapes` 时默认 overhead；有胶带时 335 位姿按底座板两块红胶带实时解，启动配不上自动改 wrist，见 docs/real-arm.md 7.1） |
 | `DDC_CLOSEUP` | `on` / `off` | 抓前腕部相机凑近复检 |
 | `DDC_AGENT_IMAGE` | `on` / `off` | 对话模型每轮是否看一张带编号的全局图 |
 | `DDC_LISTEN` | `off` / `on` | 控制台启动即开旁听 |

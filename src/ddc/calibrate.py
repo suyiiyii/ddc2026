@@ -3,6 +3,15 @@
     python -m ddc.calibrate overhead --backend sim      # board in the gripper
     python -m ddc.calibrate wrist    --backend ros --i-am-at-estop   # S100P: board flat on the table
     python -m ddc.calibrate overhead --via-wrist                      # S100P 335: read-only, chained through the wrist
+    python -m ddc.calibrate tapes                                     # S100P: the two base-plate tapes, read-only (teach mode)
+    python -m ddc.calibrate tapes --backend ros --i-am-at-estop       # the same, the arm takes the wrist camera there
+    python -m ddc.calibrate tapes --set "x,y,z;x,y,z"                 # or typed in (base frame, m)
+
+``tapes``: the 335 has no fixed mount (主人 12-06), so its pose is solved live from two red tape squares on the arm's
+base plate (``ddc.tapes``); this measures them once in the base frame with the calibrated wrist camera and saves
+``overhead_tapes`` (2 x 3: the +y tape first, z = the plate top) to calib/handeye.json. Read-only: drag the arm in
+teach mode until the wrist camera sees a tape (both is fine), hold still, Enter; twice. ``--backend ros``: the arm
+goes to each ``--look`` TCP point (top-down, through Skills.move_tcp's safety checks) and back to where it started.
 
 On hardware: put the board in place, drag the arm (teach mode) to a pose where the camera sees the
 whole board, exit teach mode, then run this. That pose is the nominal; the arm visits random poses
@@ -27,6 +36,7 @@ the requested samples kept. Otherwise move the nominal so the board is larger in
 from __future__ import annotations
 
 import argparse
+import time
 from pathlib import Path
 
 import cv2
@@ -151,9 +161,79 @@ def _via_wrist(args) -> int:
     return 0
 
 
+LOOKS = "0.16,0.10,0.20;0.16,-0.10,0.20"  # TCP points (m) from which the wrist camera should see each tape
+
+
+def _measure_tapes(cam, to_base, table_z: float, frames: int) -> list[np.ndarray]:
+    from .tapes import cluster, tapes_seen
+
+    pts = [p for _ in range(frames) for p in tapes_seen(cam.read(), to_base(), table_z)]
+    found = cluster(pts, frames)
+    print(f"  {len(found)} tape(s): {[np.round(p, 4).tolist() for p in found]}")
+    return found
+
+
+def _tapes(args) -> int:
+    """Measure (or ``--set``) the two base-plate tapes and save them as ``overhead_tapes``."""
+    from .ros_backend import TABLE_Z, fk
+    from .tapes import cluster
+
+    if args.set:
+        found = [np.array([float(v) for v in t.split(",")]) for t in args.set.split(";")]
+    else:
+        moving = args.backend == "ros"
+        rig = open_rig("ros" if moving else "ros-readonly", confirm_motion=args.i_am_at_estop)
+        try:
+            T_fw = calib.load()["T_flange_wrist"]
+            cam = rig.cameras["wrist"]
+            to_base = lambda: fk(rig.arm.joint_angles()) @ T_fw  # as RosArm.flange_pose: what T_flange_wrist was solved with
+            found = []
+            if moving:
+                from . import poses
+                from .skills import Skills
+
+                rig.arm.take_over()
+                start = rig.arm.joint_angles()
+                sk = Skills(rig.arm, None, None, None, poses=poses.load())
+                try:
+                    for look in args.look.split(";"):
+                        xyz = [float(v) for v in look.split(",")]
+                        print(f"look from TCP {xyz}")
+                        if not sk.move_tcp(xyz[:3], yaw=xyz[3] if len(xyz) > 3 else 0.0):
+                            print("  refused / not reached; skip (or use the read-only teach-mode way)")
+                            continue
+                        time.sleep(0.8)
+                        found += _measure_tapes(cam, to_base, TABLE_Z, args.n)
+                finally:
+                    rig.arm.move_j(start)
+            else:
+                for i in range(2):
+                    input(f"[{i + 1}/2] drag the arm (teach mode) so the wrist camera sees a tape on the base plate, hold still, Enter ")
+                    found += _measure_tapes(cam, to_base, TABLE_Z, args.n)
+        except Exception as e:
+            print(f"{type(e).__name__}: {e}")
+            return 1
+        finally:
+            rig.close()
+        found = cluster(found, 1)  # the same tape seen from both looks: one
+    if len(found) != 2:
+        print(f"need exactly 2 tapes, got {len(found)}: {[np.round(p, 4).tolist() for p in found]}")
+        return 1
+    A, B = sorted(found, key=lambda p: -p[1])  # +y first
+    gap = float(np.linalg.norm(A - B))
+    print(f"tapes A {np.round(A, 4).tolist()}  B {np.round(B, 4).tolist()}  spacing {gap * 1000:.1f} mm, plate top z {(A[2] + B[2]) / 2:.4f} m")
+    if not 0.1 <= gap <= 0.5:
+        print("spacing should be ~0.25 m: wrong blobs?")
+        return 1
+    calib.save(args.out, overhead_tapes=np.array([A, B]))
+    print(f"saved overhead_tapes -> {args.out}")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("camera", choices=["overhead", "wrist", "board"], help="board: write the printable A4 PNG to --out")
+    ap.add_argument("camera", choices=["overhead", "wrist", "board", "tapes"],
+                    help="board: write the printable A4 PNG to --out; tapes: measure the base-plate tapes the 335 is placed by")
     ap.add_argument("--backend", choices=["sim", "real", "ros"], default="sim")
     ap.add_argument("--i-am-at-estop", action="store_true", help="--backend ros: someone stands at the e-stop")
     ap.add_argument("-n", type=int, default=20, help="samples to collect")
@@ -162,7 +242,14 @@ def main(argv=None) -> int:
                     help="overhead on the S100P without moving the arm: board still on the table, seen by the wrist camera then the overhead one (ignores --backend)")
     ap.add_argument("--force", action="store_true", help="--via-wrist: save even if a measurement spread more than 2 mm / 0.3 deg")
     ap.add_argument("--settle", type=float, help="seconds to wait after each move before the photo (default 0.6 on hardware, 0 on sim)")
+    ap.add_argument("--set", help='tapes: "x,y,z;x,y,z" base frame (m) instead of measuring')
+    ap.add_argument("--look", default=LOOKS, help='tapes --backend ros: TCP points "x,y,z[,yaw];..." to look from')
     args = ap.parse_args(argv)
+    if args.camera == "tapes":
+        if args.backend not in ("sim", "ros"):
+            ap.error("tapes: read-only by default, or --backend ros --i-am-at-estop to let the arm move")
+        args.n = min(args.n, 10)
+        return _tapes(args)
     if args.camera == "board":
         return write_board(Path(args.out if args.out != str(calib.DEFAULT_PATH) else "calib/board_a4.png"))
 

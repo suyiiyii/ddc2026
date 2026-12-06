@@ -163,3 +163,27 @@
 5. 重启读 `calib/handeye.json` 的进程（控制台等），它们启动时才加上俯拍。
 
 `overhead --backend ros --i-am-at-estop`（夹着板子动臂的手眼标定）只有在 rig 已有俯拍、即已有 `T_base_overhead` 时才能跑；S100P 首次标定用 `--via-wrist`。
+
+### 7.1 335 不固定：用底座板上的两块红胶带实时配准
+
+主人 12-06：「335 的那个东西现在没有固定的位置，只有一个大概的方位，并且是会变动的」「那两个红胶带会一直粘在那里不动」。所以 335 的外参不再只靠一次标定，而是每次读帧（最多每秒一次）重新解（`src/ddc/tapes.py`）：
+
+- 335 深度 RANSAC 拟合桌面 → 横滚、俯仰、高度；底座黑板上的两块红胶带（离桌面约 9–10 mm）→ x、y、偏航。
+- 别的红东西靠门槛排除：大小（边长 6–40 mm）和形状；高度（离桌面 5–20 mm 且和周围板面齐平：桌边红条约 2 mm、粉色键帽 26 mm、红胶带卷是环形）；两块的间距必须和量好的一致（±15 mm）、高度一致（±5 mm）。两块的左右由「画面中心看的是臂前方的桌面（底座 +x）」决定。
+- 输出取最近 5 次成功解的中位数；臂挡住胶带时保持上一次的结果；中位数一次跳动超过 2 cm / 2° 打 warning「335 挪了」。每次看桌面的 `perceive` 事件带 `overhead_reg`（找到几块红、几块在板上、桌面内点比例和 RMS、间距误差、胶带高度、是否在保持、距上次成功几秒），`run.log` 里有「335 挪了」和「配准不上」。
+- 启动时（`build_agent`）先读最多 10 帧配准；配不上（胶带被挡、335 转到看不见底座）就自动改用腕部相机当全局视角（打 warning）。运行中配不上只保持上一次结果，不会中途切换；抓取前的腕部近看照旧是最终依据。
+
+**一次性量胶带**（存进 `calib/handeye.json` 的 `overhead_tapes`，2×3，+y 那块在前，z 是板面高度；有它时 ros rig 就加上 335 并实时配准，优先于固定的 `T_base_overhead`）。腕部要先标好（第 5 节）。先备份 `calib/handeye.json`。
+
+```bash
+source /root/agx_arm_ws/wrist_camera/env.sh
+export PYTHONPATH=src:$PYTHONPATH
+# 只读（推荐）：示教模式把臂拖到腕部相机能看见一块胶带的位置（两块都在画面里也行），停稳回车；共两次
+python3 -m ddc.calibrate tapes
+# 或者让臂自己去：有人守着急停，臂经 move_tcp 的安全检查到 --look 的 TCP 点（俯视）看，量完回到起始关节角
+python3 -m ddc.calibrate tapes --backend ros --i-am-at-estop --look "0.16,0.10,0.20;0.16,-0.10,0.20"
+# 或者手填（底座系，米）
+python3 -m ddc.calibrate tapes --set "x,y,z;x,y,z"
+```
+
+每次看 10 帧，取在一半以上帧里出现的红块（离桌面 5–20 mm、和板面齐平、离底座 35 cm 内）的中位数；最后要正好两块、间距 0.1–0.5 m（12-06 335 量的间距约 200 mm），否则不写。`--look` 默认点是按胶带在底座两侧 ±10 cm 估的，没实测过能否看到；看不到就用只读的拖臂方式。量完重启控制台。全局视角仍是 `DDC_OVERVIEW=overhead`（有 `overhead_tapes` 时默认就是它），想强制用腕部设 `DDC_OVERVIEW=wrist`。
