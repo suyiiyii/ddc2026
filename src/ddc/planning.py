@@ -68,6 +68,8 @@ REASONS = {
     "not_open": "它不是开着口的容器：{why}",
     "box_too_high": "盒子太高：手里的东西要举到离桌面 {z_cm} 厘米以上才能越过盒沿，机械臂做不到",
     "opening_small": "盒口太小，手里的东西放不进去（离边沿要留 1 厘米）",
+    "fingers_hit_rim": "松手时手指张开会碰到盒沿（或盒里的东西）",
+    "opening_unseen": "看不清盒口：盒子里面没有深度读数，看不出底在哪里",
     "container_full": "盒子满了，里面的东西占着地方，放不进去",
     "tight": "放得下的位置都离 {by} 只有 {gap_mm} 毫米（常规要留 10 毫米），可能碰到它",
 }
@@ -83,6 +85,8 @@ SUGGEST = {
     "not_open": "确认盒子开着口，或换一个地方放",
     "box_too_high": "换一个矮一点的盒子，或请用户直接放进去",
     "opening_small": "换一个大点的盒子，或请用户直接放进去",
+    "fingers_hit_rim": "换一个盒口大点的盒子，或请用户直接放进去",
+    "opening_unseen": "请用户看一下盒子，或直接帮忙放进去",
     "container_full": "先把盒子里的东西拿出来，或换一个盒子",
     "tight": "换个地方放；要放这里就带 override=true 和 reason 再调用（options 按风险从小到大排）",
 }
@@ -123,13 +127,16 @@ def track_points(t: Track, frame, T_base_cam: np.ndarray, frame_seq: int) -> np.
     return np.column_stack([xy, np.full(len(xy), t.located.top_z)])
 
 
-def mask_points(mask: np.ndarray, frame, T_base_cam: np.ndarray) -> np.ndarray | None:
-    """Base-frame points of a mask over the depth frame, minus the table points it spills onto; None if < 5."""
+def mask_points(mask: np.ndarray, frame, T_base_cam: np.ndarray, table: bool = False) -> np.ndarray | None:
+    """Base-frame points of a mask over the depth frame, minus the table points it spills onto; None if < 5.
+    ``table``: only those table points instead (an open box's thin floor reads as table, ``plan_into``)."""
     vs, us = np.nonzero(mask & (frame.depth_m > 0))
     if len(us) < 5:
         return None
     P = transform_points(T_base_cam, frame.intrinsics.deproject(us, vs, frame.depth_m[vs, us]))
     up = P[:, 2] > min(0.003, np.percentile(P[:, 2], 80) / 2)
+    if table:
+        return P[~up] if up.sum() >= 5 else P[:0]
     return P[up] if up.sum() >= 5 else P
 
 
@@ -460,7 +467,7 @@ CONTENT_M = 0.01  # inside the opening, anything this far over the floor is in t
 
 
 def plan_into(box: np.ndarray, grip_z: float, yaw: float, shape: np.ndarray, shape_yaw: float, width: float,
-              others: dict[str, np.ndarray], feas: Feasibility, j6: float | None = None
+              others: dict[str, np.ndarray], feas: Feasibility, j6: float | None = None, table: np.ndarray | None = None
               ) -> tuple[np.ndarray, Approach, float] | Failure:
     """(grip point where L1 lets go, its checked approach, the release top z L1 takes) for putting the held object into
     the open container whose points are ``box``.
@@ -471,14 +478,17 @@ def plan_into(box: np.ndarray, grip_z: float, yaw: float, shape: np.ndarray, sha
     leaning on a wall, a tall thing merged into the segment raise a few sides, not the rim; the descent into the opening
     is vertical, so only the height let go at depends on it); the walls' thickness is how far in
     their tops reach. The opening is the outline less the walls, whether its floor is seen or not (a 47 deg camera
-    sees half the floor of a deep box; a floor thinner than 3 mm is dropped as table, ``mask_points``). Inside it,
+    sees half the floor of a deep box; a floor thinner than 3 mm is dropped as table, ``mask_points``: ``table`` holds
+    the table-level points of its image box (the catalog's lift drops its floor before ``mask_points`` does): with
+    next to nothing seen inside it and no floor there either, the opening is unseen, not assumed. Inside it,
     anything ``CONTENT_M`` over the floor (or another object's points) is in the way, and so is anything over the rim.
 
     The object's middle goes over the opening point farthest from the walls and from what is in the way, its outline
     ``PLACE_CLEAR_M`` inside the walls and off all of it, the fingers' sweep (letting go) off anything above the
     fingertips, its bottom ``INTO_DROP_M`` over the rim; carried at transit height it must already clear the rim.
     ``grip_z``: the fingers' height over the object's bottom (as gripped on the table); the rest as ``plan_place``.
-    Refuses with not_open / opening_small / container_full / box_too_high / out_of_reach."""
+    Refuses with not_open / opening_unseen / opening_small / container_full / box_too_high / fingers_hit_rim /
+    out_of_reach; each with ``_geom`` (sizes, rim, wall, floor) for the run log."""
     if len(box) < 10:
         return Failure("not_open", {"why": "看到的点太少"})
     try:
@@ -502,10 +512,19 @@ def plan_into(box: np.ndarray, grip_z: float, yaw: float, shape: np.ndarray, sha
     tops = (dep < WALL_BAND_M) & (np.abs(box[:, 2] - rim) < 0.005)
     wall_t = max(float(np.percentile(dep[tops], 90)), 0.003) if tops.any() else WALL_BAND_M
     inner = box[dep > wall_t + 0.003]  # past the walls' inner faces
+    geom = {"points": len(box), "extent_xy_cm": [round(float(v) * 100, 1) for v in np.ptp(box[:, :2], 0)],
+            "rim_cm": round(rim * 100, 1), "wall_t_cm": round(wall_t * 100, 1), "tops": int(tops.sum()), "inner": len(inner),
+            "held_cm": [round(float(v) * 100, 1) for v in np.ptp(shape, 0)] if len(shape) else [0.0, 0.0]}
     if len(inner) >= 10 and (inner[:, 2] >= rim - INTO_RIM_M).mean() > 0.5:
-        return Failure("not_open", {"why": "顶上是平的，像是盖着"})
+        return Failure("not_open", {"why": "顶上是平的，像是盖着", "_geom": geom})
+    seen_floor = None if table is None else int((depth(table[:, :2]) > wall_t + 0.003).sum()) if len(table) else 0
+    # No depth inside it at all: never assume the table shows through. No frame to check (``table`` None: an older
+    # look's footprint): the outline decides, as before.
+    if len(inner) < 10 and seen_floor is not None and seen_floor < 10:
+        return Failure("opening_unseen", {"_geom": geom})
     floor_pts = inner[inner[:, 2] < rim - INTO_RIM_M, 2]
-    floor = float(np.percentile(floor_pts, 10)) if len(floor_pts) else 0.0  # nothing seen in it: the table shows through
+    floor = float(np.percentile(floor_pts, 10)) if len(floor_pts) else 0.0  # only its thin floor seen: the table level
+    geom.update(floor_cm=round(floor * 100, 1), floor_seen=seen_floor)
     O = np.concatenate(list(others.values())) if others else np.zeros((0, 3))
     in_way = np.vstack([inner[inner[:, 2] > floor + CONTENT_M], box[box[:, 2] > rim + INTO_RIM_M],
                         O[depth(O[:, :2]) > 0] if len(O) else O])
@@ -514,6 +533,7 @@ def plan_into(box: np.ndarray, grip_z: float, yaw: float, shape: np.ndarray, sha
     lo, hi = box[:, :2].min(0), box[:, :2].max(0)
     grid = np.mgrid[lo[0] : hi[0] : THIN_M, lo[1] : hi[1] : THIN_M].reshape(2, -1).T
     grid = grid[depth(grid) > wall_t]
+    geom["room_cm"] = round(float(depth(grid).max() - wall_t) * 100, 1) if len(grid) else 0.0  # widest half-opening
 
     def fits(obstacles: np.ndarray) -> list[tuple[float, np.ndarray]]:
         """(gripper yaw, grip xy) for each yaw at which the outline, its middle on the opening point farthest from the
@@ -524,7 +544,10 @@ def plan_into(box: np.ndarray, grip_z: float, yaw: float, shape: np.ndarray, sha
         room = depth(grid) - wall_t
         if tree is not None:
             room = np.minimum(room, tree.query(grid)[0])
-        centre = grid[int(np.argmax(room))]
+        # The middle of the widest part, not argmax's first point: in a 15 x 10 cm box the 5 cm of room runs 5 cm
+        # along its length, and its end put an 8 cm object 2.5 cm off centre into the short wall (盒口太小, 12-06).
+        best = grid[room >= room.max() - THIN_M]
+        centre = best[int(np.argmin(np.linalg.norm(best - best.mean(0), axis=1)))]
         out = []
         for t in turns:
             R = np.array([[np.cos(t - shape_yaw), -np.sin(t - shape_yaw)], [np.sin(t - shape_yaw), np.cos(t - shape_yaw)]])
@@ -535,16 +558,16 @@ def plan_into(box: np.ndarray, grip_z: float, yaw: float, shape: np.ndarray, sha
         return out
 
     if not fits(np.zeros((0, 3))):
-        return Failure("opening_small")
+        return Failure("opening_small", {"_geom": geom})
     ok = fits(in_way)
     if not ok:
-        return Failure("container_full")
+        return Failure("container_full", {"_geom": geom})
     top_z = grip_z + rim + INTO_DROP_M
     release_z = release_height(top_z)
     # Carried at transit height, crossing to it: the object's bottom there is release_z under the TCP less what it is
     # at the release; under the rim + drop it could catch the rim on the way in.
     if release_z > feas.ws.transit_z:
-        return Failure("box_too_high", {"z_cm": round((rim + INTO_DROP_M) * 100, 1)})
+        return Failure("box_too_high", {"z_cm": round((rim + INTO_DROP_M) * 100, 1), "_geom": geom})
     tip_z = release_z - FINGERTIP_BELOW_TCP
     half_open = (width + RELEASE_MARGIN_M) / 2 + FINGER_T
     fingers = np.mgrid[-half_open : half_open + 1e-9 : 0.004, -FINGER_W / 2 : FINGER_W / 2 + 1e-9 : 0.004].reshape(2, -1).T
@@ -555,17 +578,17 @@ def plan_into(box: np.ndarray, grip_z: float, yaw: float, shape: np.ndarray, sha
     for t, xy in ok:
         a, b = np.array([np.cos(t), np.sin(t)]), np.array([-np.sin(t), np.cos(t)])
         if high_tree is not None and high_tree.query(fingers[:, :1] * a + fingers[:, 1:] * b + xy)[0].min() < PLACE_CLEAR_M:
-            last = last or Failure("opening_small")
+            last = last or Failure("fingers_hit_rim", {"_geom": geom})
             continue
         ap = feas.top_down(xy, release_z, t, j6=j6)
         if isinstance(ap, Infeasible):
-            last = (Failure("out_of_reach", {"r_m": round(ap.r, 3)}) if ap.reason == "out_of_reach"
-                    else Failure("box_too_high", {"z_cm": round((rim + INTO_DROP_M) * 100, 1)}))
+            last = (Failure("out_of_reach", {"r_m": round(ap.r, 3), "_geom": geom}) if ap.reason == "out_of_reach"
+                    else Failure("box_too_high", {"z_cm": round((rim + INTO_DROP_M) * 100, 1), "_geom": geom}))
             continue
         if abs(wrap(ap.yaw - t)) > 1e-6:
             continue  # L1 would turn it the other way round here
         return xy, ap, top_z
-    return last or Failure("box_too_high", {"z_cm": round((rim + INTO_DROP_M) * 100, 1)})
+    return last or Failure("box_too_high", {"z_cm": round((rim + INTO_DROP_M) * 100, 1), "_geom": geom})
 
 
 from . import grasp_net  # noqa: E402

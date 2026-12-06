@@ -85,6 +85,7 @@ SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，站在�
 IGNORE = "<忽略>"
 STOP_WORDS = ("停", "别动", "stop", "Stop", "STOP")  # a sentence with one of these never makes the arm move on its own
 SETTLE_OK = ("NORMAL", "NO_SOLUTION")  # arm_status in which the agent still moves on its own (put down, park)
+LEFTOVER_SPOT = {"user": "你面前的桌上", "back": "原来拿起它的位置"}  # where _settle's put-down goes, in words
 MOVED_RAD = 0.01  # a joint further than this from where it was before a tool: the tool moved the arm
 VIEW_NOTE = "\n- 用户消息里附的俯拍图上，物体轮廓里写的编号就是世界模型清单的编号；位置、尺寸以清单数字为准，图用来看清单里没有的信息（乱不乱、倒没倒、是什么样子）和核对清单。"
 OVERHEAR = f"""
@@ -620,14 +621,17 @@ class Agent:
             t = self.world.get(k)
             name = t.name if t is not None and t.name else "东西"
             res: dict = {}
-            # A side of something that did not work: put it back where it was, not somewhere new (review 12-06).
-            rest = ("back", "user") if (self._asked_where or "").replace("：", ":").count(":") >= 2 else ("user", "back")
-            for where in dict.fromkeys(w for w in (self._asked_where, *rest) if w and w not in self._failed_where):
+            for where in self._leftover_order():
                 if (why := self._fault()) is not None:
                     return reply + f"（{why}，我没有再动，手里还拿着{name}。）"
-                res = self._auto("place", {"where": where, "auto": True}, lambda: self.run_tool("place", {"where": where}))
+                spot = LEFTOVER_SPOT.get(where, where)
+
+                def put(where=where, spot=spot) -> dict:  # the logged result says how it ended, not only ok
+                    r = self.run_tool("place", {"where": where})
+                    return {**r, "final_state": f"已放下，手里空了：{name}在{spot}" if r.get("ok") else f"没放下，手里还拿着{name}"}
+
+                res = self._auto("place", {"where": where, "auto": True}, put)
                 if res.get("ok"):
-                    spot = {"user": "你面前的桌上", "back": "原来拿起它的位置"}.get(where, where)
                     reply += f"（{name}没能留在手里，" + (f"{res['note']}了。）" if res.get("note") else f"我已经把它放到{spot}了。）")
                     break
             else:
@@ -645,6 +649,13 @@ class Agent:
         if not self.scan_pose:  # a look from the scan pose would leave the arm there: the next utterance looks first
             self._perceive("settle")
         return reply
+
+    def _leftover_order(self) -> list[str]:
+        """Where ``_settle`` tries to put down what is still held, in order: the place last asked for, then the
+        user's side or back where it was (a side of something that did not work: back first, review 12-06);
+        never a place that already failed this utterance."""
+        rest = ("back", "user") if (self._asked_where or "").replace("：", ":").count(":") >= 2 else ("user", "back")
+        return list(dict.fromkeys(w for w in (self._asked_where, *rest) if w and w not in self._failed_where))
 
     def _fault(self) -> str | None:
         """The arm's fault in words, or None while it may still move (NORMAL, or only a refused target)."""
@@ -1223,6 +1234,20 @@ class Agent:
             return {"ok": ok}
         if self.m.state()["holding"] and self.world.held is None:  # set_gripper closed on something: no object to place, just let go
             return {**self._t_set_gripper(robot.GRIPPER_MAX_WIDTH), "note": UNKNOWN_GRIP}
+        res = self._place(where)
+        if not res.get("ok") and self.m.state()["holding"] and (k := self.world.held) is not None:
+            # 12-06: the reply said both 「我先拿在手上」 and (settle's) 「已经放到你面前的桌上了」. Say how it ends.
+            t = self.world.get(k)
+            name = t.name if t is not None and t.name else k
+            nxt = self._leftover_order()
+            res["holding"] = k
+            res["final_state"] = (f"{name}还在手里。这句话说完前没放好的话，我会自动把它放到{LEFTOVER_SPOT.get(nxt[0], nxt[0])}"
+                                  "，不会一直拿在手里：回复里别说「先拿在手上」，可以换个地方再 place，或说会放到那里"
+                                  if nxt else f"{name}还在手里，能放的地方都试过了，请用户接一下")
+        return res
+
+    def _place(self, where: str) -> dict:
+        """``place`` outside drawer mode."""
         if not self.m.state()["holding"] or self.world.held is None:
             return {"ok": False, "error": "手里没有东西，先 pick"}
         k, origin = self.world.held, self.world.held_from
@@ -1325,8 +1350,15 @@ class Agent:
         if box is None:
             return {"ok": False, "error": f"不认识 {where}，先 look 拿编号"}
         shape, shape_yaw, width, grip_z, st = self._held(held, origin)
+        frame = self.world.frame
+        table = None  # its image box's table-level points: where a floor that reads as table shows (plan_into)
+        if frame is not None and box.frame_seq == self.world.frame_seq and getattr(frame, "depth_m", None) is not None:
+            table = planning.mask_points(box_mask(frame.depth_m.shape, box.bbox), frame, self._frame_T(), table=True)
         res = planning.plan_into(self._points(box), grip_z, st["tcp_pose"][5], shape, shape_yaw, width,
-                                 self._others(box.id), self.skills.feas, j6=st["joints"][5])
+                                 self._others(box.id), self.skills.feas, j6=st["joints"][5], table=table)
+        geom = res.detail.get("_geom") if isinstance(res, planning.Failure) else None
+        self.runlog.event("into_plan", box=box.id, ok=not isinstance(res, planning.Failure), reason=getattr(res, "reason", None),
+                          box_points="this frame" if table is not None else "older look", **(geom or {}))
         return self._why(res) if isinstance(res, planning.Failure) else (np.array([res[0][0], res[0][1], res[2]]), res[1].yaw)
 
     def _where(self, where: str, held: str, origin: np.ndarray) -> tuple[np.ndarray, np.ndarray | None] | str | dict:

@@ -312,10 +312,10 @@ def open_box_cloud(inner=(0.09, 0.09), depth=0.04, wall=0.005, c=(0.30, 0.0), fl
     return np.column_stack([g[keep] + c, z[keep]])
 
 
-def into(pts, feas, others=None, grip_z=0.04, shape=BLOCK):
+def into(pts, feas, others=None, grip_z=0.04, shape=BLOCK, table=None, j6=0.0):
     from ddc.planning import plan_into
 
-    return plan_into(pts, grip_z, 0.0, shape, 0.0, 0.04, others or {}, feas, j6=0.0)
+    return plan_into(pts, grip_z, 0.0, shape, 0.0, 0.04, others or {}, feas, j6=j6, table=table)
 
 
 def test_into_aims_at_the_opening_from_the_box_outline(feas):
@@ -342,7 +342,13 @@ def test_into_aims_at_the_opening_from_the_box_outline(feas):
     deep = open_box_cloud(inner=(0.10, 0.10), depth=0.08, hide_near=True)  # near half of the floor hidden
     res = into(deep, feas, grip_z=0.01)
     assert not isinstance(res, Failure) and np.linalg.norm(res[0] - (0.30, 0.0)) < 0.01, res
-    assert not isinstance(into(open_box_cloud(floor=None), feas), Failure)  # floor dropped as table: still open
+    floor = np.column_stack([np.mgrid[0.26:0.341:0.003, -0.04:0.041:0.003].reshape(2, -1).T, np.zeros(28 * 27)])
+    assert not isinstance(into(open_box_cloud(floor=None), feas, table=floor), Failure)  # floor dropped as table: still open
+    # Real arm 12-06 (an 8 x 3 cm keycap holder into the empty 15 x 10 cm white box): the opening's widest room runs 5 cm
+    # along the box; argmax took its end, 2.5 cm off centre, and the object hit the short wall: 盒口太小. Now its middle.
+    long = np.mgrid[-0.04:0.0401:0.004, -0.015:0.0151:0.004].reshape(2, -1).T
+    res = into(open_box_cloud(inner=(0.14, 0.09)), feas, shape=long, grip_z=0.01)
+    assert not isinstance(res, Failure) and np.linalg.norm(res[0] - (0.30, 0.0)) < 0.006, res
 
 
 def test_into_refusals(feas):
@@ -356,6 +362,17 @@ def test_into_refusals(feas):
     tray = tray[~((tray[:, 1] < -0.045) & (tray[:, 2] > 0.01))]  # no wall on -y: the floor runs to the edge
     tray = np.vstack([tray, np.column_stack([np.arange(0.25, 0.35, 0.003), np.full(34, -0.05), np.full(34, 0.005)])])
     assert into(tray, feas).reason == "not_open"
+    # No depth inside the walls at all (the floor's pixels unread, or a white lid saturated) and no table seen there:
+    # the opening is unseen, never assumed open (a lid read in full is not_open, ``closed`` above).
+    sparse = open_box_cloud(floor=None)
+    sparse = np.vstack([sparse, [(0.30, 0.0, 0.04), (0.31, 0.01, 0.04), (0.29, -0.01, 0.04)]])  # a few lid points
+    res = into(sparse, feas, table=np.zeros((0, 3)))
+    assert res.reason == "opening_unseen" and "看不清盒口" in res.to_dict()["error"] and "_geom" not in res.to_dict()
+    assert res.detail["_geom"]["inner"] < 10  # the run log says why
+    # Something standing over the rim where the fingers open, not where the object goes: its own reason.
+    box = open_box_cloud(inner=(0.09, 0.15))
+    posts = np.array([(0.30 + sx * 0.042, y, 0.13) for sx in (-1, 1) for y in np.arange(-0.06, 0.061, 0.003)])
+    assert into(np.vstack([box, posts]), feas, j6=None).reason == "fingers_hit_rim"
 
 
 def test_reach_env_parsed_and_validated(monkeypatch):

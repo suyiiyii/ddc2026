@@ -338,6 +338,8 @@ def test_where_resolution(make_agent):
 def test_failed_place_says_why_from_arm_status(make_agent):
     s = Script({"tool_calls": [call("pick", target="红色方块"), call("place", cid="c2", where="0.9, 0")]}, {"content": "够不着。"})
     agent = make_agent(s)
+    seen = []
+    agent.on_tool = lambda name, args, result: seen.append((args, result))
     reply = agent.handle("把红色方块放到 x=0.9,y=0")
     pick, place = tool_results(s)
     assert pick["ok"] is True
@@ -346,6 +348,10 @@ def test_failed_place_says_why_from_arm_status(make_agent):
     # The turn ended with it in the hand: the agent put it down itself (asked spot again, then near the user).
     assert not agent.m.state()["holding"] and "放到你面前的桌上" in reply
     assert [(e.action, e.ok) for e in agent.log][-2:] == [("place:0.9, 0", False), ("place:user", True)]
+    # 12-06: the model said 「我先拿在手上」 while settle put it down: the failed place says how it will end.
+    assert place["holding"] == pick["id"] and "你面前的桌上" in place["final_state"] and "别说「先拿在手上」" in place["final_state"]
+    auto = [r for a, r in seen if a.get("auto")]
+    assert auto and auto[-1]["final_state"].startswith("已放下，手里空了") and "你面前的桌上" in auto[-1]["final_state"]
 
 
 def test_leftover_goes_user_then_back_and_the_arm_parks(world, make_agent):
