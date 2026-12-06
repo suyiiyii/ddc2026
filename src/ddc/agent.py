@@ -97,6 +97,8 @@ SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，站在�
 
 IGNORE = "<忽略>"
 STOP_WORDS = ("停", "别动", "stop", "Stop", "STOP")  # a sentence with one of these never makes the arm move on its own
+# The resume tool runs only if the user's latest sentence has one of these and, with them taken out, no stop word
+RESUME_WORDS = ("解除急停", "取消急停", "恢复", "可以动了", "继续", "接着动")
 SETTLE_OK = ("NORMAL", "NO_SOLUTION")  # arm_status in which the agent still moves on its own (put down, park)
 LEFTOVER_SPOT = {"user": "你面前的桌上", "back": "原来拿起它的位置"}  # where _settle's put-down goes, in words
 MOVED_RAD = 0.01  # a joint further than this from where it was before a tool: the tool moved the arm
@@ -191,6 +193,13 @@ TEAMMATE_TOOLS = frozenset({"pick_into_box", "put_into_drawer", "tidy_desk"})  #
 TEAMMATE_DRAWER = frozenset({"open_drawer", "close_drawer", "drawer_lookup"})
 # DDC_PROFILE=xsl on the real arm: of ours only these, then teammate.tools(); no motion of our own, no world note or view
 XSL_TOOL_NAMES = frozenset({"look", "recall"})
+# DDC_PROFILE=xsl: the model can e-stop and resume the arm on the user's word (主人 12-07「Agent 可以根据我们的命令触发急停，
+# 也可以通过命令让 Agent 主动去恢复」); same paths as the console's /api/estop and /api/resume
+ESTOP_TOOLS = [
+    ("estop", "急停：机械臂立刻停在原地（正在跑的队友流程也会中止）。用户让你停、急停时调用。", {}),
+    ("resume", "解除急停、重新接管机械臂：只保持当前位置，不会动。只有用户这句话明确要求恢复（恢复、可以动了、继续、解除急停）时才能调用；"
+     "失败时返回原因，照原因告诉用户。", {}),
+]
 XSL_SYSTEM = SYSTEM.split("你能用工具")[0] + """你的手就是队友写好的几套流程：每个工具一次只处理一样东西，自己找物体、抓取、放好，一次要 30 到 80 秒。
 你能用：look 看一眼桌上现在有什么（只是这一刻的画面，没有记忆）；pick_into_box 把一样东西放进一个盒子，box 写「工作区」就是放到用户面前的工作区（递东西给用户就放这里）；put_into_drawer 放进抽屉；open_drawer、close_drawer 开关抽屉；drawer_lookup 查抽屉记忆；tidy_desk 整理桌面；recall 查自己的操作记录和队友以前的对话。
 规则：
@@ -200,7 +209,8 @@ XSL_SYSTEM = SYSTEM.split("你能用工具")[0] + """你的手就是队友写好
 - 每次调下一个工具之前，先看用户这期间有没有说新的话（会作为新的用户消息出现）：说了"不用了""别放了""算了"就停下，剩下的不做；说"换成…""放到…"就按新的意思改剩下的计划。工具返回"没有执行：用户刚说了新的话"时，按新话重新决定。
 - 工具参数写中文描述（如 黄色大笔、白色小盒子），不是 look 清单的编号。
 - 做不到的直接说做不到：放到桌上任意指定位置或某物旁边、指给人看、凑近看、直接递到人手里、推拉挪动。能用工作区或盒子代替时提一句。
-- 涉及桌上物体时用工具，不要凭空回答；工具失败如实说原因，不要编造成功。"""
+- 涉及桌上物体时用工具，不要凭空回答；工具失败如实说原因，不要编造成功。
+- 用户让你停、急停就调用 estop。用户说恢复、可以动了、继续、解除急停时调用 resume；它只解除急停、不动臂。resume 成功后，只有同一句话里还要求了动作（如"恢复一下，把钳子给我"）才接着调用对应工具，否则只说已恢复。resume 失败就把返回的原因告诉用户。"""
 # Read-only backend (the teammate's stack drives the arm): look, never move.
 READONLY_TOOL_NAMES = frozenset({"look", "recall", "view", "history"})
 READONLY = f"""
@@ -594,7 +604,7 @@ class Agent:
     def _prompt(self) -> tuple[str, list, bool]:
         """(system prompt, the TOOLS entries offered, whether each round sees the newest overhead view)."""
         if self._xsl:  # no motion of ours, no world note, no per-round view: the model looks with look
-            return XSL_SYSTEM + (OVERHEAR if self.overhear else ""), [t for t in TOOLS if t[0] in XSL_TOOL_NAMES] + teammate.tools(), False
+            return XSL_SYSTEM + (OVERHEAR if self.overhear else ""), [t for t in TOOLS if t[0] in XSL_TOOL_NAMES] + ESTOP_TOOLS + teammate.tools(), False
         system = SYSTEM + (OVERHEAR if self.overhear else "")
         if self._snapping:
             for old, new in SNAPSHOT_LINES.items():
@@ -927,9 +937,11 @@ class Agent:
     def run_tool(self, name: str, args: dict) -> dict:
         if self.readonly and name not in READONLY_TOOL_NAMES:
             return {"ok": False, "error": "只读模式：机械臂不能动"}
-        if self.skills.arm.halted and name not in ("recall", "view", "history"):
+        if name in ("estop", "resume") and not self._xsl:
+            return {"ok": False, "error": f"unknown tool {name}"}
+        if self.skills.arm.halted and name not in ("recall", "view", "history", "estop", "resume"):
             return {"ok": False, "error": "机械臂已急停，需要先恢复"}
-        if self._xsl and name not in XSL_TOOL_NAMES | TEAMMATE_TOOLS | TEAMMATE_DRAWER:
+        if self._xsl and name not in XSL_TOOL_NAMES | TEAMMATE_TOOLS | TEAMMATE_DRAWER | {"estop", "resume"}:
             return {"ok": False, "error": "队友模式下没有这个工具"}
         if name in TEAMMATE_TOOLS and not self._lendable:
             return {"ok": False, "error": "这个工具只在真机上可用"}
@@ -1776,6 +1788,27 @@ class Agent:
                     x.resume()
                 except Exception:  # one camera failing to resubscribe must not keep the rest paused
                     log.exception("resume after lend failed: %r", x)
+
+    def _t_estop(self) -> dict:
+        """The console's /api/estop: the arm holds where it is (a lent flow is killed); this utterance ends here."""
+        self.m.stop()
+        self._record("estop", self._utterance, True)
+        return {"ok": True, "stop": True, "error": "已急停，机械臂停在原地。要继续时说「恢复」。"}
+
+    def _t_resume(self) -> dict:
+        """The console's /api/resume (take_over: holds the position, moves nothing). Gated in code: the user's latest
+        sentence must ask for it (RESUME_WORDS) and, with those taken out, say no stop word (「解除急停」 has 停)."""
+        said = self._utterance.split("\n")[-1]
+        rest = said
+        for w in RESUME_WORDS:
+            rest = rest.replace(w, "")
+        if rest == said or any(w in rest for w in STOP_WORDS):
+            return {"ok": False, "error": "用户这句话没有明确要求恢复，不能恢复；等用户说「恢复」"}
+        ok = self.m.resume()
+        self._record("resume", said, ok)
+        if ok:
+            return {"ok": True, "note": "已恢复，机械臂保持在原位，没有动"}
+        return {"ok": False, "error": getattr(self.m, "resume_reason", "") or "恢复失败，机械臂仍在急停"}
 
     def _t_recall(self, question: str, keywords: list[str] | None = None) -> dict:
         out: dict = {"ok": True, "robot_log": [e.describe() for e in self.log[-20:]], "slots": self._slots()}

@@ -526,7 +526,7 @@ def test_xsl_offers_look_recall_and_his_flows_only(make_agent, fake, monkeypatch
     monkeypatch.setattr(sim.skills.arm, "lend", lambda *a, **k: 0, raising=False)
     default, xsl = make_agent(Script()), make_agent(Script(), xsl=True)
     assert {"pick", "place", "point", "move_tcp"} <= set(names(default)) and TEAMMATE_TOOLS <= set(names(default))  # unchanged
-    assert names(xsl) == ["look", "recall", "pick_into_box", "tidy_desk", "put_into_drawer", "open_drawer", "close_drawer", "drawer_lookup"]
+    assert names(xsl) == ["look", "recall", "estop", "resume", "pick_into_box", "tidy_desk", "put_into_drawer", "open_drawer", "close_drawer", "drawer_lookup"]
     system, _, image = xsl._prompt()
     assert "工作区" in system and "做不到" in system and "place" not in system and not image
     assert not OURS & set(names(xsl))
@@ -534,6 +534,26 @@ def test_xsl_offers_look_recall_and_his_flows_only(make_agent, fake, monkeypatch
     assert not make_agent(Script(), xsl=True, readonly=True)._xsl
     monkeypatch.setenv("DDC_PROFILE", "xsl")  # the env turns it on, and the engine that hears a sentence mid-run
     assert make_agent(Script())._xsl and _env_engine() == "sdk"
+
+
+def test_xsl_estop_and_resume_on_the_users_word(make_agent, fake, monkeypatch):
+    """主人 12-07: the agent e-stops and resumes on our command; resume is gated in code on the latest sentence."""
+    from ddc.real.arm import ArmError
+
+    agent = make_agent(Script(), xsl=True)
+    monkeypatch.setattr(agent.skills.arm, "lend", lambda *a, **k: 0, raising=False)
+    agent._utterance = "急停"
+    assert agent.run_tool("estop", {})["stop"] and agent.skills.arm.halted
+    for said in ("把笔放进盒子", "别恢复，停", "先别动，等会儿恢复", "恢复\n停"):  # the last line is the latest sentence
+        agent._utterance = said
+        assert not agent.run_tool("resume", {})["ok"] and agent.skills.arm.halted, said
+    agent._utterance = "把笔放进盒子\n解除急停"
+    assert agent.run_tool("resume", {})["ok"] and not agent.skills.arm.halted
+    agent.run_tool("estop", {})
+    monkeypatch.setattr(agent.skills.arm, "resume", lambda: (_ for _ in ()).throw(ArmError("busy", "机械臂正被别的程序控制：x")))
+    agent._utterance = "恢复一下，把钳子给我"
+    assert agent.run_tool("resume", {}) == {"ok": False, "error": "机械臂正被别的程序控制：x"}
+    assert "unknown tool" in make_agent(Script()).run_tool("resume", {})["error"]  # default profile: no such tool
 
 
 def test_xsl_uses_no_world_memory_and_never_parks(world, world_agent, fake, monkeypatch):
