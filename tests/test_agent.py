@@ -515,6 +515,17 @@ def test_place_lets_go_at_the_grip_height(make_agent):
     assert target[2] == 0.012
 
 
+def test_failed_tool_result_carries_the_arm_s_own_detail(world, make_agent):
+    agent = make_agent(Script())
+    arm, status = agent.skills.arm, agent.skills.arm.status
+    arm.detail = "segment 2/4: fingertip +x [0.3, 0.0, 0.005] outside the box"
+    arm.status = lambda: {**status(), "arm_status": "OUTSIDE_SAFETY_BOX"}
+    out = agent._failed("没抓住")
+    assert out["error"] == "超出安全区" and out["detail"] == arm.detail
+    arm.status = status  # the arm moves fine now: an old detail is not passed on
+    assert "detail" not in agent._failed("没抓住")
+
+
 def test_settle_stops_on_an_arm_fault_and_never_raises(world, make_agent):
     s = Script({"tool_calls": [call("pick", target="红色方块")]}, {"content": "拿起来了。"})
     agent = make_agent(s)

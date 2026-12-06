@@ -13,6 +13,7 @@ lazily; the pure conversion helpers below are importable and tested anywhere.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import subprocess
@@ -29,6 +30,8 @@ from .geometry import pose6_to_matrix
 from .interfaces import CameraIntrinsics, RGBDFrame
 from .real.arm import ArmError
 from .real.camera import depth_to_metres
+
+log = logging.getLogger(__name__)
 
 JOINT_NAMES = tuple(f"joint{i}" for i in range(1, 7))
 
@@ -575,6 +578,7 @@ class RosArm(ReadOnlyArm):
         return st
 
     def _refuse(self, reason: str, detail: str = "") -> bool:
+        log.warning("refused %s: %s", reason, detail)
         self._refused, self.detail = reason, detail
         return False
 

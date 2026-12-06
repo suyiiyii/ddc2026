@@ -452,6 +452,13 @@ def test_recover_refuses_a_path_that_never_gets_inside_or_goes_under_the_table()
     assert arm.recover(robot.READY_JOINTS) is False and "below the table" in arm.detail and ros.sent == []
 
 
+def test_refusal_is_logged_with_its_detail(caplog):
+    arm, state, ros = make()
+    with caplog.at_level("WARNING", logger="ddc.ros_backend"):
+        assert arm.move_j(robot.READY_JOINTS + np.array([0, 0, 0, 0, 0, 9.0])) is False
+    assert "refused TARGET_POS_EXCEEDS_LIMIT: joints" in caplog.text
+
+
 def test_recover_still_needs_the_take_over():
     arm, state, ros = make(state=FakeState(q=OUT), take_over=False)
     assert arm.recover(robot.READY_JOINTS) is False and arm.status()["arm_status"] == "NOT_TAKEN_OVER" and ros.sent == []

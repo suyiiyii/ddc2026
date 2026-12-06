@@ -1007,6 +1007,9 @@ class Agent:
         out = {"ok": False, "error": fallback if status == "NORMAL" else ARM_STATUS_ZH.get(status, f"机械臂报 {status}"), "arm_status": status}
         if status == "NO_SOLUTION" and (why := getattr(self.m, "infeasible", None)) is not None:
             out.update(why.to_dict())  # L1's own feasibility check: out_of_reach / no_ik, with r and z
+        arm = self.skills.arm
+        if status != "NORMAL" and (detail := getattr(arm, "detail", "")) and arm.status()["arm_status"] == status:  # the arm's own refusal
+            out["detail"] = detail  # which waypoint / point, for the log (12-06: an OUTSIDE_SAFETY_BOX pick said nothing more)
         return out
 
     def _t_drawer_lookup(self, query: str = "") -> dict:
