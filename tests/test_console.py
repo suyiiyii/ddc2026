@@ -598,8 +598,12 @@ def test_listening_feeds_the_mic_s_sentences_down_the_same_path(monkeypatch):
     assert wait_for(lambda: any(e["kind"] == "reply" for e in console.events))
     said = next(e["text"] for e in console.events if e["kind"] == "user")
     assert "有人：明天焊板子" in said and said.endswith("有人：小B，准备一下")
+    li = console.listener
     assert req(base + "/api/listen", {"on": False})["listen"] is False
     assert wait_for(lambda: console.mic._p is None)  # the recorder stops with the listener's tap
+    n = len(console.heard)
+    li.on_sentence("a sentence the closed session still finished")  # 旁听 off: not heard
+    assert len(console.heard) == n
 
 
 def test_script_lines_and_the_demo_script_parse():

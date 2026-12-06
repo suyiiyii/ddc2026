@@ -1,6 +1,7 @@
 """The mid-level tools (get_state, move_tcp / nudge, set_gripper, go_pose / save_pose, height_at / grasp_options) on the sim."""
 
 import json
+import time
 
 import numpy as np
 import pytest
@@ -108,7 +109,7 @@ def test_set_gripper_reports_the_measured_opening(make_agent):
     assert res["ok"] and abs(res["width_cm"] - 5.0) < 0.5
     assert "0 到 9.8" in agent.run_tool("set_gripper", {"width_m": 0.2})["error"]
     assert "正数" in agent.run_tool("set_gripper", {"width_m": 0.02, "force_n": -1})["error"]
-    agent.skills.holding = True  # as after a pick: opening would drop it
+    agent.skills.holding, agent.world.held = True, "A"  # as after a pick: opening would drop it
     assert "place" in agent.run_tool("set_gripper", {"width_m": 0.09})["error"]
 
 
@@ -129,7 +130,9 @@ def test_on_the_fake_ros_arm_refusals_carry_the_arms_reason():
     state.object_w = 0.03
     res = agent.run_tool("set_gripper", {"width_m": 0.0, "force_n": 5})
     assert res == {"ok": True, "width_cm": 3.0, "holding": True} and state.force == 1.5  # stopped on the object; force clamped
-    assert agent.run_tool("get_state", {})["holding"] and "掉下去" in agent.run_tool("set_gripper", {"width_m": 0.08})["error"]
+    assert agent.run_tool("get_state", {})["holding"] and "set_gripper 张开" in agent.run_tool("pick", {"target": "A"})["error"]
+    res = agent.run_tool("set_gripper", {"width_m": 0.08})  # not a picked object: opening is its way out, and clears it
+    assert res["ok"] and not agent.run_tool("get_state", {})["holding"]
     assert agent.run_tool("get_state", {})["taken_over"] is True
 
 
@@ -348,3 +351,84 @@ def test_push_that_would_miss_the_object_is_refused(world, make_agent):
     assert not over["ok"] and "碰不到 B" in over["error"], over
     aside = agent.run_tool("push", {"target": "B", "direction_deg": 90, "distance_m": 0.06, "height_m": 0.01})  # beside it, not at it
     assert not aside["ok"] and "碰不到 B" in aside["error"], aside
+
+
+def low_over_the_table(agent):
+    here = ready_and_looked(agent)
+    assert agent.skills.move_tcp((here[0], here[1], 0.035), agent.skills._yaw(), line=True)  # fingertips 1.5 cm over the table
+    return agent.skills.tcp_pose()[:3, 3]
+
+
+def test_a_lift_from_under_the_floor_is_any_straight_up_move(world, make_agent):
+    """真机 12-06: low by an occluded cell, move_tcp z=0.14 / nudge dz=0.06 sent tilt=0 roll=0 (the gripper was at tilt -5.9,
+    roll 4.6) and were refused with 「只能先竖直往上抬」 ~20 times: the text must say what was not straight up and how to lift."""
+    agent = make_agent(Script())
+    here = low_over_the_table(agent)
+    st = agent.run_tool("get_state", {})
+    # Rounded xy (mm) and angles (0.1 deg) as get_state gives them: a lift, done exactly straight up.
+    res = agent.run_tool("move_tcp", {"x": st["tcp_m"][0] + 0.0015, "y": st["tcp_m"][1] - 0.001, "z": here[2] + 0.05,
+                                      "yaw": st["yaw_deg"], "tilt": st["tilt_deg"], "roll": st["roll_deg"]})
+    assert res["ok"], res
+    np.testing.assert_allclose(agent.skills.tcp_pose()[:3, 3], here + [0, 0, 0.05], atol=0.003)
+    here = low_over_the_table(agent)
+    err = agent.run_tool("nudge", {"dz": 0.06, "tilt": 10, "roll": 0})["error"]
+    assert "竖直往上" in err and "tilt 从" in err and "改成 10.0 度" in err and "nudge dz=" in err and "都不填" in err
+    assert "水平移 2.0 厘米" in agent.run_tool("move_tcp", {"x": here[0] + 0.02, "y": here[1], "z": here[2] + 0.05})["error"]
+    assert agent.run_tool("nudge", {"dz": 0.06})["ok"]  # what the refusal says to do works
+
+
+def test_the_same_refusal_twice_in_a_row_says_so_and_what_to_do(world, make_agent):
+    s = Script({"tool_calls": [call("dry_run", "c1", tool="nudge", args={"dz": 0.06, "tilt": 10})]},
+               {"tool_calls": [call("get_state", "c2")]},  # a query in between does not reset it
+               {"tool_calls": [call("nudge", "c3", dz=0.06, tilt=10)]},
+               {"tool_calls": [call("nudge", "c4", dz=0.06)]},
+               {"tool_calls": [call("nudge", "c5", dz=0.06, tilt=10)]}, {"content": "好了。"})
+    agent = make_agent(s)
+    low_over_the_table(agent)
+    agent.handle("抬起来")
+    first, _, second, lifted, after = tool_results(s)
+    assert "repeated" not in first and second["repeated"].startswith("同样的原因已经连续 2 次被拒")
+    assert "nudge dz=" in second["repeated"] and lifted["ok"] and "repeated" not in after  # the move reset it
+
+
+def test_closing_on_nothing_is_not_holding_and_no_state_traps_the_gripper():
+    """真机 12-06 run 20261206-193820: set_gripper 2 cm with nothing in the hand read 2.4 cm (RosArm returns within 4 mm of
+    the target while still closing) -> holding; then opening, place and pick all refused for 348 s."""
+    from ddc.agent import LLM, Agent
+    from ddc.skills import Skills
+    from tests.test_ros_arm import FakeRos, FakeState, make
+
+    class Settling(FakeState):  # closing on nothing: 4 mm short at the command, then settles onto the target
+        t0 = target = None
+
+        def status(self):
+            if self.target is not None:
+                self.width = self.target + 0.004 * np.exp(-(time.monotonic() - self.t0) / 0.3)
+            return super().status()
+
+    state = Settling()
+    ros = FakeRos(state)
+    publish = ros._publish
+
+    def gripper(msg):
+        was = state.width
+        publish(msg)
+        if msg.name == ["gripper"]:
+            closing = msg.position[0] < was
+            state.t0, state.target = (time.monotonic(), msg.position[0]) if closing else (None, None)
+
+    ros._publish = gripper
+    arm, _, _ = make(state, ros)
+    skills = Skills(arm, FlatTable(), FlatTable.T, None, poses={"ready": robot.READY_JOINTS, "park": np.zeros(6)})
+    agent = Agent(skills, LLM("http://llm.invalid/v1", "k", "m", transport=Script()))
+    res = agent.run_tool("set_gripper", {"width_m": 0.02})
+    assert res["ok"] and "holding" not in res and not agent.run_tool("get_state", {})["holding"], res
+    stuck = lambda: setattr(skills, "holding", True) or setattr(skills, "_held_w", 0.024)  # the state that trapped it
+    stuck()
+    assert "set_gripper 张开" in agent.run_tool("pick", {"target": "A"})["error"]
+    res = agent.run_tool("place", {"where": "桌上"})  # nothing the world holds: place just opens
+    assert res["ok"] and "原地张开" in res["note"] and not agent.run_tool("get_state", {})["holding"]
+    stuck()
+    assert agent.run_tool("set_gripper", {"width_m": 0.08})["ok"] and not skills.holding  # an open that completes clears it
+    stuck()
+    assert agent.run_tool("set_gripper", {"width_m": 0.0})["ok"] and not skills.holding  # so does a close that gets there

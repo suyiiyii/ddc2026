@@ -229,6 +229,10 @@ READONLY_TOOL_NAMES |= {"get_state", "height_at", "grasp_options"}
 READONLY += "\n- 另外 get_state、height_at、grasp_options 也可用（只查不动）。"
 
 MAX_STEP_M = 0.10  # move_tcp / nudge v1 (主人同意的安全约束): per call
+UNKNOWN_GRIP = "手里夹的不是 pick 拿起的物体（set_gripper 合上时夹住的）：place 只在原地张开夹爪"
+GRIP_SHORT_M = 0.003  # set_gripper closing that settles this much wider than asked stopped on something
+GRIP_FORCE_MIN_N = 0.3  # ... and pressing: the real gripper reads -0.15 / 0.11 N closed on nothing (12-06)
+LIFT_XY_M, LIFT_DEG = 0.002, 1.0  # move_tcp / nudge this close to straight up as it is = a lift, done exactly vertical
 MAX_TURN_DEG = 45.0
 TABLE_MIN_M = 0.005  # push / slide / pull: fingertips this far over the bare table at least (as a grasp)
 FLOOR_M = 0.02  # ...fingertips at least this far over whatever is under the open gripper, along the path
@@ -397,6 +401,7 @@ class Agent:
     runlog: RunLog = field(default_factory=RunLog)
     summary: dict = field(default_factory=dict)  # last handle(): RunLog timing summary
     _turn: int = 0  # handle() calls so far: confirmed=true counts only after the user has spoken again
+    _refusal: tuple[str | None, int] = (None, 0)  # (the last refusal's error, how many times in a row): _tool_step's loop guard
     _full_look: bool = False  # on-demand mode: the world model holds a look at everything, not only queried objects
     _last: str | None = None  # id of the object most recently picked or placed ("它")
     _drawer_item: str | None = None  # drawer mode: what the gripper took out of a drawer
@@ -551,6 +556,7 @@ class Agent:
         q0 = self.skills.arm.joint_angles() if name in MOTION_TOOLS else None
         t0 = time.monotonic()
         result = self.run_tool(name, args)
+        self._repeated(name, result)
         shown = result.pop("_image", None)
         if shown is not None:
             self.runlog.frame(f"{n:02d}-{name}-image", shown)
@@ -569,6 +575,22 @@ class Agent:
         if name in MOTION_TOOLS:
             self._pointed = name in KEEP_POSE and bool(result.get("ok"))
         return result, view, shown
+
+    def _repeated(self, name: str, result: dict) -> None:
+        """Loop guard: the same refusal (same error, whatever tool or dry_run asked) again gets a plain note and the
+        refusal's own way out, so the model stops rephrasing the same call (真机 12-06：同一句「只能先竖直往上抬」被拒约
+        20 次). Successful queries in between do not reset it; a successful motion does. No cap: the model still decides."""
+        err = None if result.get("ok", True) else result.get("error")
+        if not err:
+            if name in MOTION_TOOLS:  # the arm moved (or the gripper did): a fresh start
+                self._refusal = (None, 0)
+            return
+        n = self._refusal[1] + 1 if self._refusal[0] == err else 1
+        self._refusal = (err, n)
+        if n >= 2:
+            way = err.rsplit("：", 1)[1] if "：" in err else "先 get_state / height_at 看清现在的状态再换一种做法"
+            result["repeated"] = (f"同样的原因已经连续 {n} 次被拒：换个说法或只改数字再调还会被拒。改做这个：{way}；"
+                                  "做不到就换别的做法，或者告诉用户卡在哪里")
 
     def _finish(self, reply: str, said: list[str]) -> str:
         """Settle, then keep the exchange (``said``: what the user said, in order) for the next utterance."""
@@ -998,7 +1020,7 @@ class Agent:
 
     def _t_pick(self, target: str, confirmed=False) -> dict:
         if self.m.state()["holding"]:
-            return {"ok": False, "error": "手里已经拿着东西了，先放下"}
+            return {"ok": False, "error": "手里已经拿着东西了，先放下" + ("" if self.world.held else "：移到空地上方用 place 或 set_gripper 张开")}
         d = self.drawers
         if d:
             if d.open_id is None:
@@ -1199,6 +1221,8 @@ class Agent:
             if ok:
                 self._drawer_item = None
             return {"ok": ok}
+        if self.m.state()["holding"] and self.world.held is None:  # set_gripper closed on something: no object to place, just let go
+            return {**self._t_set_gripper(robot.GRIPPER_MAX_WIDTH), "note": UNKNOWN_GRIP}
         if not self.m.state()["holding"] or self.world.held is None:
             return {"ok": False, "error": "手里没有东西，先 pick"}
         k, origin = self.world.held, self.world.held_from
@@ -1653,6 +1677,11 @@ class Agent:
         want = np.array([now[i] if v is None else float(v) for i, v in enumerate((yaw, tilt, roll))])
         if not np.all(np.isfinite(xyz)) or not np.all(np.isfinite(want)):
             return {"ok": False, "error": "坐标或角度不是有效数字"}
+        here = T[:3, 3]
+        if (np.linalg.norm(xyz[:2] - here[:2]) <= LIFT_XY_M and xyz[2] > here[2]
+                and np.abs((want - now + 180.0) % 360.0 - 180.0).max() <= LIFT_DEG):
+            # A lift: exactly straight up as it is (the model's xy / angles are rounded, the arm's pose jitters a little).
+            xyz, want = np.array([here[0], here[1], xyz[2]]), now
         if (off := self._off_vertical(T[:3, :3])) > MAX_TILT_DEG + 1.0:
             return {"ok": False, "error": f"夹爪现在偏离竖直 {off:.0f} 度（比如在扫描位或收起位），直线移动会让手腕大幅转动：先 go_pose ready 再移"}
         R = tool_rotation(*np.radians(want))
@@ -1783,8 +1812,14 @@ class Agent:
             why = (f"{what}" if c0 is None else f"现在离{what or '桌面'}只有 {(c0 + (FLOOR_M if what else table)) * 100:.1f} 厘米")
             if strict:
                 return why + "：先往上抬"
-            if np.linalg.norm((to - here)[:2]) > 1e-3 or to[2] < here[2] - 1e-4 or not np.allclose(R, T[:3, :3], atol=0.01):
-                return why + "：只能先竖直往上抬，再平移或转动"
+            off = [f"水平移 {d * 100:.1f} 厘米" for d in [float(np.linalg.norm((to - here)[:2]))] if d > 1e-3]
+            off += ["往下"] if to[2] < here[2] - 1e-4 else []
+            off += [f"{n} 从 {u:.1f} 改成 {v:.1f} 度" for n, u, v in zip(("yaw", "tilt", "roll"), np.degrees(tool_angles(T[:3, :3])),
+                                                                     np.degrees(tool_angles(R))) if abs((v - u + 180.0) % 360.0 - 180.0) > 0.5]
+            if off:  # "竖直" read as "gripper vertical": the model sent tilt=0 roll=0 with the lift (真机 12-06)
+                dz = 0.05 if c0 is None else max(0.03, round(-c0 + 0.01, 2))
+                return (why + f"：这时只能保持夹爪现在的朝向、原地竖直往上抬（这次还要{'、'.join(off)}）。"
+                        f"只改高度：nudge dz={dz:.2f}，yaw / tilt / roll 都不填；抬上去以后再平移或调朝向")
             return None
         for s in np.linspace(0.0, 1.0, max(2, int(np.ceil(np.linalg.norm(to - here) / 0.01)) + 1))[1:]:
             c, top, what = clear(s)
@@ -1897,21 +1932,37 @@ class Agent:
             return {"ok": False, "error": "夹紧力要是正数"}
         st = self.m.state()
         was = st.get("gripper_width") or 0.0
-        if st["holding"] and w > was + 0.002:
+        # Only a picked object (world.held) forbids opening: a grip set_gripper inferred has no exit but opening.
+        if st["holding"] and self.world.held is not None and w > was + 0.002:
             return {"ok": False, "error": "手里拿着东西，张开会把它掉下去：要放下请用 place"}
         if w > was + 0.002:  # opening: the open fingers must not land in something
             T = self.skills.tcp_pose()
             if (why := self._floor(T, T[:3, 3], T[:3, :3], strict=True)) is not None:
                 return {"ok": False, "error": "张开会碰到东西：" + why}
         ok = self.skills.arm.set_gripper(w, f)  # RosArm clamps the force to its grip_force range
-        now = self.skills.arm.status().get("gripper_width")
+        now, force = self._settled_grip()
         out = {"width_cm": None if now is None else round(now * 100, 1)}
-        if ok and now is not None and w < was and now > w + 0.003:  # closed onto something: it is held now
-            self.skills.holding, self.skills._held_w = True, now  # (no opening while holding, put down at settle, no scan)
-            out["holding"] = True
+        if ok and now is not None and self.world.held is None:
+            # Held = closing stopped short of the target (settled: RosArm returns within 4 mm of it while still closing,
+            # 真机 12-06 read 2.4 cm for 2 cm with nothing in the hand) and pressing; reached it, or opened: nothing there.
+            pressing = force is None or abs(force) >= GRIP_FORCE_MIN_N
+            self.skills.holding = w < was and now > w + GRIP_SHORT_M and pressing
+            self.skills._held_w = now if self.skills.holding else 0.0
+            if self.skills.holding:
+                out["holding"] = True
         if not ok:
             return {**self._failed("夹爪没到位"), **out, **({"detail": d} if (d := getattr(self.skills.arm, "detail", "")) else {})}
         return {"ok": True, **out}
+
+    def _settled_grip(self) -> tuple[float | None, float | None]:
+        """(width m, force N) once the fingers stop moving (two reads 50 ms apart within 0.3 mm, at most ~1 s)."""
+        st = self.skills.arm.status()
+        for _ in range(20):
+            time.sleep(0.05)
+            prev, st = st.get("gripper_width"), self.skills.arm.status()
+            if prev is None or st.get("gripper_width") is None or abs(st["gripper_width"] - prev) < 3e-4:
+                break
+        return st.get("gripper_width"), st.get("gripper_force")
 
     def _t_go_pose(self, name: str, dry=False) -> dict:
         name = str(name).strip()
@@ -1983,7 +2034,7 @@ class Agent:
 
     def _dry_pick(self, target: str, confirmed=False) -> dict:
         if self.m.state()["holding"]:
-            return {"ok": False, "error": "手里已经拿着东西了，先放下"}
+            return {"ok": False, "error": "手里已经拿着东西了，先放下" + ("" if self.world.held else "：移到空地上方用 place 或 set_gripper 张开")}
         if isinstance(hit := self._target("pick", target), dict):
             return hit
         plan = self._grasp_plan(hit[1], n=1)
@@ -1995,6 +2046,8 @@ class Agent:
         return out
 
     def _dry_place(self, where: str) -> dict:
+        if self.m.state()["holding"] and self.world.held is None:
+            return {"ok": True, "dry_run": True, "note": UNKNOWN_GRIP}
         if not self.m.state()["holding"] or self.world.held is None:
             return {"ok": False, "error": "手里没有东西，先 pick"}
         k, origin = self.world.held, self.world.held_from

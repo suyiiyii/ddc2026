@@ -319,7 +319,9 @@ class Console:
         """旁听 on / off: the mic (shared with push-to-talk) streams to the ASR, every sentence to ``hear``."""
         with self._hear_lock:
             if on and self.listener is None:
-                self.listener = voice.Listener(on_partial=self._heard, mic=self.mic, on_sentence=self.hear)
+                li = self.listener = voice.Listener(on_partial=self._heard, mic=self.mic)
+                # Only while it is the one on: a closed listener's ASR session still finishes its last sentence (旁听 off, 12-06).
+                li.on_sentence = lambda text: self.hear(text) if self.listener is li else None
             elif not on and self.listener is not None:
                 self.listener.close()
                 self.listener = None
