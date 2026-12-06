@@ -20,16 +20,17 @@ class Manipulator(Protocol):
     like the SDK, a failed action returns False instead of raising, and the reason is
     ``state()["arm_status"]`` (e.g. ``NO_SOLUTION`` for an unreachable target)."""
 
-    def grasp(self, point, width: float, yaw: float = 0.0, force: float = 1.0) -> bool:
-        """Open, align over ``point`` (top-centre of the object), close across ``width`` m along
+    def grasp(self, point, width: float, yaw: float = 0.0, force: float = 1.0, open_w: float | None = None) -> bool:
+        """Open (to ``open_w`` m if given: the planner sizes it to the gap around the object), align over ``point`` (top-centre of the object), close across ``width`` m along
         base-frame ``yaw`` (the footprint's short axis, from perception) with ``force`` N (SDK
         ``move_gripper_m`` force), lift. True if held. ``yaw`` and ``yaw + pi`` grip the same (symmetric
         fingers): L1 takes whichever has a feasible vertical approach / descent / lift line
         (``ddc.feasibility``; ``Skills`` drives to the checked joints with ``move_j``)."""
         ...
 
-    def release_at(self, point) -> bool:
-        """Carry the held object over ``point``, lower it until its top-centre is there, let go.
+    def release_at(self, point, open_w: float | None = None) -> bool:
+        """Carry the held object over ``point``, lower it until its top-centre is there, let go (opening to
+        ``open_w`` m if given, sized by the planner to the gap there).
         A taught pose name (e.g. ``"slot_1"``) releases at that pose instead."""
         ...
 

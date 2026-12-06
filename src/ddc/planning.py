@@ -7,7 +7,8 @@ world model's objects (their masks over the depth frame), so sim and real share 
 - ``plan_grasp``: grip candidates on the object itself: points inside its mask, fingers closing
   along 12 directions across a finger-wide band (local width <= ``MAX_GRASP_WIDTH``, so scissors and
   pliers get their narrow pivot / jaws rather than the ring handles), both finger landing spots free
-  of anything taller than the fingertips, the object not under another one; ranked (near the
+  of anything taller than the fingertips (the gripper opening the widest of width + 3 / 2 / 1 cm they have
+  room for, ``open_w``; ``plan_place`` sizes the release the same way), the object not under another one; ranked (near the
   centroid, width margin, local height) and the best few that pass the full approach / descent /
   lift check returned.
 - ``plan_place``: the first point of an ordered list (the region the user named, nearest first)
@@ -42,6 +43,13 @@ MAX_TAPER = 1.0  # width change per metre sideways across the finger pad: more =
 MAX_CHECKS = 12  # feasibility checks per plan (an infeasible one costs ~0.2 s)
 REGRASP_MARGIN = 0.01  # a placed object must stay re-graspable (inside the ring too) this far off its spot, radially
 PLACE_CLEAR_M = 0.01  # a placed object (and the fingers around it) keeps this far from everything else
+OPEN_MARGINS_M = (0.03, 0.02, 0.01)  # the gripper opens to the object's width + the widest of these its fingers have room for
+
+
+def open_widths(width: float) -> list[float]:
+    """Openings to try for an object ``width`` wide, widest first: wide where there is room, down to 5 mm a side in a
+    narrow gap (real-owner 2026-12-06: fingers fixed at +3 cm hit the scissors, the tape itself fitted)."""
+    return sorted({min(width + m, robot.GRIPPER_MAX_WIDTH) for m in OPEN_MARGINS_M}, reverse=True)
 
 log = logging.getLogger(__name__)
 
@@ -85,6 +93,7 @@ class GraspCandidate:
     yaw: float  # closing direction (base frame)
     score: float  # lower is better
     approach: Approach | None = None
+    open_w: float | None = None  # how wide the gripper opens before closing on it (m): the widest its landing spots have room for
 
 
 # -- points of objects ------------------------------------------------------------------------
@@ -256,21 +265,23 @@ def plan_grasp(pts: np.ndarray, others: dict[str, np.ndarray], feas: Feasibility
             if width > MAX_GRASP_WIDTH:
                 continue
             mid = (t0 + t1) / 2
-            half_open = min(width + 0.03, robot.GRIPPER_MAX_WIDTH) / 2
             dt = np.abs(to - mid)
-            hand = (np.abs(no - nc) < FINGER_W / 2 + 0.003) & (dt < half_open + FINGER_T)  # what the open gripper spans here
             if tip > top - 0.001:
                 _count(died["too_flat"], [f"{top * 1000:.1f}"])
                 continue
-            zone = hand & (dt > width / 2 + 0.003) & (O[:, 2] > tip + FREE_TOL_M)  # finger landing spots
-            if zone.sum() >= 3:
+            for open_w in open_widths(width):  # widest first; the narrowest is the last word on who is in the way
+                hand = (np.abs(no - nc) < FINGER_W / 2 + 0.003) & (dt < open_w / 2 + FINGER_T)  # what the open gripper spans here
+                zone = hand & (dt > width / 2 + 0.003) & (O[:, 2] > tip + FREE_TOL_M)  # finger landing spots
+                if zone.sum() < 3:
+                    break
+            else:
                 _count(died["crowded"], owner[zone])
                 continue
             p = mid * a + nc * b
             score = np.linalg.norm(p - centroid) / 0.02 + width / MAX_GRASP_WIDTH - min(top, 0.03) / 0.03  # near the centroid, narrow, tall
             if hint is not None:
                 score = hint.score(p, yaw, score)
-            cands.append(GraspCandidate(np.array([p[0], p[1], top]), float(width), float(yaw), float(score)))
+            cands.append(GraspCandidate(np.array([p[0], p[1], top]), float(width), float(yaw), float(score), open_w=float(open_w)))
     if not cands:
         n = {r: sum(d.values()) for r, d in died.items()}
         if n["covered"] and not n["too_flat"] + n["crowded"]:  # every grip the fingers fit has something lying on it
@@ -313,8 +324,8 @@ def held_shape(pts: np.ndarray, grip: np.ndarray) -> np.ndarray:
 
 def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, shape_yaw: float, width: float,
                others: dict[str, np.ndarray], feas: Feasibility, max_checks: int = 40,
-               j6: float | None = None) -> tuple[np.ndarray, Approach, np.ndarray] | Failure:
-    """(grip point where L1 lets go, its checked approach, the spot) for the first of ``spots`` (N x 2, in
+               j6: float | None = None) -> tuple[np.ndarray, Approach, np.ndarray, float] | Failure:
+    """(grip point where L1 lets go, its checked approach, the spot, how wide to open there) for the first of ``spots`` (N x 2, in
     order of preference) that the held object's middle can go to, fitting and re-graspable. ``yaw``: the
     gripper's yaw now; ``shape``: the held object's outline relative to the grip point when the gripper's
     yaw was ``shape_yaw``; ``width``: its width between the fingers; ``others``: the points of everything
@@ -325,8 +336,9 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
     release_z, grip_z = release_height(top_z), grasp_heights(top_z)[0]
     tall = O[O[:, 2] > grip_z - FINGERTIP_BELOW_TCP + FREE_TOL_M]  # what the fingertips would hit
     tall_tree = cKDTree(tall[:, :2]) if len(tall) else None
-    half_open = min(width + 0.03, robot.GRIPPER_MAX_WIDTH) / 2 + FINGER_T
-    fingers = np.mgrid[-half_open : half_open + 1e-9 : 0.004, -FINGER_W / 2 : FINGER_W / 2 + 1e-9 : 0.004].reshape(2, -1).T  # (along, across) the closing direction
+    # (opening, finger sweep points (along, across) the closing direction), widest first
+    opens = [(w, np.mgrid[-(h := w / 2 + FINGER_T) : h + 1e-9 : 0.004, -FINGER_W / 2 : FINGER_W / 2 + 1e-9 : 0.004].reshape(2, -1).T)
+             for w in open_widths(width)]
     spots = np.asarray(spots, float)
     r = np.hypot(spots[:, 0], spots[:, 1])
     ok = (r >= ws.r_min) & (r <= ws.r_max) & (spots[:, 0] >= ws.min_x)
@@ -335,17 +347,18 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
     if not ok.any():  # say why for the best spot (an exact x,y is the only one)
         inside = not len(spots) or ws.contains_xy(spots[0])
         return Failure("no_spot", {"why": "occupied"}) if inside else Failure("out_of_reach", {"r_m": round(float(r[0]), 3)})
-    def clear(xy, t: float) -> bool:
-        """At gripper yaw t the object is off everything else, and the fingers' sweep (letting go now,
-        gripping it again later) off everything taller than the fingertips."""
+    def clear(xy, t: float) -> float | None:
+        """At gripper yaw t the object is off everything else: the widest opening whose fingers' sweep (letting
+        go now, gripping it again later, which picks its opening the same way) is off everything taller than the
+        fingertips; None if the object or even the narrowest sweep is not."""
         if tree is None:
-            return True
+            return opens[0][0]
         turn = t - shape_yaw  # the object turns with the gripper
         R = np.array([[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]])
         a, b = np.array([np.cos(t), np.sin(t)]), np.array([-np.sin(t), np.cos(t)])
         if tree.query(shape @ R.T + xy)[0].min() < PLACE_CLEAR_M:
-            return False
-        return tall_tree is None or tall_tree.query(fingers[:, :1] * a + fingers[:, 1:] * b + xy)[0].min() >= PLACE_CLEAR_M
+            return None
+        return next((w for w, f in opens if tall_tree is None or tall_tree.query(f[:, :1] * a + f[:, 1:] * b + xy)[0].min() >= PLACE_CLEAR_M), None)
 
     c = shape.mean(0) if len(shape) else np.zeros(2)  # the object's middle, from the grip point, at shape_yaw
     checked, last = 0, None
@@ -355,7 +368,7 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
                 break
             turn = t - shape_yaw
             xy = spot - np.array([[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]]) @ c  # where the grip goes
-            if not ws.contains_xy(xy) or not clear(xy, t):
+            if not ws.contains_xy(xy) or (open_w := clear(xy, t)) is None:
                 continue
             checked += 1
             ap = feas.top_down(xy, release_z, yaw, j6=j6)
@@ -369,7 +382,7 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
             if bad := next((x for x in again if isinstance(x, Infeasible)), None):
                 last = bad
                 continue
-            return xy, ap, spot
+            return xy, ap, spot, open_w
     return Failure("no_spot", {"why": last.reason} if last else {})
 
 

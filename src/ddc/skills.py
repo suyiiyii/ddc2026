@@ -198,21 +198,23 @@ class Skills:
             return self._refuse()
         return self._travel(p[:2], max(p[2] + FINGERTIP_BELOW_TCP, self.ws.min_z), self._yaw())
 
-    def grasp(self, point, width: float, yaw: float = 0.0, force: float = 1.0, max_width: float = MAX_GRASP_WIDTH) -> bool:
+    def grasp(self, point, width: float, yaw: float = 0.0, force: float = 1.0, max_width: float = MAX_GRASP_WIDTH,
+              open_w: float | None = None) -> bool:
         """Top-down grasp of the object whose top-centre is ``point``, fingers closing along ``yaw``
         across ``width`` with ``force`` N; True if something is held after lifting. Descent and lift
-        are straight lines (``move_l``)."""
+        are straight lines (``move_l``). ``open_w``: how wide to open first (the planner's, sized to the gap
+        around it); None = ``width`` + 3 cm."""
         self._refused = self.infeasible = None
         p = np.asarray(point, float)
         if self.holding or width > max_width or not force >= 0:  # force: the SDK raises on < 0
             return self._refuse("NORMAL")
         if not self.ws.contains_xy(p):
             return self._refuse()
-        return self._grasp(p, width, yaw, force)
+        return self._grasp(p, width, yaw, force, open_w)
 
-    def _grasp(self, p, width, yaw, force) -> bool:
-        open_w = min(width + 0.03, robot.GRIPPER_MAX_WIDTH)
-        self._open_w = open_w  # release opens at least this wide again
+    def _grasp(self, p, width, yaw, force, open_w=None) -> bool:
+        open_w = min(width + 0.03, robot.GRIPPER_MAX_WIDTH) if open_w is None else open_w  # no plan (a direct L1 call): the old fixed margin
+        self._open_w = open_w  # release opens this wide again unless told how wide
         grip_z, pre_z = grasp_heights(p[2])
         ap = self._over(p, grip_z, yaw, max(pre_z, self.ws.transit_z))  # the whole down-and-up line, checked first
         if ap is None or not self.arm.set_gripper(open_w):
@@ -225,8 +227,9 @@ class Skills:
         self.holding = self._held_w > 0.003
         return lifted and self.holding
 
-    def release_at(self, target) -> bool:
-        """Put the held object down with its top-centre at base-frame ``target`` and let go; a taught
+    def release_at(self, target, open_w: float | None = None) -> bool:
+        """Put the held object down with its top-centre at base-frame ``target`` and let go, opening to
+        ``open_w`` (the planner's, sized to the gap there; None = as wide as for the grasp); a taught
         pose name (``slot_*``) releases at that pose and backs out upwards."""
         self._refused = self.infeasible = None
         if not self.holding:
@@ -236,9 +239,9 @@ class Skills:
         p = np.asarray(target, float)
         if not self.ws.contains_xy(p):
             return self._refuse()
-        return self._release_at_point(p)
+        return self._release_at_point(p, open_w)
 
-    def _release_at_point(self, p) -> bool:
+    def _release_at_point(self, p, open_w=None) -> bool:
         down = release_height(p[2])
         ap = self._over(p, down, self._yaw(), j6=self.arm.joint_angles()[5])  # the wrist locked as it picked up: the object keeps its heading
         if ap is None:
@@ -249,10 +252,10 @@ class Skills:
             # Anything else (no IK, e-stop, still far above) is a real failure.
             if self.arm.status()["arm_status"] != "NORMAL" or self.tcp_pose()[2, 3] - down > 0.03:
                 return False
-        released = self._open()
+        released = self._open(open_w)
         if not released:  # fingers pinned by the object pressed on the table (sim: pliers): ease up 1 cm, open again
             here = self.tcp_pose()[:3, 3]
-            released = self.move_tcp((p[0], p[1], here[2] + 0.01), yaw, line=True) and self._open()
+            released = self.move_tcp((p[0], p[1], here[2] + 0.01), yaw, line=True) and self._open(open_w)
         self.arm.move_j(ap.above)
         return released
 
@@ -264,10 +267,12 @@ class Skills:
         self.move_tcp((here[0], here[1], self.ws.transit_z), self._yaw(), line=True)  # back out of the box
         return released
 
-    def _open(self) -> bool:
-        """Open at least as wide as for the grasp (a fixed half-open gripper kept squeezing anything wider
-        than 5 cm, so the object rode back up) and check the fingers got there; False = still holding."""
-        self.arm.set_gripper(getattr(self, "_open_w", robot.GRIPPER_MAX_WIDTH))
+    def _open(self, open_w: float | None = None) -> bool:
+        """Open to ``open_w``, else as wide as for the grasp (a fixed half-open gripper kept squeezing anything
+        wider than 5 cm, so the object rode back up), and check the fingers got there; False = still holding."""
+        held = getattr(self, "_held_w", 0.0)
+        # Never narrower than the fingers' grip + 1 cm: below + 5 mm it counts as still holding.
+        self.arm.set_gripper(max(open_w, held + 0.01) if open_w is not None else getattr(self, "_open_w", robot.GRIPPER_MAX_WIDTH))
         w = self.arm.status().get("gripper_width")
         # Let go = the fingers moved clear of the object (wider than they held it). They may stop short of
         # the commanded opening on a neighbour or the table, which is fine.
