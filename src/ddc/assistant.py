@@ -64,8 +64,7 @@ class Session:
         self.arm = agent.skills.arm  # halted flag only; stop / resume go through L1 (agent.m)
         self.busy = threading.Event()
         self._ack: threading.Thread | None = None
-        if speak:
-            agent.on_tool_start = self._acknowledge
+        agent.on_preface = self._preface
 
     def on_partial(self, text: str) -> None:
         """Listener hook: a stop word while the arm works halts it at once."""
@@ -90,10 +89,11 @@ class Session:
             if self.listener:
                 self.listener.muted.clear()
 
-    def _acknowledge(self, name: str, args: dict) -> None:
-        if self._ack is None:  # once per command, while the first tool runs
-            phrase = {"recall": "我想想。"}.get(name, "好，我看一下。" if name in ("look", "point", "inspect", "pick") else "好的。")
-            self._ack = threading.Thread(target=self._muted, args=(self.speak, phrase), daemon=True)
+    def _preface(self, text: str) -> None:
+        """The agent's line before its first tool: spoken while the tools run; the reply waits for it (handle)."""
+        print(f"< {text}", flush=True)
+        if self.speak:
+            self._ack = threading.Thread(target=self._muted, args=(self.speak, text), daemon=True)
             self._ack.start()
 
     def handle(self, text: str) -> None:

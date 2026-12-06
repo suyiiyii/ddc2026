@@ -348,3 +348,18 @@ def test_overview_default_by_backend_and_close_up_switch(monkeypatch, tmp_path):
         for a in agents:
             a.namer.close()
         rig.close()
+
+
+def test_preface_is_spoken_while_the_tools_run_and_before_the_reply(capsys):
+    spoken, go = [], threading.Event()
+
+    def speak(text):
+        if text == "我先看一下。":
+            go.wait(5)
+        spoken.append(text)
+
+    agent = FakeAgent(reply="看完了。")
+    s = assistant.Session(agent, speak=speak)
+    agent.during = lambda: (agent.on_preface("我先看一下。"), spoken.append("tool"), go.set())
+    s.handle("桌上有什么")
+    assert spoken == ["tool", "我先看一下。", "看完了。"]

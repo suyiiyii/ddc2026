@@ -56,7 +56,7 @@ def timeline(run: Path, uid: str) -> list[str]:
             lines.append(f"{at}  world v{r['version']} {r['kind']} {r.get('id', '')} {r.get('name', '')} {r.get('position_m', '')}")
         else:
             step = r["step"]
-            if step in ("user", "reply", "think"):
+            if step in ("user", "reply", "think", "preface"):
                 lines.append(f"{at}  {step}: {r['text']}")
             elif step == "tool_start":
                 lines.append(f"{at}  -> {r['name']} {_short(r['args'])}")

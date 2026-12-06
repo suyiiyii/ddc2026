@@ -64,7 +64,8 @@ SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，队友�
 - 一次只处理用户这句话要求的事；需要几步就依次调用几个工具。
 - 工具失败时如实告诉用户原因，不要编造成功。
 - pick / place 背后有规划层：它按真实关节限位和桌面几何自己挑抓取部位和朝向、找放得下且放下后还能再抓起来的空位，失败了会自己换下一个候选。工具返回 reason 和 suggestion 时照 suggestion 做（比如先把压着它的东西挪开），不要原样重试同一个动作。只有规划层判定做不到时才请用户帮忙，并说清具体原因（被谁压着、太宽、够不着）。世界模型清单里每个物体的「能抓 / 不能抓」就是规划层的判断；被问「你能做什么」时以工具和这些判断为准。
-- 回复会被语音播报：一到两句中文，口语化，不要列表、不要 markdown、不要报坐标数字。"""
+- 回复会被语音播报：一到两句中文，口语化，不要列表、不要 markdown、不要报坐标数字。
+- 只要这句话要调用工具（只查不动的 look、history、recall 也算），第一次调用工具的那条消息内容必须写一句开口说的话（20 字以内，第一人称，像真人动手前随口说的），如"好的，我把红胶带拿给你。""我先看一下桌上有什么。"；不提工具名、编号。它会马上播出去，所以之后再调用工具时消息内容留空，最后的回复也不要重复这句话。"""
 
 IGNORE = "<忽略>"
 STOP_WORDS = ("停", "别动", "stop", "Stop", "STOP")  # a sentence with one of these never makes the arm move on its own
@@ -73,6 +74,13 @@ MOVED_RAD = 0.01  # a joint further than this from where it was before a tool: t
 VIEW_NOTE = "\n- 用户消息里附的俯拍图上，物体轮廓里写的编号就是世界模型清单的编号；位置、尺寸以清单数字为准，图用来看清单里没有的信息（乱不乱、倒没倒、是什么样子）和核对清单。"
 OVERHEAR = f"""
 - 你在持续收音，会听到队友之间的闲聊，转写可能有错字。只有当这句话是对你说的（叫了"小臂"，或明显是要机械臂做事、在问你问题）才处理；否则不要调用工具，只回复 {IGNORE}"""
+
+
+
+def ack(tool: str) -> str:
+    """What to say before the first tool when the model said nothing."""
+    return {"recall": "我想想。"}.get(tool, "好，我看一下。" if tool in ("look", "point", "inspect", "pick") else "好的。")
+
 
 TARGET = "look 清单里的编号（如 A），或物体描述"
 TOOLS = [
@@ -306,7 +314,8 @@ class Agent:
     _history: list[dict] = field(default_factory=list)
     on_tool: Callable[[str, dict, dict], None] | None = None  # UI hook: (name, args, result)
     on_tool_start: Callable[[str, dict], None] | None = None  # e.g. say "好，我找一下" while it runs
-    on_think: Callable[[str], None] | None = None  # UI hook: the LLM's text alongside its tool calls
+    on_think: Callable[[str], None] | None = None  # UI hook: the LLM's text alongside its later tool calls
+    on_preface: Callable[[str], None] | None = None  # speak it: the model's line before its first tool call (else ack()); must not block
     overhear: bool = False  # continuous listening: the LLM decides whether it was addressed
     timings: list[tuple[str, float]] = field(default_factory=list)  # last handle(): (step, seconds)
     drawers: DrawerSkills | None = None  # the drawer parts box, when it is on the bench
@@ -387,6 +396,7 @@ class Agent:
         self.timings = []
         n, view = 0, None  # tools so far; the overhead view after the last one
         seen = None  # world.frame_seq of the view attached to messages
+        prefaced = False  # one spoken line per utterance, before its first tool
         for _ in range(self.max_steps):
             if image and self.world.frame_seq != seen:
                 seen = self.world.frame_seq
@@ -395,7 +405,13 @@ class Agent:
             msg = self.llm.chat(messages, tool_schemas(tools))
             self.timings.append(("llm", time.monotonic() - t0))
             calls = msg.get("tool_calls") or []
-            if calls and msg.get("content"):
+            if calls and not prefaced:
+                prefaced = True
+                line = (msg.get("content") or "").strip() or ack(calls[0]["function"]["name"])
+                self.runlog.event("preface", text=line)
+                if self.on_preface:
+                    self.on_preface(line)
+            elif calls and msg.get("content"):
                 self.runlog.event("think", text=msg["content"])
                 if self.on_think:
                     self.on_think(msg["content"])

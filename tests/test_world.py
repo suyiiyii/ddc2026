@@ -346,7 +346,7 @@ def test_run_log_files_and_trace(world, world_agent, tmp_path, capsys):
     namer.close()
     run = tmp_path / "run"
     events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
-    assert [e["step"] for e in events] == ["user", "perceive", "agent_image", "think", "tool_start", "wait_naming", "tool", "tool", "perceive", "reply", "summary"]
+    assert [e["step"] for e in events] == ["user", "perceive", "agent_image", "preface", "tool_start", "wait_naming", "tool", "tool", "perceive", "reply", "summary"]
     assert all(e["utterance_id"] == "u001" for e in events)
     assert events[-1]["llm"]["agent"]["n"] == 2 and "对话模型 2 次" in events[-1]["text"] and agent.summary == {k: v for k, v in events[-1].items() if k not in ("ts", "utterance_id", "step")}
     assert (run / events[4]["frame"]).exists() and (run / events[6]["frame"]).exists()

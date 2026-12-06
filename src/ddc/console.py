@@ -60,6 +60,7 @@ class Console:
         self.speak = speak
         self.tts = speak is not None  # page toggle
         self.speaking = False
+        self._voice: threading.Thread | None = None  # the preface being spoken
         self.mic = voice.Mic()
         self.ptt: voice.PushToTalk | None = None  # the press in progress
         self._ptt_lock = threading.Lock()
@@ -161,6 +162,7 @@ class Console:
         self.agent = agent = self._build()
         self.views = {n for n in ("overhead", "wrist") if getattr(agent.skills, n) is not None}
         agent.on_think = lambda text: self.emit("think", text=text)
+        agent.on_preface = self._preface
         agent.on_tool_start = lambda name, args: self.emit("tool_start", name=name, args=args)
         agent.on_tool = lambda name, args, res: (self.emit("tool", name=name, args=args, result=res), self._annotate(), self._grab(force=True))
         world = self._world = getattr(agent.skills.arm, "world", None)
@@ -205,14 +207,27 @@ class Console:
                 self.emit("summary", text=agent.summary["text"])
             self.busy = False
             self._grab(force=True)
+            if self._voice:
+                self._voice.join()  # the preface first: the two never overlap
+                self._voice = None
             if self.tts and self.speak:
-                self.speaking = True
-                self.mic.muted.set()
-                try:
-                    self.speak(reply)
-                finally:
-                    self.mic.muted.clear()
-                    self.speaking = False
+                self._spoken(reply)
+
+    def _spoken(self, text: str) -> None:
+        self.speaking = True
+        self.mic.muted.set()
+        try:
+            self.speak(text)
+        finally:
+            self.mic.muted.clear()
+            self.speaking = False
+
+    def _preface(self, text: str) -> None:
+        """The agent's line before its first tool: shown as the robot's, spoken in the background so the tools start at once."""
+        self.emit("preface", text=text)
+        if self.tts and self.speak:
+            self._voice = threading.Thread(target=self._spoken, args=(text,), daemon=True)
+            self._voice.start()
 
     # -- called from HTTP threads ------------------------------------------------------------------
     def estop(self) -> None:
@@ -484,6 +499,7 @@ function show(e){const t=new Date(e.t*1000).toLocaleTimeString();
  else if(e.kind==='think')line('think','想法：'+e.text);
  else if(e.kind==='tool_start')line('','→ 调用 '+e.name+' '+fmt(e.args));
  else if(e.kind==='tool')line(e.result&&e.result.ok?'okc':'bad','← '+e.name+' '+fmt(e.result));
+ else if(e.kind==='preface')line('reply',t+' 机械臂：'+e.text);
  else if(e.kind==='reply')line('reply',t+' 机械臂：'+e.text+'（'+e.seconds+' s）');
  else if(e.kind==='summary')line('think',e.text);
  else if(e.kind==='ptt_expired')line('bad',t+' 按住说话超过 30 秒没有松开，已自动结束，没有交给机械臂：'+e.text);

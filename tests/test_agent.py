@@ -1013,3 +1013,18 @@ def test_user_zone_x_default_and_range(make_agent, monkeypatch):
         monkeypatch.setenv("DDC_USER_ZONE_X", bad)
         with pytest.raises(ValueError):
             Workspace()
+
+
+def test_one_spoken_preface_before_the_first_tool(make_agent):
+    order = []
+    s = Script({"content": "我先看一下桌上有什么。", "tool_calls": [call("look")]}, {"content": "还要再看", "tool_calls": [call("look", cid="c2")]}, {"content": "桌上有三块方块。"})
+    agent = make_agent(s, on_preface=lambda t: order.append(("preface", t)), on_think=lambda t: order.append(("think", t)),
+                       on_tool_start=lambda n, a: order.append(("tool", n)))
+    assert agent.handle("桌上有什么") == "桌上有三块方块。"
+    assert order == [("preface", "我先看一下桌上有什么。"), ("tool", "look"), ("think", "还要再看"), ("tool", "look")]
+    # no content with the first call: the fixed phrase for that tool; no tools: no preface
+    order.clear()
+    agent.llm = LLM("http://llm.invalid/v1", "k", "m", transport=Script({"tool_calls": [call("recall", question="进度")]}, {"content": "没有记录。"}, {"content": "你好。"}))
+    agent.handle("进度到哪了")
+    agent.handle("你好")
+    assert order[:2] == [("preface", "我想想。"), ("tool", "recall")] and sum(k == "preface" for k, _ in order) == 1

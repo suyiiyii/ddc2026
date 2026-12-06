@@ -376,3 +376,37 @@ def test_no_press_while_speaking(monkeypatch):
         assert False, "expected 409"
     except urllib.error.HTTPError as e:
         assert "正在播报" in json.load(e)["error"]
+
+
+def test_preface_is_spoken_at_once_and_the_reply_after_it(monkeypatch):
+    log, go = [], threading.Event()
+
+    class PrefaceAgent(FakeAgent):
+        def handle(self, text):
+            self.on_preface("好的，我把红胶带拿给你。")
+            log.append(("tool", time.monotonic()))  # the tool starts while the preface is still being spoken
+            return "给你了。"
+
+    def speak(text):
+        log.append((f"start {text}", time.monotonic(), console.mic.muted.is_set()))
+        if text.startswith("好的"):
+            go.wait(5)  # slow TTS: must not hold the arm
+        log.append((f"end {text}", time.monotonic()))
+
+    console = Console(PrefaceAgent, speak=speak)
+    threading.Thread(target=console.run, daemon=True).start()
+    console.ready.wait(5)
+    console.inbox.put("把红色胶带拿给我")
+    assert wait_for(lambda: any(e[0] == "tool" for e in log))
+    time.sleep(0.2)
+    assert not any(e[0].startswith("start 给你") for e in log)  # the reply waits for the preface
+    go.set()
+    assert wait_for(lambda: any(e[0] == "end 给你了。" for e in log))
+    steps = [e[0] for e in log]
+    assert steps == ["start 好的，我把红胶带拿给你。", "tool", "end 好的，我把红胶带拿给你。", "start 给你了。", "end 给你了。"]
+    assert all(e[2] for e in log if e[0].startswith("start"))  # mic muted while either plays
+    assert [e["kind"] for e in console.events if e["kind"] in ("preface", "reply")] == ["preface", "reply"]
+    console.tts, log[:] = False, []
+    console.inbox.put("再来")
+    assert wait_for(lambda: sum(e["kind"] == "preface" for e in console.events) == 2 and sum(e["kind"] == "reply" for e in console.events) == 2)
+    assert [e[0] for e in log] == ["tool"]  # toggle off: text only
