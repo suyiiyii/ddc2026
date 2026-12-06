@@ -29,6 +29,6 @@
   {"id": "tape_measure", "name": "卷尺", "aliases": ["尺子", "钢卷尺", "小卷尺", "绿色圆盒", "圆盒"], "prompt": "small flat round tape measure", "look": "small flat round pale green / blue-white tape measure case, about 5 cm across and 2 cm thick (looks like a flat round tin)", "size_m": [0.05, 0.05, 0.02], "graspable": true},
   {"id": "solder_paste", "name": "焊锡膏", "aliases": ["锡膏", "助焊膏", "焊膏", "绿色小罐", "绿色罐子"], "prompt": "small dark green tub with white label", "look": "small dark green cylindrical tub (about 4 cm across) with a white paper label on its lid, often lying in a crumpled clear plastic bag", "size_m": [0.045, 0.045, 0.03], "graspable": true},
   {"id": "glue_tube", "name": "胶水", "aliases": ["胶水管", "502", "强力胶", "黄色胶水"], "prompt": "small yellow glue tube with black cap", "look": "small yellow squeeze tube of glue with a red/black print and a black screw cap, about 7 cm long", "size_m": [0.07, 0.015, 0.015], "graspable": true},
-  {"id": "small_box", "name": "白色小纸盒", "aliases": ["小纸盒", "白盒", "纸盒", "小盒子"], "prompt": "small white paper box with blue stripes", "look": "small white paper box (about 5 x 3 cm) with blue stripes and blue/red printed Chinese text, lying next to the charger", "size_m": [0.05, 0.03, 0.015], "graspable": true}
+  {"id": "rosin_box", "name": "助焊松香", "aliases": ["松香", "松香盒", "白色小纸盒", "小纸盒", "纸盒", "助焊剂"], "prompt": "small white box of soldering rosin", "look": "small white paper box (about 5 x 3 cm) with blue stripes and blue printed Chinese text 助焊松香, lying next to the charger", "size_m": [0.05, 0.03, 0.015], "graspable": true}
  ]
 }
