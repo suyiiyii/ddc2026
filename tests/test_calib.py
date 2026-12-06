@@ -154,3 +154,19 @@ def test_collect_waits_after_each_move_before_the_photo(monkeypatch):
     monkeypatch.setattr(calib, "detect_board", lambda *a: calib.BoardPose(np.eye(4), 24, 0.2))
     assert len(calib.collect(arm, cam, np.zeros(6), n=2, settle=0.6)) == 2
     assert log == ["move", ("sleep", 0.6), "read"] * 2
+
+
+def test_overhead_via_wrist_chain_recovers_the_true_mount(table_board_world, capsys):
+    """overhead --via-wrist in the sim: the board on the table, seen by the wrist camera, the arm moved out of the
+    way in between (on site: dragged by hand), then by the overhead camera; never the overhead camera's true pose."""
+    from ddc.calibrate import overhead_via_wrist
+
+    w = table_board_world
+    assert w.arm.move_j(wrist_nominal(w))
+    wrist, overhead = w.cameras["wrist"], w.cameras["overhead"]
+    T_flange_wrist = invert(w.arm.flange_pose()) @ wrist.true_pose()
+    T = overhead_via_wrist(w.arm, wrist, overhead, T_flange_wrist, calib.BOARD,
+                           between=lambda: w.arm.move_j(robot.READY_JOINTS), frames=(3, 3))
+    truth = overhead.true_pose()
+    assert np.linalg.norm(T[:3, 3] - truth[:3, 3]) < 2e-3 and np.degrees(rotation_error(T[:3, :3], truth[:3, :3])) < 0.3
+    assert "spread" in capsys.readouterr().out

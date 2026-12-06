@@ -81,3 +81,29 @@ def test_hardware_uses_the_configured_board(monkeypatch, tmp_path):
     monkeypatch.setattr(calib, "collect", lambda *a, board, **k: boards.append(board) or [])
     assert calibrate.main(["wrist", "--backend", "ros", "--i-am-at-estop"]) == 1  # no samples
     assert len(boards) == 2 and boards[0] is boards[1] and boards[0].squares == (12, 9)
+
+
+def test_overhead_via_wrist_is_read_only_and_saves(monkeypatch, tmp_path):
+    """--via-wrist opens the read-only rig (never take_over), adds the 335 (/top) the uncalibrated rig lacks,
+    waits for the arm to be dragged away, and merges T_base_overhead into the file."""
+    from ddc import ros_backend
+
+    log = []
+    r = rig(log)
+    r._closers = []
+    monkeypatch.setattr(calibrate, "open_rig", lambda backend, **k: log.append(("open", backend)) or r)
+    monkeypatch.setattr(ros_backend, "RosCamera", lambda name, prefix: log.append((name, prefix)) or NS(close=lambda: None))
+    monkeypatch.setattr(calib, "load", lambda *a: {"T_flange_wrist": np.eye(4)})
+    T = np.eye(4)
+    T[:3, 3] = 0.24, -0.22, 0.46
+
+    def chain(arm, wrist, overhead, T_flange_wrist, board, between):
+        between()
+        return T
+
+    monkeypatch.setattr(calibrate, "overhead_via_wrist", chain)
+    monkeypatch.setattr("builtins.input", lambda prompt: log.append("dragged"))
+    out = tmp_path / "handeye.json"
+    assert calibrate.main(["overhead", "--via-wrist", "--out", str(out)]) == 0
+    assert log[:3] == [("open", "ros-readonly"), ("overhead", "/top"), "dragged"] and "take_over" not in log
+    assert "T_base_overhead" in out.read_text()
