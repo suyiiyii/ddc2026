@@ -188,6 +188,7 @@ DRAWER_TOOLS = [
     ("close_drawer", "重放当前抽屉的关合示教。手里拿着东西时先递出去。完成轨迹不等于传感器确认位置。", {"drawer": "当前抽屉编号，如 r1c2"}),
 ]
 DRAWER_TOOL_NAMES = frozenset({"pick", "place", "recall"})
+TABLE_FLOWS = frozenset({"pick_into_box", "put_into_drawer", "tidy_desk"})  # his flows that start at the table scan pose
 TEAMMATE_TOOLS = frozenset({"pick_into_box", "put_into_drawer", "tidy_desk"})  # teammate.tools(), real arm only
 # On the real arm these names run the teammate's drawer flow / read his memory (teammate.tools()), not our replay
 TEAMMATE_DRAWER = frozenset({"open_drawer", "close_drawer", "drawer_lookup"})
@@ -1802,12 +1803,31 @@ class Agent:
         return self._lend("tidy_desk", teammate.tidy_cmd(layout, max_items), lambda code, since: teammate.tidy_result(code, since, timeout=t),
                           "桌面", layout or "line", timeout=t)
 
+    def _to_scan_first(self, name: str) -> dict | None:
+        """12-07 05:36 / 04:00: his move from the drawer front pose (left by close_drawer) to the table scan pose tripped his
+        joint2 22 Nm watchdog. Table flows start from our scan pose (his first move is then a no-op); we move at our
+        speed scale. None when there (within 3 deg) or moved; an error dict when the move failed."""
+        q0 = self.skills.poses.get(self.scan_pose or "scan")
+        if q0 is None:
+            return None
+        try:
+            if np.max(np.abs(np.asarray(self.skills.arm.joint_angles()) - q0)) <= np.radians(3.0):
+                return None
+        except Exception:  # noqa: BLE001 - no joint reading: let his flow do its own move, as before
+            return None
+        self.runlog.event("scan_first", name=name)
+        if not self.m.move_to(self.scan_pose or "scan"):
+            return {"ok": False, "error": "先回扫描位没成功，没有开始队友的流程"}
+        return None
+
     def _lend(self, name: str, cmd: list[str], judge, obj: str, where: str, timeout: float = teammate.TIMEOUT_S) -> dict:
         """Run one of the teammate's flows with the arm lent to it (``RosArm.lend``), judge its result, then look again."""
         if self.m.state()["holding"]:
             return {"ok": False, "error": "手里还拿着东西，先用 place 放下再用这个工具"}
         if (why := teammate.finger_mismatch()) is not None:
             return {"ok": False, "error": why}
+        if self._xsl and name in TABLE_FLOWS and (err := self._to_scan_first(name)):
+            return err
         arm, since, t0 = self.skills.arm, time.time() - 1.0, time.monotonic()  # 1 s: file mtime vs clock granularity
         tail: list[str] = []
         said: list[str] = []  # every line: where the object was (放完复核)
@@ -1836,6 +1856,8 @@ class Agent:
         result = judge(code, since)
         if not result["ok"]:
             result["log_tail"] = tail[-5:]
+            if trip := next((t for t in said if "OVERLOAD TRIPPED" in t), None):  # his torque watchdog: stopped, backed off
+                result["error"] = f"动作中关节力矩超限，机械臂自己停下退回了（{trip.split(']', 1)[-1].strip()[:60]}）"
         elif self._xsl and name in ("pick_into_box", "put_into_drawer"):
             result = self._verify_moved(name, result, said, since, before, obj)
         if (st := arm.status()["arm_status"]) == "NOT_TAKEN_OVER":

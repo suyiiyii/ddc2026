@@ -846,3 +846,20 @@ def test_drawer_full_gate(fake, tmp_path, make_agent, monkeypatch):
     monkeypatch.setattr(agent.skills.arm, "lend", lambda *a, **k: pytest.fail("must not lend"), raising=False)
     r = agent.run_tool("put_into_drawer", {"object": "斜口钳", "drawer": "右上"})
     assert r["ok"] is False and r["error"].startswith("右上抽屉已经放满了（里面有黑色胶带卷") and r["error"].endswith("），放哪个抽屉？")
+
+
+def test_xsl_table_flows_start_from_our_scan_pose_and_a_torque_trip_is_said_plainly(make_agent, fake, monkeypatch):
+    """12-07 05:36: tidy from the drawer front pose tripped his joint2 22 Nm watchdog on his own move to the table scan."""
+    agent = make_agent(Script(), xsl=True)
+    moves, scan = [], np.zeros(6)
+    monkeypatch.setattr(agent.skills, "poses", {**(agent.skills.poses or {}), "scan": scan}, raising=False)
+    q = {"now": np.radians([0, 30, -30, 0, 0, 0])}
+    monkeypatch.setattr(agent.skills.arm, "joint_angles", lambda: q["now"], raising=False)
+    monkeypatch.setattr(agent.m, "move_to", lambda t: moves.append(t) or True)
+    trip = "      [OVERLOAD TRIPPED] TORQUE_LIMIT(joint2=-22.04Nm > 22.0Nm)"
+    monkeypatch.setattr(agent.skills.arm, "lend", lambda cmd, timeout, on_line=None: (on_line(trip), 1)[1], raising=False)
+    r = agent.run_tool("tidy_desk", {})
+    assert moves == ["scan"] and r["ok"] is False and "力矩超限" in r["error"]
+    q["now"] = scan  # already there: no move
+    agent.run_tool("tidy_desk", {})
+    assert moves == ["scan"]
