@@ -21,14 +21,14 @@ import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 
-from . import planning, poses, robot
+from . import kinematics, planning, poses, robot
 from .drawers import DrawerSkills
 from .manipulator import Manipulator
 from .perception import SCAN_QUERY, Detection
 from .runlog import MOTION_TOOLS, RunLog
 from .skills import FINGERTIP_BELOW_TCP, FindResult, Skills, tool_angles, tool_rotation
 from .vlm import Transport, _http_post, numbered
-from .geometry import invert, transform_points
+from .geometry import invert, make_transform, transform_points
 from .occupancy import CELL_M, X_RANGE, Y_RANGE
 from .world import FastPerception, mosaic, Segment, Track, WorldModel, _alike, appearance, bbox_of, box_mask, metric_area, segment_of
 
@@ -155,6 +155,12 @@ TOOLS += [
 TOOLS += [
     ("go_pose", "机械臂去一个命名位姿（低于过渡高度时先竖直升上去再转关节）。", {"name": "位姿名，见说明末尾的现有位姿"}),
     ("save_pose", "把机械臂现在的关节角存成命名位姿（写进 calib/poses.json，之后 go_pose 可用）；ready、park、scan 不能覆盖。", {"name": "位姿名，如 slot_3、看板子"}),
+]
+DRY_TOOLS = ("move_tcp", "nudge", "push", "slide", "pull", "go_pose", "pick", "place")
+TOOLS += [
+    ("dry_run", ("只检查不动：对 " + "、".join(DRY_TOOLS) + " 做和真调用一样的检查（步长和角度上限、离障碍物的高度下限、工作范围、关节解、"
+     "真机的安全区；pick / place 跑规划层），返回 ok 或拒绝原因。拿不准一个动作做不做得到时先用它。"),
+     {"tool": "要检查的工具名", "args": {"type": "object", "description": "那个工具的参数，和直接调用时一样"}}),
 ]
 READONLY_TOOL_NAMES |= {"get_state", "height_at", "grasp_options"}
 READONLY += "\n- 另外 get_state、height_at、grasp_options 也可用（只查不动）。"
@@ -1283,20 +1289,20 @@ class Agent:
              "yaw_deg": round(float(np.degrees(c.approach.yaw if c.approach else c.yaw)), 1), "approach": "竖直向下，抓完竖直抬起",
              "why_ok": "两根手指的落点有空隙、上面没压着东西、整条下抓和抬起的线机械臂都够得着", "source": c.source} for c in plan]}
 
-    def _t_move_tcp(self, x, y, z, yaw=None, tilt=None, roll=None) -> dict:
-        return self._move_line(np.array([x, y, z], float), yaw, tilt, roll)
+    def _t_move_tcp(self, x, y, z, yaw=None, tilt=None, roll=None, dry=False) -> dict:
+        return self._move_line(np.array([x, y, z], float), yaw, tilt, roll, dry)
 
-    def _t_nudge(self, dx=0.0, dy=0.0, dz=0.0, dyaw=0.0, tilt=None, roll=None) -> dict:
+    def _t_nudge(self, dx=0.0, dy=0.0, dz=0.0, dyaw=0.0, tilt=None, roll=None, dry=False) -> dict:
         T = self.skills.tcp_pose()
-        return self._move_line(T[:3, 3] + np.array([dx, dy, dz], float), np.degrees(tool_angles(T[:3, :3])[0]) + float(dyaw), tilt, roll)
+        return self._move_line(T[:3, 3] + np.array([dx, dy, dz], float), np.degrees(tool_angles(T[:3, :3])[0]) + float(dyaw), tilt, roll, dry)
 
-    def _move_line(self, xyz: np.ndarray, yaw=None, tilt=None, roll=None) -> dict:
+    def _move_line(self, xyz: np.ndarray, yaw=None, tilt=None, roll=None, dry=False) -> dict:
         """move_tcp / nudge: checked by ``_line`` (limits, obstacle floor), then ``Skills.move_line`` (the arm's own
         checks: workspace, and on RosArm the box / zone, speed, tracking, take-over)."""
         if (why := self._unseen()) is not None:  # faults, e-stop, take-over: the arm's own checks refuse the move
             return why
         line = self._line(self.skills.tcp_pose(), xyz, yaw, tilt, roll)
-        return line if isinstance(line, dict) else self._go(line)
+        return line if isinstance(line, dict) else (self._reach if dry else self._go)(line)
 
     def _line(self, T: np.ndarray, xyz, yaw=None, tilt=None, roll=None, skip: str | None = None, table: float = FLOOR_M):
         """The straight TCP move from pose ``T`` to ``xyz`` with the tool at (yaw, tilt, roll) degrees (None: as now), as
@@ -1321,16 +1327,16 @@ class Agent:
             return {"ok": False, "error": why}
         return xyz, *np.radians([now[0] + turn, want[1], want[2]])
 
-    def _t_push(self, target: str, direction_deg, distance_m, height_m=None) -> dict:
-        return self._shove("push", target, direction_deg, distance_m, height_m)
+    def _t_push(self, target: str, direction_deg, distance_m, height_m=None, dry=False) -> dict:
+        return self._shove("push", target, direction_deg, distance_m, height_m, dry)
 
-    def _t_slide(self, target: str, direction_deg, distance_m, height_m=None) -> dict:
-        return self._shove("slide", target, direction_deg, distance_m, height_m)
+    def _t_slide(self, target: str, direction_deg, distance_m, height_m=None, dry=False) -> dict:
+        return self._shove("slide", target, direction_deg, distance_m, height_m, dry)
 
-    def _t_pull(self, distance_m, direction_deg=None, target: str | None = None, height_m=None) -> dict:
-        return self._shove("pull", target, direction_deg, distance_m, height_m)
+    def _t_pull(self, distance_m, direction_deg=None, target: str | None = None, height_m=None, dry=False) -> dict:
+        return self._shove("pull", target, direction_deg, distance_m, height_m, dry)
 
-    def _shove(self, kind: str, target: str | None, direction_deg, distance_m, height_m) -> dict:
+    def _shove(self, kind: str, target: str | None, direction_deg, distance_m, height_m, dry=False) -> dict:
         """push / slide / pull: down (or up) to ``height_m`` in place, then a straight horizontal line, orientation as now;
         both checked before anything moves. The line leaves the object it acts on out of the floor."""
         if (why := self._unseen()) is not None:
@@ -1361,6 +1367,8 @@ class Agent:
         second = self._line(T_low, low + d * np.array([np.cos(heading), np.sin(heading), 0.0]), skip=k, table=TABLE_MIN_M)
         if isinstance(second, dict):
             return second
+        if dry:
+            return self._reach(first, second)
         if kind == "push" and not self.skills.arm.set_gripper(0.0):
             return self._failed("没能合上手指")
         res = self._go(first, second)
@@ -1429,10 +1437,12 @@ class Agent:
             return {**self._failed("夹爪没到位"), **out, **({"detail": d} if (d := getattr(self.skills.arm, "detail", "")) else {})}
         return {"ok": True, **out}
 
-    def _t_go_pose(self, name: str) -> dict:
+    def _t_go_pose(self, name: str, dry=False) -> dict:
         name = name.strip()
         if name not in self.skills.poses:
             return {"ok": False, "error": f"没有叫 {name} 的位姿，现有：{'、'.join(sorted(self.skills.poses))}"}
+        if dry:  # shortcut: the joint move only, not go_pose's rise to transit height first (straight up from where it is)
+            return self._joints_ok(self.skills.arm.joint_angles(), self.skills.poses[name]) or {"ok": True, "dry_run": True}
         if not self.m.move_to(name):
             return self._failed(f"没能到 {name}")
         self._pointed = True  # asked to be there: settle does not park
@@ -1448,6 +1458,72 @@ class Agent:
         existed = name in self.skills.poses
         self.skills.poses[name] = np.asarray(q, float)
         return {"ok": True, "pose": name, "file": str(poses.DEFAULT_PATH), "overwrote": existed}
+
+    def _t_dry_run(self, tool: str, args: dict | None = None) -> dict:
+        args = dict(args or {})
+        if tool == "pick":
+            return self._dry_pick(**args)
+        if tool == "place":
+            return self._dry_place(**args)
+        if tool not in DRY_TOOLS:
+            return {"ok": False, "error": f"dry_run 只能检查 {'、'.join(DRY_TOOLS)}"}
+        args.pop("dry", None)
+        return getattr(self, f"_t_{tool}")(**args, dry=True)
+
+    def _reach(self, *lines) -> dict:
+        """dry_run of checked ``_line`` moves: the workspace, joints for each end from the one before (as RosArm.move_l:
+        no more than 0.5 rad off), and the arm's safety region along the way (RosArm's box / radius / zone)."""
+        arm, q = self.skills.arm, self.skills.arm.joint_angles()
+        for xyz, yaw, tilt, roll in lines:
+            if not self.skills.ws.contains_xy(xyz) or xyz[2] < self.skills.ws.min_z:
+                ws = self.skills.ws
+                return {"ok": False, "error": f"超出工作范围：要离底座 {ws.r_min}–{ws.r_max} 米、x 不小于 {ws.min_x} 米、TCP 不低于 {ws.min_z} 米"}
+            q1 = kinematics.dls(arm.fk, make_transform(tool_rotation(yaw, tilt, roll), xyz) @ invert(robot.T_FLANGE_TCP), q)
+            if q1 is None:
+                return {"ok": False, "error": "这个位置和朝向解不出关节角（够不着或姿态做不到）"}
+            if np.linalg.norm(q1 - q) > 0.5:
+                return {"ok": False, "error": "解出的关节角离现在太远，走不成直线：分小步或换个朝向"}
+            if (why := self._joints_ok(q, q1)) is not None:
+                return why
+            q = q1
+        return {"ok": True, "dry_run": True, "tcp_m": [round(float(v), 3) for v in lines[-1][0]]}
+
+    def _joints_ok(self, q0, q1) -> dict | None:
+        """Why the joint line ``q0`` -> ``q1`` breaks the joint limits or the arm's safety region, else None."""
+        q1, lim = np.asarray(q1, float), robot.JOINT_LIMITS
+        if np.any(q1 < lim[:, 0] - 1e-6) or np.any(q1 > lim[:, 1] + 1e-6):
+            return {"ok": False, "error": "超出关节限位"}
+        if (outside := getattr(self.skills.arm, "_why_outside", None)) is not None:  # RosArm only; private, no public check
+            w = self.skills.arm.status().get("gripper_width")
+            for s in np.linspace(0.0, 1.0, 21)[1:]:
+                if why := outside(q0 + s * (q1 - q0), robot.GRIPPER_MAX_WIDTH if w is None else w):
+                    return {"ok": False, "error": "会出安全区", "detail": why}
+        return None
+
+    def _dry_pick(self, target: str, confirmed=False) -> dict:
+        if self.m.state()["holding"]:
+            return {"ok": False, "error": "手里已经拿着东西了，先放下"}
+        if isinstance(hit := self._target("pick", target), dict):
+            return hit
+        plan = self._grasp_plan(hit[1], n=1)
+        if isinstance(plan, planning.Failure):
+            return {**self._why(plan), "id": hit[0]}
+        out = {"ok": True, "dry_run": True, "id": hit[0], "grip_m": [round(float(v), 3) for v in plan[0].point]}
+        if hit[1].name_confidence < CONFIDENT and not hit[1].confirmed:
+            out["note"] = "名字置信度低：真 pick 会先要求 inspect 或用户确认"
+        return out
+
+    def _dry_place(self, where: str) -> dict:
+        if not self.m.state()["holding"] or self.world.held is None:
+            return {"ok": False, "error": "手里没有东西，先 pick"}
+        k, origin = self.world.held, self.world.held_from
+        target = self._where(where.strip(), k, origin)
+        if isinstance(target, dict):
+            return target
+        if isinstance(target, str):
+            return {"ok": True, "dry_run": True, "pose": target}
+        res = self._spot(target[0], k, origin)
+        return res if isinstance(res, dict) else {"ok": True, "dry_run": True, "position_m": [round(float(v), 3) for v in res[0]]}
 
     def _unseen(self) -> dict | None:
         """The tool's error answer when the table's contents are unknown (on-demand perception before a full look)."""

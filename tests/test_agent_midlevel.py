@@ -3,6 +3,7 @@
 import json
 
 import numpy as np
+import pytest
 
 from ddc import robot
 from tests.test_agent import Script, call, make_agent, tool_results  # noqa: F401 - make_agent is a fixture
@@ -143,7 +144,7 @@ def test_tool_sets_by_mode(make_agent):
     from ddc.agent import TOOLS, READONLY_TOOL_NAMES, DRAWER_TOOL_NAMES
 
     names = [t[0] for t in TOOLS]
-    assert names[7:] == ["get_state", "height_at", "grasp_options", "move_tcp", "nudge", "push", "slide", "pull", "set_gripper", "go_pose", "save_pose"]
+    assert names[7:] == ["get_state", "height_at", "grasp_options", "move_tcp", "nudge", "push", "slide", "pull", "set_gripper", "go_pose", "save_pose", "dry_run"]
     assert READONLY_TOOL_NAMES == {"look", "recall", "get_state", "height_at", "grasp_options"}
     assert not DRAWER_TOOL_NAMES & set(names[7:])  # drawer mode stays on its taught moves
     agent = make_agent(Script(), readonly=True)
@@ -221,3 +222,54 @@ def test_push_refuses_to_run_into_another_object(world, make_agent):
     res = agent.run_tool("pull", {"distance_m": 0.03, "height_m": 0.002})
     assert "不能低于" in res["error"]
     assert agent.run_tool("pull", {"distance_m": 0.03})["ok"]  # toward the base at the same height
+
+
+def test_dry_run_checks_like_the_real_call_without_moving(world, make_agent):
+    agent = make_agent(Script())
+    here = ready_and_looked(agent)
+    q = world.arm.joint_angles()
+    dry = lambda tool, **args: agent.run_tool("dry_run", {"tool": tool, "args": args})
+    assert dry("nudge", dy=0.03) == {"ok": True, "dry_run": True, "tcp_m": [round(float(v), 3) for v in here + [0, 0.03, 0]]}
+    assert dry("nudge", dx=0.08, dy=0.08) == agent.run_tool("nudge", {"dx": 0.08, "dy": 0.08})  # same refusal
+    assert dry("nudge", dz=-0.07)["ok"] and dry("nudge", tilt=40)["error"] == agent.run_tool("nudge", {"tilt": 40})["error"]
+    assert dry("go_pose", name="park")["ok"] and "没有叫" in dry("go_pose", name="x")["error"]
+    assert dry("push", target="B", direction_deg=0, distance_m=0.03)["ok"]
+    assert dry("pick", target="B")["ok"] and "手里没有东西" in dry("place", where="user")["error"]
+    assert "只能检查" in dry("set_gripper", width_m=0.0)["error"]
+    np.testing.assert_allclose(world.arm.joint_angles(), q, atol=1e-3)  # nothing moved
+    assert agent.run_tool("nudge", {"dx": -0.06})["ok"]
+    assert "工作范围" in dry("move_tcp", x=0.13, y=0.0, z=here[2])["error"]  # r 0.13 < 0.15
+    assert agent.skills.go_pose("ready")
+    assert agent.run_tool("pick", {"target": "B"})["ok"]
+    assert dry("place", where="user")["ok"] and dry("pick", target="A")["error"].startswith("手里已经")
+
+
+def test_dry_run_on_the_fake_ros_arm_checks_its_safety_box():
+    from ddc.agent import LLM, Agent
+    from ddc.skills import Skills
+    from tests.test_ros_arm import make
+
+    arm, state, ros = make()
+    skills = Skills(arm, None, np.eye(4), None, poses={"ready": robot.READY_JOINTS, "park": np.zeros(6)})
+    agent = Agent(skills, LLM("http://llm.invalid/v1", "k", "m", transport=Script()))
+    agent._full_look = True
+    assert agent.run_tool("dry_run", {"tool": "nudge", "args": {"dz": 0.03}})["ok"]
+    lo, hi = arm.box
+    arm.box = (lo, np.array([hi[0], hi[1], arm.flange_pose()[2, 3] + 0.02]))  # a ceiling 2 cm over the flange
+    res = agent.run_tool("dry_run", {"tool": "nudge", "args": {"dz": 0.03}})
+    assert res["error"] == "会出安全区" and "outside the box" in res["detail"]
+    assert ros.sent == []  # nothing was commanded
+
+
+def test_the_height_map_counts_and_a_pushed_object_is_left_out_of_it(world, make_agent):
+    from ddc.occupancy import HeightMap
+
+    agent = make_agent(Script())
+    agent.run_tool("look", {})
+    hm = agent.world.occupancy = HeightMap()
+    block = agent.world.get("B").position
+    hm.height.ravel()[hm.disc(block[:2], 0.015)] = 0.05  # the block, a bit taller in depth than its points
+    hm.height.ravel()[hm.disc(block[:2] + [0.0, 0.08], 0.01)] = 0.03  # something only depth saw
+    assert agent._top_at(block[:2], 0.01) == (pytest.approx(0.05), "桌上的东西（高度图）")
+    assert agent._top_at(block[:2], 0.01, skip="B") == (0.0, None)
+    assert agent._top_at(block[:2] + [0.0, 0.08], 0.01, skip="B") == (pytest.approx(0.03), "桌上的东西（高度图）")
