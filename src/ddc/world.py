@@ -107,6 +107,7 @@ class WorldModel:
         self.frame: RGBDFrame | None = None  # the frame of the last full observation
         self.frame_T: np.ndarray | None = None  # T_base_cam of that frame (a camera on the arm moves between frames)
         self.frame_seq = 0
+        self.frame_at: float | None = None  # wall time of that frame (sim frames carry sim time)
         self._ids_used = 0
         self.occupancy = None  # the geometry fast layer's height map (ddc.occupancy.HeightMap), else None
         self.listeners: list[Callable[[dict], None]] = []  # e.g. RunLog.world: one dict per change
@@ -157,7 +158,7 @@ class WorldModel:
         with self._lock:
             now = time.time()
             if frame is not None:
-                self.frame, self.frame_T, self.frame_seq = frame, T_base_cam, self.frame_seq + 1
+                self.frame, self.frame_T, self.frame_seq, self.frame_at = frame, T_base_cam, self.frame_seq + 1, now
             free = {k: t for k, t in self.tracks.items() if k != self.held}
             out: list[str | None] = [None] * len(segs)
             # Nearest pairs first; a gone object only comes back if it also looks the same.

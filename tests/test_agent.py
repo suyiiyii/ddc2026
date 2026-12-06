@@ -931,19 +931,22 @@ def test_env_switches_default_and_validation(monkeypatch):
 
 
 def test_view_sends_the_outlined_picture_as_a_user_message_and_crops_a_region(world, make_agent):
-    s = Script({"tool_calls": [call("look"), call("view", cid="c2")]}, {"content": "看到了。"})
+    s = Script({"tool_calls": [call("look")]}, {"tool_calls": [call("view", cid="c2", region="A")]}, {"content": "看到了。"})
     agent = make_agent(s)
-    agent.handle("看看桌上")
-    look, view = tool_results(s)
-    assert view["ok"] and "_image" not in view and sorted(view["ids_in_view"]) == sorted(o["id"] for o in look["objects"])
+    agent.handle("看看 A")
+    view = tool_results(s)[-1]
+    assert view["ok"] and "_image" not in view and "A" in view["ids_in_view"] and view["age_s"] is not None
     last = s.requests[-1]["messages"]
-    # The picture follows the tool messages (a tool message carries text only) as one user message.
-    assert [m["role"] for m in last[-4:]] == ["assistant", "tool", "tool", "user"]
-    assert last[-1]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    # The zoom follows the tool results (a tool message carries text only) and is the one image in context: the
+    # whole-table view the utterance came with became text, and no new one is laid over the zoom.
+    assert last[-1]["role"] == "user" and last[-1]["content"][0]["text"] == "（view 看到的画面）"
+    assert sum(p.get("type") == "image_url" for m in last if isinstance(m["content"], list) for p in m["content"]) == 1
+    look = tool_results(s)[0]
+    assert agent.run_tool("view", {})["note"].startswith("每轮已经附了")  # the per-round view covers the whole table
     red = next(o["id"] for o in look["objects"] if o["name"] == "red")
     res = agent.run_tool("view", {"region": red})
     img = res["_image"]
-    assert max(img.shape[:2]) == 800 and red in res["ids_in_view"]
+    assert max(img.shape[:2]) <= 800 and red in res["ids_in_view"]
     h, w = img.shape[:2]
     c = img[h // 3 : 2 * h // 3, w // 3 : 2 * w // 3].reshape(-1, 3).astype(int)
     assert np.mean((c[:, 0] > 120) & (c[:, 1] < 80) & (c[:, 2] < 80)) > 0.3  # the red block fills the middle of the crop
