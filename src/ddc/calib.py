@@ -15,6 +15,7 @@ the table are skipped before moving.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -49,7 +50,25 @@ class Board:
         return self.cv().generateImage((round(w * px_per_m), round(h * px_per_m)), marginSize=0)
 
 
-BOARD = Board()
+BOARD = Board()  # the sim's board (sim.scene renders it); hardware uses load_board()
+BOARD_PATH = Path("calib/board.json")
+
+
+def load_board(path: str | Path | None = None) -> Board:
+    """The printed board on site, from ``path`` (default env DDC_CALIB_BOARD, else calib/board.json), e.g.
+    ``{"squares": [12, 9], "square": 0.015, "marker": 0.01125, "dictionary": "DICT_5X5_100"}`` (metres; the
+    S100P's board 12-06). No file: the default 7 x 5 / 30 mm board, the one ``calibrate board`` prints."""
+    path = Path(path or os.environ.get("DDC_CALIB_BOARD") or BOARD_PATH)
+    if not path.exists():
+        if path != BOARD_PATH:  # asked for explicitly
+            raise FileNotFoundError(path)
+        return BOARD
+    d = json.loads(path.read_text())
+    b = Board((int(d["squares"][0]), int(d["squares"][1])), float(d["square"]), float(d["marker"]),
+              getattr(cv2.aruco, d.get("dictionary", "DICT_5X5_100")))
+    if not (min(b.squares) >= 2 and 0 < b.marker < b.square):
+        raise ValueError(f"{path}: need at least 2 x 2 squares and 0 < marker < square, got {d}")
+    return b
 
 
 @dataclass

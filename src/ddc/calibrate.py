@@ -7,6 +7,9 @@ On hardware: put the board in place, drag the arm (teach mode) to a pose where t
 whole board, exit teach mode, then run this. That pose is the nominal; the arm visits random poses
 around it. Result goes to calib/handeye.json (T_base_overhead / T_flange_wrist).
 
+Board: the hardware commands (and ``board``, the printable PNG) use calib.load_board(): calib/board.json or the
+file in DDC_CALIB_BOARD, else the default 7 x 5 / 30 mm board; the sim always uses the default (it renders it).
+
 On the S100P only agx_arm_ros talks to CAN, so use ``--backend ros`` (never ``real``, direct CAN). It
 calls ``arm.take_over()`` first, so someone must stand at the e-stop (``--i-am-at-estop``). The ros rig
 has only the wrist camera: ``overhead`` is refused there.
@@ -33,19 +36,22 @@ from .geometry import invert, make_transform, rotation_error, top_down_rotation
 SIM_OVERHEAD_NOMINAL = np.array([0.0, 0.59, -0.63, 0.5, 0.0, -1.57])
 
 
-def write_board(path: Path, dpi: int = 300) -> int:
-    """A4 page with the board centred. Print at 100 % ("actual size"), then measure a square: it must
-    be 30.0 mm, or the calibration's translations come out scaled."""
+def write_board(path: Path, dpi: int = 300, spec: calib.Board | None = None) -> int:
+    """A4 page with the board (``spec``, default calib.load_board()) centred. Print at 100 % ("actual size"),
+    then measure a square: it must match the spec, or the calibration's translations come out scaled."""
+    spec = spec or calib.load_board()
     px_per_m = dpi / 0.0254
     page = np.full((round(0.297 * px_per_m), round(0.210 * px_per_m)), 255, np.uint8)
-    board = calib.BOARD.image(px_per_m)
+    board = spec.image(px_per_m)
     if board.shape[0] < board.shape[1]:  # landscape board on a portrait page
         board = np.rot90(board)
+    if board.shape[0] > page.shape[0] or board.shape[1] > page.shape[1]:
+        raise ValueError(f"board {spec.size} m does not fit on A4")
     y, x = (page.shape[0] - board.shape[0]) // 2, (page.shape[1] - board.shape[1]) // 2
     page[y : y + board.shape[0], x : x + board.shape[1]] = board
     path.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(path), page, [cv2.IMWRITE_PNG_COMPRESSION, 9])
-    print(f"wrote {path} ({dpi} dpi A4); print at 100 % and check one square is {calib.BOARD.square * 1000:.0f} mm")
+    print(f"wrote {path} ({dpi} dpi A4); print at 100 % and check one square is {spec.square * 1000:g} mm")
     return 0
 
 
@@ -85,12 +91,13 @@ def main(argv=None) -> int:
             nominal = rig.arm.joint_angles()
             print(f"nominal = current joints {np.round(nominal, 3).tolist()}")
 
+        board = calib.load_board() if hw else calib.BOARD  # the sim renders the default board
         first = cam.read()
-        if calib.detect_board(first.rgb, first.intrinsics) is None and hw:
-            print("board not visible at the nominal pose; reposition and retry")
+        if calib.detect_board(first.rgb, first.intrinsics, board) is None and hw:
+            print(f"board {board.squares} / {board.square * 1000:g} mm not visible at the nominal pose; reposition and retry")
             return 1
 
-        samples = calib.collect(rig.arm, cam, nominal, n=args.n)
+        samples = calib.collect(rig.arm, cam, nominal, n=args.n, board=board)
         rig.arm.move_j(nominal)
         print(f"kept {len(samples)}/{args.n} samples")
         if len(samples) < 3:

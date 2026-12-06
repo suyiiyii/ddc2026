@@ -68,3 +68,16 @@ def test_ros_has_no_overhead(monkeypatch, capsys):
     patch(monkeypatch, log)
     assert calibrate.main(["overhead", "--backend", "ros", "--i-am-at-estop"]) == 1
     assert "no overhead camera" in capsys.readouterr().out and "take_over" not in log
+
+
+def test_hardware_uses_the_configured_board(monkeypatch, tmp_path):
+    """detect_board and collect get the same board, the one in calib/board.json."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "calib").mkdir()
+    (tmp_path / "calib/board.json").write_text('{"squares": [12, 9], "square": 0.015, "marker": 0.01125}')
+    log, boards = [], []
+    patch(monkeypatch, log)
+    monkeypatch.setattr(calib, "detect_board", lambda rgb, intr, board: boards.append(board) or True)
+    monkeypatch.setattr(calib, "collect", lambda *a, board, **k: boards.append(board) or [])
+    assert calibrate.main(["wrist", "--backend", "ros", "--i-am-at-estop"]) == 1  # no samples
+    assert len(boards) == 2 and boards[0] is boards[1] and boards[0].squares == (12, 9)

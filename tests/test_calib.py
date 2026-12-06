@@ -96,3 +96,26 @@ def test_printable_board_detects_at_scale(tmp_path):
     c = corners.reshape(-1, 2)
     d = np.linalg.norm(np.diff(c[:2], axis=0))  # neighbouring corners along the board's first row
     assert abs(d / (300 / 25.4) - BOARD.square * 1000) < 0.5
+
+
+def test_board_config(tmp_path, monkeypatch):
+    """calib/board.json (or DDC_CALIB_BOARD) describes the printed board; no file: the default (sim) board."""
+    import cv2
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DDC_CALIB_BOARD", raising=False)
+    assert calib.load_board() is calib.BOARD
+    calib.BOARD_PATH.parent.mkdir()
+    calib.BOARD_PATH.write_text('{"squares": [12, 9], "square": 0.015, "marker": 0.01125, "dictionary": "DICT_5X5_100"}')
+    b = calib.load_board()
+    assert b == calib.Board((12, 9), 0.015, 0.01125, cv2.aruco.DICT_5X5_100) and calib.BOARD.squares == (7, 5)
+    other = tmp_path / "b.json"
+    other.write_text('{"squares": [5, 4], "square": 0.04, "marker": 0.03}')
+    monkeypatch.setenv("DDC_CALIB_BOARD", str(other))
+    assert calib.load_board().squares == (5, 4)
+    other.write_text('{"squares": [5, 4], "square": 0.03, "marker": 0.04}')
+    with pytest.raises(ValueError):
+        calib.load_board()
+    monkeypatch.setenv("DDC_CALIB_BOARD", str(tmp_path / "missing.json"))
+    with pytest.raises(FileNotFoundError):  # asked for by name: never fall back silently
+        calib.load_board()
