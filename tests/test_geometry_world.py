@@ -2,6 +2,8 @@
 splits touching ones and adds flat ones), and object permanence driven by the height map. A synthetic camera looks
 straight down at boxes; one test runs the real YOLOE on the sim scene when the ONNX is there."""
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -447,3 +449,39 @@ def test_yoloe_object_a_neighbours_mask_grows_over_stays_whoever_put_it_there():
     for _ in range(MISS_LIMIT + 2):
         fp.step()
     assert {t.id for t in fp.world.objects()} == ids
+
+
+# -- real depth: the wrist camera on the black venue cloth (tests/data/real-wrist-1206, captured read-only) -----------
+REAL = Path(__file__).parent / "data" / "real-wrist-1206"
+
+
+def _real_frame(i: int):
+    import cv2
+
+    from ddc.ros_backend import fk
+
+    meta = json.loads((REAL / "meta.json").read_text())
+    k = meta["K"]
+    K_real = CameraIntrinsics(int(k[0]), int(k[1]), *k[2:])
+    rgb = cv2.imread(str(REAL / f"f{i}-rgb.jpg"))[..., ::-1].copy()
+    depth = cv2.imread(str(REAL / f"f{i}-depth.png"), cv2.IMREAD_UNCHANGED).astype(np.float32) / 1000
+    f = meta["frames"][str(i)]
+    arm = SimpleNamespace(joint_angles=lambda: np.array(f["joints"]), fk=fk, flange_pose=lambda: np.array(f["T_base_flange"]))
+    return SimpleNamespace(read=lambda: RGBDFrame(rgb, depth, K_real, 0.0)), np.array(f["T_base_flange"]) @ np.array(meta["T_flange_wrist"]), arm
+
+
+@pytest.mark.skipif(not ONNX_PATH.exists(), reason="YOLOE ONNX not fetched (scripts/fetch_yoloe_onnx.sh)")
+@pytest.mark.parametrize("i", [0, 7])
+def test_real_black_cloth_is_no_object_and_the_pliers_are_one(i):
+    """About ten things on the desk; depth noise on the black cloth (~6 mm sigma, blobs up to ~30 mm) made 21 objects
+    of one frame (36 over a look, 2026-12-06), the pliers in up to five pieces."""
+    from ddc.yoloe import YoloeDetector
+
+    cam, T, arm = _real_frame(i)
+    fp = GeometryFastPerception(WorldModel(), cam, YoloeDetector(), T, arm, Workspace())
+    fp.step()
+    objs = fp.world.objects()
+    assert 6 <= len(objs) <= 12
+    assert fp.noise > 0.003  # measured, not the sim's
+    pliers = [t.id for t in objs if t.mask[362, 187] or t.mask[390, 245]]  # a point on each blue handle
+    assert len(pliers) == 1 and fp.world.get(pliers[0]).mask[[362, 390], [187, 245]].all()

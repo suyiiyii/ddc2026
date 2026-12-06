@@ -20,6 +20,10 @@ objects):
    still standing keeps them. A known footprint seeds only while what stands there looks like that object: a box
    laid where a tape was taken away is not cut in two.
 
+Obstacle is not object: a standing region no YOLOE mask is about becomes an object only if its top clears the
+table's measured depth noise (``table_noise``, ``CLEAR_K``); lower ones (real black cloth: wrinkles and sensor blobs
+of ~6 mm sigma) stay in the height map for planning.
+
 Known limits: flat objects (below the height threshold) still rely on YOLOE alone, and their removal shows
 only in colour; the arm is cut out as a strip around its joint line, no link meshes (``ddc.occupancy``); two
 identical objects pressed flush together (no valley, no neck, same colour) are one object until one moves.
@@ -49,7 +53,10 @@ FLAT_SHARE = 0.3  # a YOLOE mask with fewer standing pixels than this is a flat 
 VALLEY_M = 0.003  # the boundary between two pieces this far below both their tops: two things
 STEP_M = 0.015  # tops this far apart: two things
 NECK = 0.35  # boundary shorter than this times the smaller piece's size (sqrt of its area): two things touching
+JOIN_M = 0.01  # flat masks this close to the same obstacle are parts of one thin object (pliers: handles and joint)
 PARTIAL_BORN = 0.2  # share of a new object's outline on unknown pixels (the arm, depth holes): maybe a piece
+CLEAR_K = 3.5  # a region no YOLOE mask is about is an object only if its top clears the table noise by this many sigma
+CLEAR_M2 = 5e-4  # twice that if smaller than 5 cm² (real black cloth: blobs of 1.5-10 cm² reach 3σ, small ones 5.5σ)
 
 
 class GeometryFastPerception(YoloeFastPerception):
@@ -67,6 +74,7 @@ class GeometryFastPerception(YoloeFastPerception):
         self.skipped = 0  # steps that ended at the change check
         self._full_at = -np.inf
         self._claimed = np.zeros(0, int)  # cells of this frame's segments
+        self.noise = 0.0  # the table's depth noise in the last frame (``table_noise``)
 
     def step(self) -> list[str]:
         t0 = time.monotonic()
@@ -123,6 +131,7 @@ class GeometryFastPerception(YoloeFastPerception):
         hole = frame.depth_m <= 0
         unknown = hole | (np.isnan(hmap) & ~off)  # no reading, or the arm
         hmap[off] = np.nan  # off the bench
+        self.noise = noise = table_noise(hmap)
         standing = above(hmap, frame.depth_m).astype(np.uint8)
         standing = cv2.morphologyEx(standing, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         # Depth holes beside a standing region join it (the sensor drops pixels at depth jumps: a spool's rim
@@ -148,6 +157,8 @@ class GeometryFastPerception(YoloeFastPerception):
         known = sorted(((t.id, c) for t in self.world.objects() if t.id != self.world.held
                         and len(c := self._cells(t, exact=True)) and self._still_there(c, t)), key=lambda e: len(e[1]))
         regions: list[np.ndarray] = []
+        obstacles: list[tuple[tuple[slice, slice], np.ndarray]] = []  # standing regions that are no object
+        solid = [(Y, ups) for Y, ups in yolo if ups >= FLAT_SHARE * Y.sum()]  # specks under a flat mask are no support
         g = GAP_FILL_PX
         for i, box in enumerate(find_objects(lab), start=1):
             if box is None:
@@ -159,7 +170,14 @@ class GeometryFastPerception(YoloeFastPerception):
             # small: kept when a YOLOE mask is about it (most of the mask's standing part lies here, not a thin
             # tool's tip cut off from its body). Height alone does not do: slivers of a tall mug's rim, cut off by
             # depth holes, stand 8 cm tall too (clutter seed 2).
-            if m2 < MIN_OBJECT_M2 and not (m2 >= SMALL_OBJECT_M2 and any((Y[sl] & up).sum() >= SEED_SHARE * max(ups, 1) for Y, ups in yolo)):
+            about = any((Y[sl] & up).sum() >= SEED_SHARE * max(ups, 1) for Y, ups in solid)
+            if m2 < MIN_OBJECT_M2 and not (m2 >= SMALL_OBJECT_M2 and about):
+                continue
+            # Obstacle, not object: what stands no higher than the table's own noise (real depth on black cloth: wrinkles
+            # and sensor blobs up to ~15 mm, 2026-12-06) stays in the height map for planning but is no object, unless a
+            # YOLOE mask is about it.
+            if not about and _top(hmap[sl], up) < CLEAR_K * noise * (1 if m2 >= CLEAR_M2 else 2):
+                obstacles.append((sl, m))
                 continue
             cell = np.full(m.shape, -1)
             cell[up] = self.map.index(xyz[sl][up][:, :2])
@@ -181,12 +199,27 @@ class GeometryFastPerception(YoloeFastPerception):
         taken = np.zeros((H, W), bool)
         for m in regions:
             taken |= m
+        flat: list[np.ndarray | None] = []
         for y, ups in yolo:  # flat things depth cannot see: on the table, not on a standing region
             on = y & ~np.isnan(hmap)
             if ups < FLAT_SHARE * y.sum() and (y & taken).sum() < 0.2 * y.sum() and on.sum() >= self.min_area \
                     and np.median(np.abs(hmap[on])) < 0.01:
-                regions.append(y & ~taken)
+                flat.append(y & ~taken)
                 taken |= y
+        # A thin dark tool: depth sees only its thickest part (the pliers' joint: an obstacle above), YOLOE only its
+        # coloured parts (the two handles). Flat masks that look alike and touch the same obstacle (within ``JOIN_M``) are one
+        # object.
+        for sl, o in obstacles:
+            r = int(JOIN_M * frame.intrinsics.fx / np.median(frame.depth_m[sl][o & (frame.depth_m[sl] > 0)]))
+            near = cv2.dilate(o.astype(np.uint8), np.ones((2 * r + 1, 2 * r + 1), np.uint8)).astype(bool)
+            group = [j for j, y in enumerate(flat) if y is not None and (y[sl] & near).any()]
+            if len(group) >= 2 and all(_similarity(appearance(frame.rgb, flat[j]), appearance(frame.rgb, flat[group[0]])) >= APPEARANCE_SAME
+                                       for j in group[1:]):
+                for j in group[1:]:
+                    flat[group[0]] |= flat[j]
+                    flat[j] = None
+                flat[group[0]][sl] |= o
+        regions += [y for y in flat if y is not None]
         segs, cells, partial = [], [], []
         k3 = np.ones((3, 3), np.uint8)
         for m in regions:
@@ -294,12 +327,20 @@ class GeometryFastPerception(YoloeFastPerception):
             return True
         if self.unseen(t):
             return False
-        if t.located.top_z < 2 * ELEVATED_M:
-            return True
         cells = self._cells(t)
         cells = cells[self.map.seen.ravel()[cells]]
+        # What stands there now no higher than the table's noise is an obstacle at most (a cloth wrinkle), no object
+        if t.located.top_z < 2 * ELEVATED_M or _top(self.map.height.ravel(), cells) < CLEAR_K * self.noise:
+            return True
         free = self.map.standing(cells) & ~np.isin(cells, self._claimed)
         return float(free.mean()) < GONE_STANDING
+
+
+def table_noise(hmap: np.ndarray) -> float:
+    """Depth-noise sigma (m) of the table in this frame, from the spread below its median height (objects only stand
+    above it): the sim's ~1 mm, real depth on black cloth ~6 mm."""
+    h = hmap[np.abs(np.nan_to_num(hmap, nan=1.0)) < 0.02]
+    return float(np.median(h) - np.percentile(h, 16)) if len(h) >= 500 else 0.0
 
 
 def _top(hmap: np.ndarray, m: np.ndarray) -> float:
