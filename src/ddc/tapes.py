@@ -49,13 +49,17 @@ class Blob:
     ring: np.ndarray  # camera-frame points just around it
     h: float = math.nan  # height above the table plane
     p: np.ndarray | None = None  # camera-frame centre: the centroid's ray on the plane raised by h
+    red: bool = True  # red hue (a table tape must be); False: the base tapes' pink-violet as the wrist camera sees them
 
 
 def red_blobs(frame: RGBDFrame, side=TAPE_SIDE_M, min_fill: float = 0.6, max_aspect: float = 2.5) -> list[Blob]:
-    """Red, square-ish blobs of a tape's size (from depth), not cut by the image border."""
+    """Red (or, for the base tapes, pink-violet: ``Blob.red`` False), square-ish blobs of a tape's size (from depth),
+    not cut by the image border. The base tapes are red to the 335 but pink-violet to the wrist 305 (H ~132, S ~92,
+    V ~244 on the blue-lit plate, real 12-06); blue (the plate H ~108, the pliers H ~119) stays out."""
     hsv = cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2HSV)
     h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
-    red = (((h <= 10) | (h >= 165)) & (s >= 90) & (v >= 60)).astype(np.uint8)
+    hue_red = ((h <= 10) | (h >= 165)) & (s >= 90) & (v >= 60)
+    red = (hue_red | ((h >= 125) & (h < 165) & (s >= 70) & (v >= 120))).astype(np.uint8)
     n, lab, st, cen = cv2.connectedComponentsWithStats(red, connectivity=8)
     H, W = red.shape
     k, out = frame.intrinsics, []
@@ -85,7 +89,7 @@ def red_blobs(frame: RGBDFrame, side=TAPE_SIDE_M, min_fill: float = 0.6, max_asp
         rw, rh = max(rw, 1.0), max(rh, 1.0)
         if area / (rw * rh) < min_fill or max(rw, rh) / min(rw, rh) > max_aspect:
             continue
-        out.append(Blob(np.asarray(cen[i], float), side_m, inner, around))
+        out.append(Blob(np.asarray(cen[i], float), side_m, inner, around, red=bool(hue_red[y0:y1, x0:x1][sub].mean() > 0.5)))
     return out
 
 
@@ -171,7 +175,7 @@ def estimate(frame: RGBDFrame, tapes: np.ndarray, prior: np.ndarray | None = Non
         b.h = h_ring if not math.isnan(h_ring) else h_in
         if abs(h_in - h_ring) > FLAT_M:  # nan compares False: one side missing is fine
             continue
-        kind = plate if TAPE_H_M[0] <= b.h <= TAPE_H_M[1] else table if TABLE_H_M[0] <= b.h <= TABLE_H_M[1] else None
+        kind = plate if TAPE_H_M[0] <= b.h <= TAPE_H_M[1] else table if TABLE_H_M[0] <= b.h <= TABLE_H_M[1] and b.red else None
         if kind is not None:
             ray = np.array([(b.uv[0] - k.cx) / k.fx, (b.uv[1] - k.cy) / k.fy, 1.0])
             b.p = ray * (b.h - d) / (n @ ray)
@@ -334,7 +338,7 @@ def tapes_seen(frame: RGBDFrame, T_base_cam: np.ndarray, table_z: float, reach: 
         z_in = float(np.median(transform_points(T_base_cam, b.inner)[:, 2])) if len(b.inner) >= 5 else math.nan
         z_ring = float(np.median(transform_points(T_base_cam, b.ring)[:, 2])) if len(b.ring) >= 5 else math.nan
         z = z_ring if not math.isnan(z_ring) else z_in
-        if not (TAPE_H_M[0] <= z - table_z <= TAPE_H_M[1] or TABLE_H_M[0] <= z - table_z <= TABLE_H_M[1]) or abs(z_in - z_ring) > FLAT_M:
+        if not (TAPE_H_M[0] <= z - table_z <= TAPE_H_M[1] or TABLE_H_M[0] <= z - table_z <= TABLE_H_M[1] and b.red) or abs(z_in - z_ring) > FLAT_M:
             continue
         depth = float(np.median(np.r_[b.inner, b.ring][:, 2]))
         p = transform_points(T_base_cam, k.deproject(b.uv[0], b.uv[1], depth)[None])[0]

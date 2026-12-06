@@ -306,3 +306,33 @@ def test_table_tape_learned_from_the_overhead(monkeypatch, tmp_path):
     saved = calib.load(out)
     np.testing.assert_allclose(saved["overhead_tapes"], TAPES3, atol=0.003)
     assert "T_flange_wrist" in saved
+
+
+# -- real wrist frames (S100P /wrist, 2026-12-06 ~21:00, read-only): what calibrate tapes sees ----------------------
+WRIST = Path(__file__).parent / "data" / "real-wrist-tapes-1206"
+
+
+def test_real_wrist_sees_the_pink_violet_base_tape():
+    """The base tapes are red to the 335 but pink-violet to the wrist 305 (H ~132): found, marked not red; the table
+    tape stays red. Colour stage only (that frame was saved without depth: a flat stand-in depth)."""
+    meta = json.loads((WRIST / "meta.json").read_text())
+    rgb = cv2.cvtColor(cv2.imread(str(WRIST / "baselook-rgb.jpg")), cv2.COLOR_BGR2RGB)
+    frame = RGBDFrame(rgb, np.full(rgb.shape[:2], 0.25, np.float32), CameraIntrinsics(*map(int, meta["K"][:2]), *meta["K"][2:]), 0.0)
+    blobs = tp.red_blobs(frame)
+    base = [b for b in blobs if np.hypot(*(b.uv - (116, 462))) < 4]
+    table = [b for b in blobs if np.hypot(*(b.uv - (400, 304))) < 4]
+    assert len(base) == 1 and not base[0].red and len(table) == 1 and table[0].red, [(b.uv, b.red) for b in blobs]
+
+
+def test_real_wrist_measures_the_table_tape_not_the_keycap():
+    """A real RGB-D wrist frame at a known flange pose: the table tape placed in the base frame (table height), the
+    pink keycap and the red block next to it never."""
+    from ddc.ros_backend import TABLE_Z
+
+    meta = json.loads((WRIST / "meta.json").read_text())
+    rgb = cv2.cvtColor(cv2.imread(str(WRIST / "table-rgb.jpg")), cv2.COLOR_BGR2RGB)
+    depth = cv2.imread(str(WRIST / "table-depth.png"), cv2.IMREAD_UNCHANGED).astype(np.float32) / 1000
+    frame = RGBDFrame(rgb, depth, CameraIntrinsics(*map(int, meta["K"][:2]), *meta["K"][2:]), 0.0)
+    T_fw = np.array(json.loads((Path(__file__).parent / "data" / "real-wrist-1206" / "meta.json").read_text())["T_flange_wrist"])
+    seen = tp.tapes_seen(frame, np.array(meta["T_base_flange"]) @ T_fw, TABLE_Z)
+    assert len(seen) == 1 and np.linalg.norm(seen[0] - meta["table_tape_base"]) < 0.003, seen

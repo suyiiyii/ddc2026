@@ -163,7 +163,7 @@ def _via_wrist(args) -> int:
     return 0
 
 
-LOOKS = "0.16,0.10,0.20;0.16,-0.10,0.20;0.25,0.0,0.22"  # TCP points (m) from which the wrist camera should see each tape (base pair, table)
+LOOKS = "0.22,0.10,0.15;0.22,-0.10,0.15;0.26,0.0,0.15"  # TCP points (m), top-down, the wrist camera sees the tapes from (base pair, table); real 12-06: higher ones had no IK
 
 
 def _measure_tapes(cam, to_base, table_z: float, frames: int) -> list[np.ndarray]:
