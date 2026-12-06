@@ -103,17 +103,48 @@
 
 ## 5. 重标腕部手眼（换了相机支架之后）
 
-板子上只有 agx_arm_ros 驱动碰 CAN，所以用 `--backend ros`，不要用 `--backend real`（直连 CAN）。ros 的 rig 里只有腕部相机，`overhead` 在这里会直接拒绝。
+板子上只有 agx_arm_ros 驱动碰 CAN，所以用 `--backend ros`，不要用 `--backend real`（直连 CAN）。
 
 1. 先备份旧结果：`cp calib/handeye.json calib/handeye.$(date +%Y%m%d-%H%M).json`。标定只覆盖 `T_flange_wrist` 这一项，`T_base_overhead` 保持不变。
-2. 标定板（`python -m ddc.calibrate board` 生成，100 % 打印，量一格应是 30.0 mm）平放在桌面上。
+2. 标定板平放在桌面上，规格写在 `calib/board.json`（见第 6 节）。
 3. 主人在示教模式下把臂拖到腕部相机能看到整块板的位置，退出示教，守在急停旁。这个位姿就是名义位姿，脚本会在它附近随机走。
 4. 运行：
    ```bash
    source /root/agx_arm_ws/wrist_camera/env.sh
    DDC_ROS_SPEED_SCALE=0.15 python3 -m ddc.calibrate wrist --backend ros --i-am-at-estop -n 20
    ```
-   脚本先 `take_over()`（失败会打印原因和 `arm.detail` 后退出），再取当前关节为名义位姿，看不到板子就直接退出。
+   脚本先 `take_over()`（失败会打印原因和 `arm.detail` 后退出），再取当前关节为名义位姿，看不到板子就直接退出。每次 `move_j` 后停 0.6 s 再拍（臂还在晃；12-06 实测角度残差 0.64° → 0.32°），`--settle` 可改。
 5. 验收：残差 < 约 3 mm / 0.5°，且保留样本 ≥ 12（不满足时退出码为 1，但仍会写 `calib/handeye.json`，要回滚就拷回备份）。不达标就把名义位姿调得让板子在图里更大再重来。
 6. 注意：`RosArm` 的安全盒用的是旧 `T_flange_wrist` 里的相机位置，装了新支架后这个位置差几厘米，所以名义位姿要离盒边留足余量；重标完成后再用新的 `T_flange_wrist` 重启其他进程。
 7. 耗时：默认 `DDC_ROS_SPEED_SCALE=0.15` 时每次随机位姿的 `move_j` 约 3 s（均值，最长约 6.5 s），20 个样本通常 2 到 4 分钟。
+8. 腕部重标后 `T_base_overhead` 不会自动跟着变；俯拍是经腕部串联标的（第 7 节），腕部换了就把第 7 节也重做一遍。
+
+## 6. 标定板规格（`calib/board.json`）
+
+现场的板子和仿真的不一样。`ddc.calibrate` 在真机上（含 `board` 生成打印图）读 `calib/board.json`，或环境变量 `DDC_CALIB_BOARD` 指向的文件；都没有就用默认的 7×5 / 30 mm（仿真渲染的就是这块，仿真始终用它）。S100P 上 12-06 用的板子：
+
+```json
+{"squares": [12, 9], "square": 0.015, "marker": 0.01125, "dictionary": "DICT_5X5_100"}
+```
+
+`squares` 是列 × 行的格数，长度单位米，`dictionary` 是 `cv2.aruco` 里的名字。`DDC_CALIB_BOARD` 指向的文件不存在会直接报错，不会悄悄退回默认板。板子在图里很小时（335 在 0.45 m 外看 15 mm 格，marker 只有约 13 px），`detect_board` 会自动在 2 倍放大图上用放宽的 ArUco 参数重找，角点缩回原图再用真实内参做 PnP + LM 精修（12-06：88/88 角点、重投影 0.3 px；默认参数只认出 8–16 个）。
+
+## 7. 俯拍 335：标定与接入
+
+**接入**：`--backend ros` / `ros-readonly` 启动时，`calib/handeye.json` 里有 `T_base_overhead` 就加上俯拍相机（ROS 话题前缀 `/top`：`/top/color/image_raw`、`/top/depth/image_raw`、`/top/color/camera_info`，深度已对齐到彩色），没有就只有腕部相机并在日志里打 warning。全局视角（`--overview` / `DDC_OVERVIEW`）默认：rig 有俯拍就用俯拍（臂停在视野外），没有才用腕部相机从示教点 `scan` 扫桌面；显式传参或设环境变量总是优先。
+
+**标定（只读，不动臂）**：`T_base_overhead = T_base_flange · T_flange_wrist · T_wrist_board · inv(T_overhead_board)`，板子不用夹在爪上，前提是腕部已标好（第 5 节）。
+
+1. 备份：`cp calib/handeye.json calib/handeye.before-overhead-$(date +%Y%m%d-%H%M).json`（命令只合并写 `T_base_overhead`）。
+2. 板子固定在桌上、两台相机都能看到的地方，整个过程不能动。主人示教把臂拖到腕部相机能看清整块板的位置（板在图里越大越好）。
+3. 运行：
+   ```bash
+   source /root/agx_arm_ws/wrist_camera/env.sh
+   export PYTHONPATH=src:$PYTHONPATH   # 别写成 PYTHONPATH=src，会丢 env.sh 设的 ROS 路径（diagnostic_msgs）
+   python3 -m ddc.calibrate overhead --via-wrist
+   ```
+   先用腕部相机测 12 帧板子在底座系里的位姿，打印散布；然后提示把臂拖出俯拍视野，拖好回车，再用 335 测 20 帧。两步都要求至少一半帧看到板子（角点 ≥ 1/3、重投影 < 1 px），否则退出码 1、不写文件。
+4. 验收：两次测量的散布都应在 1 mm / 0.1° 量级（12-06：腕部 0.16 mm / 0.07°，335 0.20 mm / 0.07°）；有旧值时会打印新旧差。再用 335 自己的深度看桌面高度：底座前方桌面点的 base z 中位数应接近 TABLE_Z（−0.008 m，12-06 实测 −0.0077）。
+5. 重启读 `calib/handeye.json` 的进程（控制台等），它们启动时才加上俯拍。
+
+`overhead --backend ros --i-am-at-estop`（夹着板子动臂的手眼标定）只有在 rig 已有俯拍、即已有 `T_base_overhead` 时才能跑；S100P 首次标定用 `--via-wrist`。
