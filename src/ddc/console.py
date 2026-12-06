@@ -560,16 +560,17 @@ main{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:14px;pad
 form{display:flex;gap:8px;margin-top:10px}input{flex:1;font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);min-width:0}
 #send{background:var(--accent);color:#fff}#ptt{background:var(--ok);color:#fff;touch-action:none;user-select:none;-webkit-user-select:none}#ptt.on{background:var(--bad)}
 #voice{display:flex;gap:10px;align-items:center;margin-top:8px;font-size:13px;color:var(--mute)}#heard{flex:1;min-width:0;overflow-wrap:anywhere}#objs{font-size:13px;color:var(--mute);margin-top:8px}
-#log div{white-space:pre-wrap}#subs{margin-top:10px;font-size:17px;line-height:1.6}#subs:empty{display:none}#subs div{padding:2px 6px;border-radius:6px}#subs .who{color:var(--mute);font-size:13px;margin-right:6px}#subs .woke{background:var(--accent);color:#fff;font-weight:700}#subs .woke .who{color:#fff}
+#log div{white-space:pre-wrap}.cams>div:first-child{position:relative}#subs{position:absolute;left:8px;right:8px;bottom:8px;font-size:18px;line-height:1.5;color:#fff;pointer-events:none}#subs:empty{display:none}
+#subs div{width:fit-content;max-width:100%;margin-top:4px;padding:2px 10px;border-radius:6px;background:rgba(0,0,0,.6)}#subs .who{opacity:.7;font-size:13px;margin-right:8px}#subs .woke{background:#2f6fd8;font-weight:700}
 .banner{margin:0;padding:6px 16px;text-align:center;font-weight:700;letter-spacing:2px;color:#fff}.banner.sim{background:#2f6fd8}.banner.real{background:#c0392b}
 .banner.live{padding:12px 16px;font-size:22px;background:repeating-linear-gradient(135deg,#c0392b 0 24px,#a52a1f 24px 48px)}
 </style></head><body>
 <p class="banner {{BANNER_CLASS}}">{{BANNER}}</p>
 <header><h1>有求臂应 · 控制台</h1><span id="status">连接中…</span><span id="ronote" class="bad" hidden>只读：本页不能停机械臂，真机急停请用硬件急停按钮或队友控制端</span><span id="ntnote" class="bad" hidden></span><button id="resume">恢复</button><button id="ready">回到 READY</button><button id="estop">急停</button></header>
 <main>
-<section class="card"><div class="cams"><div><p id="overhead-label">俯拍</p><img id="overhead" alt="俯拍画面"></div><div><p>腕部</p><img id="wrist" alt="腕部画面"></div></div>
+<section class="card"><div class="cams"><div><p id="overhead-label">俯拍</p><img id="overhead" alt="俯拍画面"><div id="subs" aria-live="polite"></div></div><div><p>腕部</p><img id="wrist" alt="腕部画面"></div></div>
 <div class="det" hidden><p>世界模型（框上是编号和名字置信度，... = 命名中）</p><img id="detect" alt="识别结果"></div>
-<div id="objs"></div><div id="subs" aria-live="polite"></div></section>
+<div id="objs"></div></section>
 <section class="card"><div id="log" aria-live="polite"></div>
 <form id="f"><input id="t" placeholder="对机械臂说点什么，例如：桌上有什么？把红色方块递给我" autocomplete="off"><button id="send">发送</button><button type="button" id="ptt" title="按住说话，松开发送（也可按住空格键）。动作中说“停”会急停，但这只是补充，急停请用急停按钮或硬件急停">按住说话</button></form>
 <div id="voice"><span id="heard">按住按钮或空格键说话，录音用控制台所在机器的麦克风</span><label title="一直听桌边的对话，说到“小B”才动手，带上最近的对话"><input type="checkbox" id="listen"> 旁听</label><label id="ttsl" hidden><input type="checkbox" id="tts"> 朗读回复</label></div></section>
@@ -583,7 +584,7 @@ function line(cls,text){const d=document.createElement('div');d.className=cls;d.
 const fmt=o=>JSON.stringify(o);
 const subs=document.getElementById('subs');
 function sub(e,t){const d=document.createElement('div');d.className=e.woke?'woke':'';const w=document.createElement('span');w.className='who';w.textContent=t+' '+(e.who||'');
- d.append(w,e.text);subs.appendChild(d);while(subs.children.length>8)subs.firstChild.remove()}
+ d.append(w,e.text);subs.appendChild(d);while(subs.children.length>4)subs.firstChild.remove()}
 function show(e){const t=new Date(e.t*1000).toLocaleTimeString();
  if(e.kind==='heard')sub(e,t);
  else if(e.kind==='user')line('user',t+' 你：'+e.text);
