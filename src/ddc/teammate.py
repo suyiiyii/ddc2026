@@ -47,6 +47,14 @@ TIDY_JSON = Path("/run/ddc-tidy-desk/tidy_result.json")
 TIDY_LAYOUTS = ("line", "grid", "work_zone")
 TIDY_MAX = 8  # his default --max-items
 DRAWERS = ("左上", "右上")  # the ones he has run, when his drawers_state.json cannot be read
+# Catalog prefetch (12-07 「D 继续压延迟」): his process spends ~3.5 s starting before his detector calls the board's
+# catalog_ground.ground (~5 s VLM); we make that same call on our scan-pose frame meanwhile. Board side: the patched
+# catalog_ground.py in scripts/xsl/ reads PREFETCH_JSON. PREFETCH_SRC is the package his task.sh puts first on PYTHONPATH.
+PREFETCH_SRC = Path("/root/ddc-wt/console/src")
+PREFETCH_ENV = Path("/root/ddc-wt/console/ddc.env")  # what his task.sh sources (set -a)
+PREFETCH_JSON = Path("/run/ddc-catalog-prefetch.json")  # fixed in the board's catalog_ground.py
+PREFETCH_PNG = Path("/run/ddc-catalog-prefetch.png")  # lossless: his detector gets the raw frame too
+PREFETCH_SCRIPT = Path(__file__).resolve().parents[2] / "scripts/xsl/catalog_prefetch.py"
 
 PROMPT = ("\n- 真机上用户要把东西「放进盒子」时用 pick_into_box，「放进抽屉」时用 put_into_drawer：这是队友的整套流程，"
           "自己找物体、抓取、避障放进去，要 30 到 80 秒，期间不要再调别的工具。参数写中文描述，不是 look 清单的编号。"
@@ -169,6 +177,29 @@ def tidy_cmd(layout: str = "line", max_items=4) -> list[str]:
     if layout not in TIDY_LAYOUTS:
         raise ValueError(f"layout 只能是 {'、'.join(TIDY_LAYOUTS)}：{layout!r}")
     return [str(ROOT / "grasp_anything/task.sh"), "tidy", "--layout", layout, "--max-items", str(tidy_items(max_items))]
+
+
+def prefetch(query: str, rgb):
+    """Start the board's catalog call for ``query`` on ``rgb`` (our wrist frame at the scan pose) in the background; the
+    Popen, or None when off (DDC_CATALOG_PREFETCH=0) or not on the board. The frame and a done:false stub first, so his
+    detector knows to wait for the answer."""
+    import subprocess
+
+    import cv2
+
+    if os.environ.get("DDC_CATALOG_PREFETCH") == "0" or not PREFETCH_SRC.is_dir():
+        return None
+    ts = time.time()
+    if not cv2.imwrite(str(PREFETCH_PNG), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)):
+        return None
+    tmp = PREFETCH_JSON.with_name(PREFETCH_JSON.name + ".tmp")
+    tmp.write_text(json.dumps({"query": query, "ts": ts, "frame": str(PREFETCH_PNG), "done": False}, ensure_ascii=False))
+    os.replace(tmp, PREFETCH_JSON)
+    env = {**os.environ, "PYTHONPATH": f"{PREFETCH_SRC}:{os.environ.get('PYTHONPATH', '')}", "DDC_CATALOG_PREFETCH": "0"}
+    with open(PREFETCH_JSON.with_suffix(".log"), "w") as out:
+        return subprocess.Popen(["bash", "-c", 'set -a; [ -f "$1" ] && . "$1"; set +a; shift; exec python3 -B "$@"', "prefetch",
+                                 str(PREFETCH_ENV), str(PREFETCH_SCRIPT), query, str(PREFETCH_PNG), str(PREFETCH_JSON), repr(ts)],
+                                env=env, cwd="/", stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
 
 
 def tidy_items(max_items) -> int:

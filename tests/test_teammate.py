@@ -879,3 +879,142 @@ def test_xsl_tonight_leaves_drawers_and_boxes_alone(make_agent, fake, monkeypatc
     assert r["ok"] is False and "工作区" in r["error"]
     monkeypatch.setenv("DDC_XSL_NO_CONTAINERS", "0")
     assert "put_into_drawer" in {t[0] for t in agent._prompt()[1]}
+
+
+# -- catalog prefetch (12-07 「D 继续压延迟」): the board's catalog call made while his process starts --------------------
+
+XSL = Path(__file__).resolve().parents[1] / "scripts/xsl"
+
+
+@pytest.fixture
+def board(tmp_path, monkeypatch):
+    """scripts/xsl/catalog_ground.py (the board's patched copy) as ddc_board.catalog_ground, with a stand-in perception."""
+    import importlib
+
+    pkg = tmp_path / "ddc_board"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "perception.py").write_text("from dataclasses import dataclass\n\n\n@dataclass\nclass Detection:\n"
+                                       "    label: str\n    bbox: tuple\n    score: float\n    mask: object = None\n")
+    (pkg / "catalog_ground.py").write_text((XSL / "catalog_ground.py").read_text())
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for m in [m for m in sys.modules if m.startswith("ddc_board")]:
+        monkeypatch.delitem(sys.modules, m)
+    cg = importlib.import_module("ddc_board.catalog_ground")
+    monkeypatch.setattr(cg, "PREFETCH", str(tmp_path / "prefetch.json"))
+    monkeypatch.setattr(cg, "PREFETCH_WAIT_S", 0.5)
+    monkeypatch.delenv("DDC_CATALOG_PREFETCH", raising=False)
+    return cg
+
+
+def _prefetch_file(cg, rgb, query="焊锡丝", age=2.0, **kw):
+    import cv2
+
+    frame = Path(cg.PREFETCH).with_suffix(".png")
+    cv2.imwrite(str(frame), rgb[..., ::-1])
+    p = {"query": query, "ts": time.time() - age, "frame": str(frame), "done": True, "boxes": [["焊锡丝", [400, 200, 470, 260], 0.9]], **kw}
+    Path(cg.PREFETCH).write_text(json.dumps(p, ensure_ascii=False))
+    return p
+
+
+def test_board_ground_uses_the_prefetch_only_for_this_query_and_view(board, capsys):
+    cg, rgb = board, _table()
+    rgb[200:260, 400:470] = (230, 230, 225)
+    assert cg.prefetched(rgb, "焊锡丝") is None and capsys.readouterr().out == ""  # no file: silent
+    _prefetch_file(cg, rgb)
+    hit = cg.prefetched(rgb.copy(), "把那个焊锡丝")  # his normalisation: 把/那个 dropped
+    assert [(d.label, d.bbox, d.score) for d in hit] == [("焊锡丝", (400, 200, 470, 260), 0.9)] and "prefetch hit" in capsys.readouterr().out
+    _prefetch_file(cg, rgb, boxes=[])
+    assert cg.prefetched(rgb, "焊锡丝") == []  # absent is an answer too
+    _prefetch_file(cg, rgb, query="斜口钳")
+    assert cg.prefetched(rgb, "焊锡丝") is None and "for '斜口钳'" in capsys.readouterr().out
+    _prefetch_file(cg, rgb, age=31)
+    assert cg.prefetched(rgb, "焊锡丝") is None and "31 s old" in capsys.readouterr().out
+    _prefetch_file(cg, rgb, boxes=None)  # the call failed or no catalog item: his detector calls
+    assert cg.prefetched(rgb, "焊锡丝") is None
+    _prefetch_file(cg, rgb, error="OSError()")
+    assert cg.prefetched(rgb, "焊锡丝") is None
+    moved = rgb.copy()
+    moved[200:260, 400:470] = _table(1)[200:260, 400:470]  # the spool taken away, the rest the same
+    moved[200:260, 440:510] = (230, 230, 225)
+    _prefetch_file(cg, rgb)
+    assert cg.prefetched(moved, "焊锡丝") is None and "view changed" in capsys.readouterr().out
+    assert cg.prefetched(rgb[:500], "焊锡丝") is None and "another size" in capsys.readouterr().out
+    noisy = _table(2)
+    noisy[200:260, 400:470] = (230, 230, 225)
+    assert cg.prefetched(noisy, "焊锡丝") is not None  # sensor noise alone is the same view
+    os.environ["DDC_CATALOG_PREFETCH"] = "0"  # the prefetch process itself
+    try:
+        assert cg.prefetched(rgb, "焊锡丝") is None
+    finally:
+        del os.environ["DDC_CATALOG_PREFETCH"]
+
+
+def test_board_ground_waits_for_a_running_prefetch_then_gives_up(board, monkeypatch):
+    cg, rgb = board, _table()
+    p = _prefetch_file(cg, rgb, done=False, boxes=None)
+    t0 = time.monotonic()
+    assert cg.prefetched(rgb, "焊锡丝") is None and time.monotonic() - t0 >= 0.5  # not done in time: his own call
+    _prefetch_file(cg, rgb, done=False, boxes=None)
+    threading.Timer(0.2, lambda: Path(cg.PREFETCH).write_text(json.dumps({**p, "done": True, "boxes": []}))).start()
+    assert cg.prefetched(rgb, "焊锡丝") == []
+    # ground: a hit makes no call and is kept for VLMDetector.detect on the same frame
+    _prefetch_file(cg, rgb)
+    monkeypatch.setattr(cg, "_items", lambda: [{"id": "spool", "name": "焊锡丝"}])
+    vlm = SimpleNamespace(_post=lambda *a: pytest.fail("called the model"))
+    assert [d.label for d in cg.ground(vlm, rgb, "焊锡丝")] == ["焊锡丝"]
+    Path(cg.PREFETCH).unlink()
+    assert [d.label for d in cg.ground(vlm, rgb, "焊锡丝")] == ["焊锡丝"]
+
+
+def test_prefetch_runs_the_boards_call_like_his_task_sh(tmp_path, monkeypatch):
+    """teammate.prefetch: frame + done:false stub, then scripts/xsl/catalog_prefetch.py with ddc.env sourced and the board
+    package first on PYTHONPATH (a stand-in here), reading-off flag set; its answer replaces the stub."""
+    src = tmp_path / "src"
+    (src / "ddc").mkdir(parents=True)
+    (src / "ddc/__init__.py").write_text("")
+    (src / "ddc/vlm.py").write_text("import os\nclass VLMDetector:\n    @classmethod\n    def from_env(cls):\n"
+                                    "        return os.environ['DDC_VLM_MODEL'], os.environ['DDC_CATALOG_PREFETCH']\n")
+    (src / "ddc/catalog_ground.py").write_text(
+        "from types import SimpleNamespace as D\n"
+        "def ground(vlm, rgb, query):\n"
+        "    assert vlm == ('from-ddc-env', '0') and rgb.shape == (530, 848, 3) and rgb[0, 0, 0] == 200, (vlm, rgb.shape)\n"
+        "    return [D(label=query, bbox=(1, 2, 3, 4), score=0.9)]\n")
+    (tmp_path / "ddc.env").write_text("DDC_VLM_MODEL=from-ddc-env\n")
+    for k, v in {"PREFETCH_SRC": src, "PREFETCH_ENV": tmp_path / "ddc.env", "PREFETCH_JSON": tmp_path / "p.json",
+                 "PREFETCH_PNG": tmp_path / "p.png"}.items():
+        monkeypatch.setattr(teammate, k, v)
+    monkeypatch.setenv("DDC_VLM_MODEL", "ours")
+    monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}:{os.environ['PATH']}")  # a python3 with cv2, as on the board
+    rgb = np.zeros((530, 848, 3), np.uint8)
+    rgb[..., 0] = 200  # red: RGB order kept through the PNG
+    child = teammate.prefetch("焊锡丝", rgb)
+    assert child.wait(20) == 0, (tmp_path / "p.log").read_text()
+    out = json.loads((tmp_path / "p.json").read_text())
+    assert out["done"] and out["query"] == "焊锡丝" and out.get("boxes") == [["焊锡丝", [1, 2, 3, 4], 0.9]], out.get("error")
+    monkeypatch.setenv("DDC_CATALOG_PREFETCH", "0")
+    assert teammate.prefetch("焊锡丝", rgb) is None
+    monkeypatch.delenv("DDC_CATALOG_PREFETCH")
+    monkeypatch.setattr(teammate, "PREFETCH_SRC", tmp_path / "nowhere")  # not the board
+    assert teammate.prefetch("焊锡丝", rgb) is None
+
+
+def test_xsl_pick_and_put_start_the_prefetch_on_our_scan_frame(make_agent, fake, monkeypatch):
+    monkeypatch.setenv("DDC_XSL_NO_CONTAINERS", "0")  # put_into_drawer back
+    started = []
+    monkeypatch.setattr(teammate, "prefetch", lambda q, rgb: started.append((q, rgb.shape)) or None)
+    monkeypatch.setattr(teammate, "pick_result", lambda code, since: {"ok": False, "error": "x"})
+    monkeypatch.setattr(teammate, "put_result", lambda code, since: {"ok": False, "error": "x"})
+    for xsl in (True, False):
+        agent = make_agent(Script(), xsl=xsl)
+        monkeypatch.setattr(agent.skills.arm, "lend", lambda cmd, timeout, on_line=None: 1, raising=False)
+        monkeypatch.setattr(agent, "_scan_frame", lambda: (SimpleNamespace(rgb=_table(), intrinsics=None), np.eye(4)))
+        agent.run_tool("pick_into_box", {"object": " 焊锡丝 ", "box": "工作区"})
+        agent.run_tool("put_into_drawer", {"object": "斜口钳", "drawer": "右上"})
+        agent.run_tool("tidy_desk", {})
+    assert started == [("焊锡丝", (530, 848, 3)), ("斜口钳", (530, 848, 3))]  # xsl only; tidy has no single query
+    agent = make_agent(Script(), xsl=True)
+    monkeypatch.setattr(agent.skills.arm, "lend", lambda cmd, timeout, on_line=None: 1, raising=False)
+    monkeypatch.setattr(agent, "_scan_frame", lambda: (SimpleNamespace(rgb=_table(), intrinsics=None), np.eye(4)))
+    monkeypatch.setattr(teammate, "prefetch", lambda q, rgb: 1 / 0)
+    assert agent.run_tool("pick_into_box", {"object": "焊锡丝", "box": "工作区"})["error"] == "x"  # a failure blocks nothing

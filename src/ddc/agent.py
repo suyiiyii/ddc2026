@@ -471,6 +471,7 @@ class Agent:
     _snap_waited: bool = True  # snapshot mode: a tool already waited for this snapshot's catalog call (or there is none)
     _utterance: str = ""  # the one being handled (a stop word in it: the arm never moves to look)
     _seen: str | None = None  # xsl: what this sentence's look saw since the last flow (None, "one", "full")
+    _prefetch_child: object | None = None  # xsl: teammate.prefetch's process (the board's catalog call ahead of his detector)
     _look_due: bool = False  # scan mode, overhearing: the utterance's look waits until a tool shows it was for us
     runlog: RunLog = field(default_factory=RunLog)
     summary: dict = field(default_factory=dict)  # last handle(): RunLog timing summary
@@ -1846,7 +1847,10 @@ class Agent:
         tail: list[str] = []
         said: list[str] = []  # every line: where the object was (放完复核)
         unmoved = []  # his flow said the planning scene was unavailable: it died before moving
-        before = self._scan_frame() if self._xsl and name == "put_into_drawer" else None  # put prints no box: our own frame
+        # put prints no box: our own frame to verify against; pick and put: his detector's catalog call made meanwhile
+        before = self._scan_frame() if self._xsl and name in ("pick_into_box", "put_into_drawer") else None
+        if before is not None:
+            self._prefetch(cmd[2], before[0].rgb)  # cmd[2]: the object exactly as his task.sh gets it
 
         def line(text: str) -> None:
             log.info("%s| %s", name, text)  # run.log
@@ -1888,6 +1892,17 @@ class Agent:
         if hasattr(self.fast, "refresh") and not self.fast.refreshing and self.world.frame is not None:
             self.fast.refresh(self.world.frame, self.world.frame_T)
         return result
+
+    def _prefetch(self, query: str, rgb) -> None:
+        """The board's catalog call for his detector, started now (teammate.prefetch); a failure only loses the head start."""
+        if (old := self._prefetch_child) is not None and old.poll() is None:
+            old.kill()  # it would overwrite this answer with the last query's
+        try:
+            self._prefetch_child = teammate.prefetch(query, rgb)
+            self.runlog.event("catalog_prefetch", query=query, started=self._prefetch_child is not None)
+        except Exception:  # noqa: BLE001 - his detector calls as before
+            self._prefetch_child = None
+            log.exception("catalog prefetch failed to start")
 
     def _scan_frame(self):
         """(wrist RGBDFrame, T_base_cam) when the arm stands at the scan pose (his flows end there), else None."""
