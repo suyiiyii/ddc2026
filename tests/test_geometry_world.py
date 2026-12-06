@@ -351,6 +351,13 @@ def test_ring_put_down_flush_against_a_tall_object_stays_itself(kind):
         fp.step()
     assert {t.id for t in w.objects()} == {tape, scissors}
     assert np.linalg.norm(w.get(tape).position[:2] - at) < 0.01
+    merge[0] = False  # seen on its own once (its outline gives way to the view), then swallowed again: still a whole object
+    fp.step()
+    merge[0] = True
+    bench.boxes.append((0.40, 0.44, -0.15, -0.11, 0.03, RED))  # something changes elsewhere: the geometry layer looks again
+    for _ in range(MISS_LIMIT + 2):
+        fp.step()
+    assert {tape, scissors} <= {t.id for t in w.objects()} and np.linalg.norm(w.get(tape).position[:2] - at) < 0.01
 
 
 @pytest.mark.parametrize("kind", ["geometry", "yoloe"])

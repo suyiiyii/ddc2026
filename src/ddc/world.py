@@ -91,6 +91,7 @@ class Track:
     confirmed: bool = False  # inspect() saw it again close up
     asked_turn: int | None = None  # Agent turn in which pick first answered need_confirm
     footprint: np.ndarray | None = None  # (N, 2) base xy it covers, as the arm put it down (release); a fresh view replaces it
+    whole: bool = False  # the arm has held it: one rigid object, never a piece of another
 
     @property
     def position(self) -> np.ndarray:
@@ -285,6 +286,7 @@ class WorldModel:
         with self._lock:
             t = self.tracks[tid]
             self.held, self.held_from = tid, t.position.copy()
+            t.whole = True
             self._emit("held", t)
 
     def release(self, tid: str, at: np.ndarray | None, outline: np.ndarray | None = None) -> None:
@@ -466,9 +468,9 @@ class FastPerception:
     def vacated(t: Track, frame: RGBDFrame, T: np.ndarray, claimed: np.ndarray) -> bool:
         """``t`` (missing from this frame's segments) has left: its footprint is in view and what stands there (over
         half its height) is gone or belongs to this frame's other segments (``claimed`` pixels: a piece YOLOE once
-        split off its whole). A low score is not leaving: it stays. Nor is one the arm put down (``Track.footprint``,
-        a known whole object) that a neighbour's mask swallowed. Unseen (no depth, out of view) keeps it too; a flat
-        object (only colour shows it) counts as missing whenever it is not segmented."""
+        split off its whole). A low score is not leaving: it stays. Nor is one the arm has held (``Track.whole``: one
+        rigid object, not a piece) that a neighbour's mask swallowed. Unseen (no depth, out of view) keeps it too; a
+        flat object (only colour shows it) counts as missing whenever it is not segmented."""
         top = t.located.top_z
         if top < 2 * ELEVATED_M:
             return True
@@ -482,7 +484,7 @@ class FastPerception:
         if len(uv) < 0.5 * len(xy):
             return False
         z = transform_points(T, frame.intrinsics.deproject(uv[:, 0], uv[:, 1], frame.depth_m[uv[:, 1], uv[:, 0]]))[:, 2]
-        free = (z > top / 2) & (t.footprint is not None or ~claimed[uv[:, 1], uv[:, 0]])
+        free = (z > top / 2) & (t.whole or ~claimed[uv[:, 1], uv[:, 0]])
         return float(free.mean()) < GONE_STANDING
 
     def maybe_step(self) -> list[str] | None:
