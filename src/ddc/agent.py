@@ -354,7 +354,18 @@ class Event:
         return f"{time.strftime('%H:%M:%S', time.localtime(self.t))} {self.action} {self.query} {'成功' if self.ok else '失败'}{where}"
 
 
+
+def _not_graspable(t: Track) -> str | None:
+    """Why the catalog says ``t`` cannot be picked (a fixture, or too thin), or None."""
+    if t.attributes.get("fixture"):
+        return f"{t.name}是固定设施，只避开、不抓"
+    if t.attributes.get("graspable") is False:
+        return f"{t.name}抓不了（太薄或太大），只能指给用户看"
+    return None
+
+
 @dataclass
+
 class Agent:
     skills: Skills
     llm: LLM
@@ -842,9 +853,12 @@ class Agent:
     def _resolve(self, query: str) -> list[str]:
         """World mode: ids of the objects matching a description, best first: names that contain it (or
         are contained in it), else the vision LLM picks from the numbered current view (written back)."""
-        objs = [t for t in self.world.objects() if t.id != self.world.held]
         q = query.strip()
-        hits = [t.id for t in objs if t.name and not t.pending and (t.name in q or q in t.name)]
+        hits = self._named(q)
+        if not hits and hasattr(self.fast, "settle"):  # catalog: the item may be in the catalog call in flight (or a new one)
+            self._await_catalog(q)
+            hits = self._named(q)
+        objs = [t for t in self.world.objects() if t.id != self.world.held]
         if hits or self.resolver is None:  # several hits ("方块": red and yellow) go back as such, never just the first
             return hits
         w = self.world
@@ -862,6 +876,19 @@ class Agent:
                 w.set_name(t.id, t.rev, name, confidence=RESOLVED_CONFIDENCE, by="resolve")
         self.runlog.event("resolve", query=q, ids=[cands[i].id for i, _ in picks])
         return [cands[i].id for i, _ in picks]
+
+    def _named(self, q: str) -> list[str]:
+        """Ids of the objects whose name (or a catalog alias) contains ``q`` or is contained in it; 色 does not count
+        (红色胶带 is 红胶带)."""
+        q = q.replace("色", "")
+        return [t.id for t in self.world.objects() if t.id != self.world.held and t.name and not t.pending
+                and any(n in q or q in n for n in (x.replace("色", "") for x in (t.name, *t.attributes.get("aliases", ()))) if n)]
+
+    def _await_catalog(self, why: str) -> None:
+        """Catalog fast layer: wait for its call in flight (or a new one): the world is empty or the item asked for missing."""
+        t0 = time.monotonic()
+        done = self.fast.settle()
+        self.runlog.event("wait_catalog", why=why, seconds=round(time.monotonic() - t0, 3), done=done)
 
     def _target(self, tool: str, target: str) -> tuple[str, Track] | dict:
         """The object a tool acts on, or the tool's error answer (unknown, or several fit the description)."""
@@ -895,6 +922,8 @@ class Agent:
                 t0 = time.monotonic()
                 done = self.world.wait_named(LOOK_WAIT_S)
                 self.runlog.event("wait_naming", seconds=round(time.monotonic() - t0, 3), done=done)
+            if not query and not self.world.objects() and hasattr(self.fast, "settle"):
+                self._await_catalog("空")
             ids = self._resolve(query) if query else [t.id for t in self.world.objects()]
         else:
             stages = {}
@@ -918,6 +947,10 @@ class Agent:
         out = {"ok": True, "objects": objects, **({"holding": self.world.held} if self.world.held else {})}
         if any(o.get("naming") for o in objects):
             out["note"] = "标 naming 的物体还在认，名字稍后才有；可以如实告诉用户还在认"
+        if getattr(self.fast, "refreshing", False):
+            out["note"] = "画面有变化，正在重新认，这份清单可能不是最新的"
+        if unreg := getattr(self.fast, "unregistered", None):
+            out["unregistered"] = unreg  # 桌上多出来的清单外东西：不认识、不能抓
         return out
 
     def _t_point(self, target: str) -> dict:
@@ -968,6 +1001,9 @@ class Agent:
         if isinstance(hit, dict):
             return hit
         k, seen = hit
+        if (why := _not_graspable(seen)) is not None:
+            self._record("pick", target, False, seen.located.position)
+            return {"ok": False, "error": why}
         loc = seen.located
         # The model fills confirmed=true itself: it counts only if we asked in an earlier turn, i.e. the user has answered.
         user_said = str(confirmed).lower() == "true" and seen.asked_turn is not None and seen.asked_turn < self._turn
@@ -1047,6 +1083,8 @@ class Agent:
         # Only where its own points project: the nearest segment could be a look-alike neighbour (a second tape),
         # and the grasp would move onto it.
         best = _projected_match(segs, far, frame, T)
+        if best is None and hasattr(self.fast, "reidentify"):  # catalog: YOLOE lost it close up, the vision LLM looks for it
+            best = self.fast.reidentify(frame, T, t)
         if best is not None and not CLOSE_AREA[0] <= best.area / max(t.area, 1e-6) <= CLOSE_AREA[1]:
             return done(False, why="近景只认出一部分（或连着别的），用远景结果", area_ratio=round(best.area / max(t.area, 1e-6), 2))
         pts = None if best is None else planning.mask_points(best.mask, frame, T)
@@ -1080,6 +1118,8 @@ class Agent:
     def _can_pick(self, t: Track, plan: bool = True) -> str | None:
         """The planner's verdict for the world note and look(): 能抓, or 不能抓 and why. Cached per world version.
         ``plan=False`` (an on-demand look): only a verdict already cached, else None; the world note after the reply plans."""
+        if (why := _not_graspable(t)) is not None:
+            return "不能抓：" + why
         if self.readonly:  # no motion, no planner: only whether it lies in the reach ring
             return "够得着" if self.skills.ws.contains_xy(t.position) else "够不着"
         self._join("_note_job")  # one writer of the verdict cache at a time

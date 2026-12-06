@@ -1,0 +1,24 @@
+{
+ "note": "桌上会有什么（2026-12-06 主人「就先这样子做吧」的清单草稿）。size_m = 长 x 宽 x 高（米），抓取 / 拿着的形状 / 放置占地用它，深度只定位置和朝向；look 给 VLM 认，prompt 给 YOLOE。改清单只改这个文件。 两卷琥珀色高温胶带：现场哪卷算「红胶带」待主人确认（manager 12-06），先按大小分；身份靠 3D 位置和外观，名字认定一次不改。rdk_x5_box 可抓（manager 12-06：常被要）。",
+ "items": [
+  {"id": "solder_spool", "name": "焊锡丝", "aliases": ["焊锡丝卷", "焊锡", "锡丝"], "prompt": "solder wire spool", "look": "small white plastic spool wound with grey solder wire, red/white label on top, round", "size_m": [0.055, 0.055, 0.028], "graspable": true},
+  {"id": "amber_tape_large", "name": "琥珀色胶带（大）", "aliases": ["红胶带", "红色胶带", "橙胶带", "橙色胶带", "高温胶带", "琥珀色胶带", "大胶带"], "prompt": "orange polyimide tape roll", "look": "the LARGER of two rolls of thin translucent amber / brownish-red (Kapton) tape: a thin ring with a big hole, outer diameter about 10 cm; with only one such roll in view, use whichever size fits", "size_m": [0.1, 0.1, 0.012], "graspable": true},
+  {"id": "amber_tape_small", "name": "琥珀色胶带（小）", "aliases": ["红胶带", "红色胶带", "橙胶带", "橙色胶带", "高温胶带", "琥珀色胶带", "小胶带"], "prompt": "orange polyimide tape roll", "look": "the SMALLER of two rolls of thin translucent amber / brownish-red (Kapton) tape: a thin ring with a big hole, outer diameter about 9 cm", "size_m": [0.09, 0.09, 0.012], "graspable": true},
+  {"id": "black_tape", "name": "黑胶带", "aliases": ["黑色胶带", "电工胶带"], "prompt": "black electrical tape roll", "look": "roll of black electrical tape, a black ring with a hole", "size_m": [0.068, 0.068, 0.018], "graspable": true},
+  {"id": "diagonal_cutters", "name": "斜口钳", "aliases": ["蓝色钳子", "蓝柄钳子", "钳子"], "prompt": "blue handled diagonal cutters", "look": "pliers / cutters with blue plastic handles and short metal jaws", "size_m": [0.16, 0.055, 0.018], "graspable": true},
+  {"id": "needle_nose_pliers", "name": "尖嘴钳", "aliases": ["黄色钳子", "黄柄钳子", "钳子"], "prompt": "yellow handled needle nose pliers", "look": "pliers with yellow handles and long thin metal jaws", "size_m": [0.165, 0.055, 0.018], "graspable": true},
+  {"id": "scissors", "name": "剪刀", "aliases": [], "prompt": "scissors", "look": "scissors with two finger loops and metal blades", "size_m": [0.17, 0.07, 0.012], "graspable": true},
+  {"id": "screwdriver", "name": "螺丝刀", "aliases": ["起子"], "prompt": "screwdriver", "look": "screwdriver: plastic handle and a long thin metal shaft", "size_m": [0.18, 0.025, 0.025], "graspable": true},
+  {"id": "tweezers", "name": "镊子", "aliases": [], "prompt": "tweezers", "look": "thin metal tweezers, two flat prongs", "size_m": [0.12, 0.011, 0.003], "graspable": false},
+  {"id": "desoldering_pump", "name": "吸锡器", "aliases": ["黄色笔刀", "笔刀", "黄色的笔"], "prompt": "yellow desoldering pump", "look": "long yellow / gold metal tube with a plunger and a white nozzle tip", "size_m": [0.19, 0.025, 0.025], "graspable": true},
+  {"id": "cable_ties", "name": "扎带", "aliases": ["一把扎带"], "prompt": "bundle of cable ties", "look": "bundle of thin white or black plastic cable ties", "size_m": [0.15, 0.03, 0.01], "graspable": true},
+  {"id": "letter_block", "name": "字母积木", "aliases": ["黄色积木", "积木", "方块"], "prompt": "yellow letter block", "look": "small yellow cube toy block with a printed letter", "size_m": [0.03, 0.03, 0.03], "graspable": true},
+  {"id": "keycap", "name": "键帽块", "aliases": ["键帽", "小方块"], "prompt": "keyboard keycap", "look": "small coloured keyboard keycap block (e.g. orange with a printed symbol)", "size_m": [0.03, 0.02, 0.015], "graspable": true},
+  {"id": "white_card", "name": "白色卡片", "aliases": ["卡片", "白卡"], "prompt": "white card", "look": "flat white rectangular card (may be a small white perfboard with dots), lying flat", "size_m": [0.085, 0.055, 0.003], "graspable": true},
+  {"id": "white_box", "name": "白盒子", "aliases": ["白色盒子", "盒子"], "prompt": "white box", "look": "open white box that things can be put into", "size_m": [0.15, 0.1, 0.06], "graspable": false, "container": true},
+  {"id": "parts_box", "name": "透明零件盒", "aliases": ["零件盒", "透明盒子"], "prompt": "clear plastic parts box", "look": "small clear transparent plastic box for parts, on the bench (not the drawer cabinet)", "size_m": [0.15, 0.1, 0.04], "graspable": false, "container": true},
+  {"id": "drawer_cabinet", "name": "抽屉柜", "aliases": ["抽屉", "柜子"], "prompt": "clear plastic drawer cabinet", "look": "stack of clear transparent plastic drawers with white frame", "size_m": [0.34, 0.16, 0.278], "graspable": false, "fixture": true},
+  {"id": "dev_board", "name": "开发板", "aliases": ["电路板", "主板", "开发版"], "prompt": "circuit board", "look": "electronics development board / circuit board, often black heatsink with a fan in a clear case, cables attached", "size_m": [0.12, 0.09, 0.04], "graspable": false, "fixture": true},
+  {"id": "rdk_x5_box", "name": "RDK X5 包装盒", "aliases": ["RDK盒子", "包装盒", "黑盒子", "开发板盒子"], "prompt": "black product box", "look": "black cardboard product box printed RDK X5", "size_m": [0.16, 0.085, 0.05], "graspable": true}
+ ]
+}

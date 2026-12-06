@@ -155,8 +155,9 @@ class VLMDetector:
         prompt = PICK_PROMPT.format(n=len(dets), query=query, closeups=CLOSEUPS_NOTE if closeups is not None else "")
         return parse_picks(self._ask(small, prompt, closeups), len(dets))
 
-    def _ask(self, rgb: np.ndarray, prompt: str, extra: np.ndarray | None = None) -> str:
-        """The model's text answer about one image (plus an optional second one)."""
+    def _ask(self, rgb: np.ndarray, prompt: str, extra: np.ndarray | None = None, body_extra: dict | None = None) -> str:
+        """The model's text answer about one image (plus an optional second one); ``body_extra`` joins the request
+        body (``{"enable_thinking": False}``: qwen4-max without its ~1 k reasoning tokens, 18 s -> 6 s)."""
         urls = []
         for im in (rgb, extra):
             if im is None:
@@ -173,6 +174,7 @@ class VLMDetector:
                     "content": [*urls, {"type": "text", "text": prompt}],
                 }
             ],
+            **(body_extra or {}),
         }
         try:
             resp = self._post(self.url, self._headers, body, self.timeout)

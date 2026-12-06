@@ -1,0 +1,422 @@
+"""预定义物品清单（``DDC_FAST=catalog``）：清单定「桌上有什么」，识别只回答「清单里各自在哪 / 在不在」。
+
+Why: geometry guessing objects bottom-up from depth ("what stands above the table is a thing") cannot tell a cloth
+wrinkle, a cable or a drawer front from a tool, and assumes a flat table seen from above (side views: boxes
+everywhere). Whether something *is* a thing is semantic; the catalog answers it once, by hand.
+
+- ``load``: the catalog file (``calib/catalog.json``); ``for_scene``: the sim's, the same entries from its scene objects.
+- ``find``: one vision-LLM call "where is each of these in the image, which are absent" -> boxes per entry.
+- ``pixels`` / ``lift``: box (or YOLOE mask) + aligned depth + extrinsics -> base-frame ``Located``, any view (see ``lift``).
+- ``CatalogFastPerception``: the fast layer. The height map (occupancy: avoiding, free space, what changed) stays; a
+  change starts one catalog call in the background and its answer becomes the world model's objects, named from the
+  catalog (no 等命名). Big new bumps no entry claims are reported as 未登记, never objects.
+Sizes come from the catalog; depth only places and orients the object.
+Real frames 2026-12-06 (top views on the black cloth, side views of the cabinet): 8/8 and 7/7 catalog items found
+with qwen4-max in 4-9 s; the geometry layer gave 9 unnamed regions per frame, 1-3 of them cables / boards glued
+together, and boxes everywhere on side views.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+import time
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+import cv2
+import numpy as np
+from scipy.ndimage import label
+
+from .geomperception import GeometryFastPerception
+from .interfaces import RGBDFrame
+from .occupancy import CELL_M, X_RANGE, Y_RANGE, arm_line, base_xyz
+from .perception import Detection, Located, locate
+from .vlm import VLMError, downscale
+from .world import Segment, appearance, box_mask, crop, segment_of
+
+log = logging.getLogger(__name__)
+
+DEFAULT_PATH = Path(__file__).resolve().parents[2] / "calib" / "catalog.json"
+
+
+@dataclass(frozen=True)
+class Entry:
+    id: str
+    name: str  # Chinese name the Agent and the user use
+    prompt: str  # English words for YOLOE
+    look: str  # appearance for the vision LLM
+    size_m: tuple[float, float, float]  # length, width, height
+    aliases: tuple[str, ...] = ()
+    graspable: bool = True
+    container: bool = False
+    fixture: bool = False  # only avoided (in the height map), never picked
+
+
+def load(path: str | Path = DEFAULT_PATH) -> list[Entry]:
+    items = json.loads(Path(path).read_text())["items"]
+    out, seen = [], set()
+    for it in items:
+        e = Entry(str(it["id"]), str(it["name"]), str(it.get("prompt") or it["id"].replace("_", " ")), str(it.get("look", "")),
+                  tuple(float(v) for v in it["size_m"]), tuple(it.get("aliases", ())), bool(it.get("graspable", True)),
+                  bool(it.get("container", False)), bool(it.get("fixture", False)))
+        if e.id in seen or len(e.size_m) != 3 or min(e.size_m) <= 0:
+            raise ValueError(f"catalog entry {e.id!r}: duplicate id or bad size_m {e.size_m}")
+        if e.fixture and e.graspable:
+            raise ValueError(f"catalog entry {e.id!r}: a fixture cannot be graspable")
+        seen.add(e.id)
+        out.append(e)
+    return out
+
+
+# Sim objects without a real catalog entry of the same id: (Chinese name, look). shortcut: a hand list of the sim's
+# scenes; an id missing here is named by its English words (the resolver still matches Chinese requests to it).
+SIM_NAMES = {
+    "red_tape": ("红胶带", "roll of red tape, a ring with a hole"), "green_tape": ("绿胶带", "roll of green tape, a ring"),
+    "phillips_screwdriver": ("十字螺丝刀", "screwdriver with a plastic handle and a metal shaft"),
+    "flat_screwdriver": ("一字螺丝刀", "flat-head screwdriver"), "perfboard": ("洞洞板", "flat circuit perfboard with holes"),
+    "red_block": ("红色方块", "small red cube"), "blue_cylinder": ("蓝色圆柱", "small blue cylinder"),
+    "green_block": ("绿色方块", "small green block"), "yellow_block": ("黄色方块", "small yellow block"),
+    "marker": ("记号笔", "marker pen"), "mug": ("杯子", "mug"), "apple": ("苹果", "apple"), "banana": ("香蕉", "banana"),
+    "mouse": ("鼠标", "computer mouse"), "notebook": ("笔记本", "notebook"), "usb_cable": ("数据线", "USB cable"),
+    "usb_stick": ("U盘", "USB stick"), "rubiks_cube": ("魔方", "Rubik's cube"), "adjustable_wrench": ("扳手", "adjustable wrench"),
+    "medium_clamp": ("夹子", "clamp"), "pencil_case": ("笔袋", "pencil case"), "sugar_box": ("糖盒", "sugar box"),
+    "gelatin_box": ("小纸盒", "small gelatin box"), "potted_meat_can": ("罐头", "small can"),
+}
+
+
+def for_scene(objects: list[tuple[str, tuple[float, float, float]]], base: list[Entry] | None = None) -> list[Entry]:
+    """The sim's catalog: one entry per scene object ((id, (length, width, height) m)); names, looks and flags from the real
+    catalog entry of the same id, else ``SIM_NAMES``; sizes from the scene. Graspable: the sim has no fixtures."""
+    real = {e.id: e for e in (load() if base is None and DEFAULT_PATH.exists() else base or [])}
+    out = []
+    for k, size in objects:
+        size = tuple(float(v) for v in size)
+        if k in real:
+            out.append(replace(real[k], size_m=size, graspable=True, fixture=False))
+        else:
+            name, look = SIM_NAMES.get(k, (k.replace("_", " "), k.replace("_", " ")))
+            out.append(Entry(k, name, k.replace("_", " "), look, size))
+    return out
+
+
+PROMPT = """You are the eyes of a robot arm on a workbench. The image is {w}x{h}. These are the only things that can be on the
+bench (id: what it looks like):
+{items}
+For each catalog item, find it in the image. Several of the same kind (two rolls of tape) are separate entries with the same id.
+Anything not in the list is ignored (people, hands, cables, the robot's own gripper, the desk, background). If an item is not
+visible, list its id under "absent". Do not guess: an item you are unsure about is absent.
+Output JSON only, no prose:
+{{"found": [{{"id": "<catalog id>", "bbox_2d": [x1, y1, x2, y2]}}], "absent": ["<catalog id>", ...]}}
+Coordinates are integers normalised to 0-1000 on both axes (0,0 top-left, 1000,1000 bottom-right)."""
+
+
+def prompt(entries: list[Entry], w: int, h: int) -> str:
+    return PROMPT.format(w=w, h=h, items="\n".join(f"- {e.id}: {e.name}; {e.look}" for e in entries))
+
+
+def parse(text: str, entries: list[Entry], W: int, H: int) -> tuple[list[tuple[str, tuple[int, int, int, int]]], set[str]]:
+    """The model's answer -> ([(entry id, pixel box in a W x H image)], absent ids). Unknown ids, malformed or
+    degenerate boxes are dropped; an id both found and absent counts as found."""
+    m = re.search(r"\{.*\}", text, re.S)
+    try:
+        ans = json.loads(m.group(0)) if m else {}
+    except json.JSONDecodeError:
+        ans = {}
+    ids = {e.id for e in entries}
+    found = []
+    for it in ans.get("found", []) if isinstance(ans, dict) and isinstance(ans.get("found"), list) else []:
+        try:
+            k = str(it["id"])
+            x1, y1, x2, y2 = (min(max(float(v), 0.0), 1000.0) for v in it["bbox_2d"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        x1, x2 = sorted((x1 * W / 1000, x2 * W / 1000))
+        y1, y2 = sorted((y1 * H / 1000, y2 * H / 1000))
+        if k in ids and x2 - x1 >= 2 and y2 - y1 >= 2:
+            found.append((k, (int(x1), int(y1), int(np.ceil(x2)), int(np.ceil(y2)))))
+    absent = {str(k) for k in ans.get("absent", [])} if isinstance(ans, dict) and isinstance(ans.get("absent"), list) else set()
+    return found, (absent & ids) - {k for k, _ in found}
+
+
+OWN_FINGERS_M = 0.12  # nearer readings are the gripper's own fingers in the wrist camera (real: 6-7 cm), never an object
+BAND_PX = 8  # the band around a box that is taken as its background
+CLEAR_M = 0.006  # nearer than the background by this much (real depth on black cloth: sigma ~6 mm) ...
+CLEAR_SIGMA = 2.5  # ... or this many times the band's own spread, whichever is larger
+
+
+def find(vlm, rgb: np.ndarray, entries: list[Entry], max_width: int = 848, think: bool = False):
+    """One vision-LLM call (``vlm``: a ``VLMDetector``, its ``_ask``) -> ``parse``'s answer for ``rgb``'s pixel grid,
+    one box per object (a second box of the same id over the first is the same object). Without thinking: real frames
+    2026-12-06, the same items and boxes in 4-9 s instead of 15-35 s."""
+    H, W = rgb.shape[:2]
+    small = downscale(rgb, max_width)
+    text = vlm._ask(small, prompt(entries, small.shape[1], small.shape[0]), body_extra=None if think else {"enable_thinking": False})
+    found, absent = parse(text, entries, W, H)
+    out: list[tuple[str, tuple[int, int, int, int]]] = []
+    for k, box in found:
+        if not any(j == k and _box_iou(box, b) > 0.5 for j, b in out):
+            out.append((k, box))
+    return out, absent
+
+
+def _box_iou(a, b) -> float:
+    w = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+    h = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = w * h
+    return inter / max(1, (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter)
+
+
+def pixels(frame: RGBDFrame, bbox, mask: np.ndarray | None = None) -> np.ndarray | None:
+    """The object's pixels in ``bbox`` with a depth reading, or None when fewer than 20 have one (clear plastic, black at a
+    grazing angle). ``mask`` (YOLOE's) when it has one, else those standing nearer than what surrounds the box: a depth plane
+    fitted (in pixel coordinates) to a band around the box is the local background, whatever the view (top-down table, a
+    side view of the cabinet front), so no table plane is needed. A flat object (a card: nothing clears the background
+    noise) is the whole box."""
+    H, W = frame.depth_m.shape
+    x0, y0, x1, y1 = max(0, int(bbox[0])), max(0, int(bbox[1])), min(W, int(bbox[2])), min(H, int(bbox[3]))
+    d = np.where(frame.depth_m < OWN_FINGERS_M, 0.0, frame.depth_m)  # the wrist camera sees its own fingertips at 6-7 cm
+    region = np.zeros((H, W), bool)
+    region[y0:y1, x0:x1] = True
+    if mask is not None and (mask & region & (d > 0)).sum() >= 20:
+        return mask & region & (d > 0)
+    fg = region & (d > 0) & _above_background(d, (x0, y0, x1, y1))
+    if fg.sum() < 0.1 * (region & (d > 0)).sum():  # flat: depth cannot tell it from what it lies on
+        fg = region & (d > 0)
+    return fg if fg.sum() >= 20 else None
+
+
+def lift(frame: RGBDFrame, T_base_cam: np.ndarray, bbox, entry: Entry, mask: np.ndarray | None = None,
+         table_z: float = 0.0) -> Located | None:
+    """Base-frame ``Located`` of ``entry`` seen in ``bbox``: from its ``pixels`` (``locate``: position and orientation),
+    else (no depth there) where the box centre's ray meets the plane ``table_z`` + half the entry's height."""
+    fg = pixels(frame, bbox, mask)
+    if fg is not None and (loc := locate(Detection(entry.id, tuple(bbox), 1.0, fg), frame, T_base_cam)) is not None:
+        return loc
+    k = frame.intrinsics
+    x0, y0, x1, y1 = bbox
+    ray = T_base_cam[:3, :3] @ np.array([((x0 + x1) / 2 - k.cx) / k.fx, ((y0 + y1) / 2 - k.cy) / k.fy, 1.0])
+    o, z = T_base_cam[:3, 3], table_z + entry.size_m[2] / 2
+    if abs(ray[2]) < 1e-6 or (s := (z - o[2]) / ray[2]) <= 0:
+        return None
+    p = o + s * ray
+    top = table_z + entry.size_m[2]
+    return Located(np.array([p[0], p[1], top]), top, 0, entry.size_m[0], entry.size_m[1], 0.0, None, None)
+
+
+def _above_background(d: np.ndarray, box) -> np.ndarray:
+    """Pixels nearer than the box's surroundings: a plane depth = a u + b v + c through the valid readings of a band
+    around the box (refitted once on the readings within 1 cm, so a neighbour cut by the band does not tilt it)."""
+    H, W = d.shape
+    x0, y0, x1, y1 = box
+    X0, Y0, X1, Y1 = max(0, x0 - BAND_PX), max(0, y0 - BAND_PX), min(W, x1 + BAND_PX), min(H, y1 + BAND_PX)
+    band = np.zeros((H, W), bool)
+    band[Y0:Y1, X0:X1] = True
+    band[y0:y1, x0:x1] = False
+    band &= d > 0
+    if band.sum() < 20:
+        return np.zeros((H, W), bool)
+    vs, us = np.nonzero(band)
+    A, z = np.c_[us, vs, np.ones(len(us))], d[vs, us]
+    keep = np.ones(len(z), bool)
+    for _ in range(2):
+        coef = np.linalg.lstsq(A[keep], z[keep], rcond=None)[0]
+        r = z - A @ coef
+        keep = np.abs(r - np.median(r)) < 0.01
+        if keep.sum() < 10:
+            return np.zeros((H, W), bool)
+    spread = float(np.median(np.abs(r[keep] - np.median(r[keep])))) * 1.4826
+    vv, uu = np.mgrid[y0:y1, x0:x1]
+    out = np.zeros((H, W), bool)
+    out[y0:y1, x0:x1] = (coef[0] * uu + coef[1] * vv + coef[2]) - d[y0:y1, x0:x1] > max(CLEAR_M, CLEAR_SIGMA * spread)
+    return out
+
+
+CONFIDENCE = 0.9  # a catalog item the vision LLM placed is named: no 等命名, no pick confirmation
+REFRESH_EVERY_S = 60.0  # a catalog call at least this often while the fast layer steps, changed or not
+REID_M = 0.05  # the close-up's catalog fallback takes a box this near the object's last place
+SETTLE_S = 20.0  # look waits at most this long for a catalog call when the world is empty or the item is missing
+UNREG_TOP_M = 0.03  # 未登记: standing this high (black cloth wrinkles reach ~2 cm) ...
+UNREG_M2 = 30e-4  # ... over this much area (a cable is narrower) ...
+UNREG_SAME_M = 0.03  # ... at the same spot in two catalog calls in a row, with no catalog item on it
+
+
+class CatalogFastPerception(GeometryFastPerception):
+    """``DDC_FAST=catalog``: objects are the catalog's (``entries``), found by ``vlm`` in the background.
+
+    ``step`` only updates the height map (fast; the planners' occupancy) and, when it changed (or every
+    ``REFRESH_EVERY_S``), starts a catalog call on that frame unless one is in flight (then one more follows on the next
+    step). The answer goes into the world model when it arrives: each object named from its entry once; a later call
+    calling the same object (by place and look, the world model's matching) something else does not rename it (two amber
+    tapes: the model's colour word flips between calls). ``settle`` waits for the call in flight (look: empty world, or
+    the item asked for missing). YOLOE (``detector``) masks the found boxes when one fits, and serves the close-up."""
+
+    def __init__(self, world, camera, detector, T_base_cam, arm, workspace, vlm=None, entries=(), **kw):
+        super().__init__(world, camera, detector, T_base_cam, arm, workspace, **kw)
+        self.name = "catalog"
+        self.vlm, self.entries = vlm, list(entries)
+        self._by_id = {e.id: e for e in self.entries}
+        self._mx = threading.RLock()  # the height map and the merge: step() and the catalog thread
+        self._yolo = threading.Lock()  # one YOLOE run at a time (the catalog thread, the close-up)
+        self._job: threading.Thread | None = None
+        self._again = False
+        self._refresh_at = -np.inf
+        self.done = threading.Condition()
+        self.calls = 0  # finished catalog calls
+        self.vlm_seconds = 0.0
+        self.unregistered: list[dict] = []  # 未登记 bumps reported: {"position_m", "size_cm"}
+        self._bumps: list[np.ndarray] = []  # last call's candidates (base xy)
+
+    @property
+    def refreshing(self) -> bool:
+        return self._job is not None and self._job.is_alive()
+
+    def step(self) -> list[str]:
+        t0 = time.monotonic()
+        frame = self.camera.read()
+        T = self.T() if callable(self.T) else self.T
+        with self._mx:
+            changed, _ = self.look_changed(frame, T, arm_line(self.arm), t0)
+        if changed or self._again or t0 - self._refresh_at >= REFRESH_EVERY_S:
+            self.refresh(frame, T)
+        else:
+            self.skipped += 1
+        self._last = time.monotonic()
+        self.seconds = self._last - t0
+        return self.ids if self.ids is not None else []
+
+    def refresh(self, frame, T) -> None:
+        """A catalog call on ``frame`` in the background; one in flight already: one more on the next step."""
+        if self.refreshing:
+            self._again = True
+            return
+        self._again, self._refresh_at = False, time.monotonic()
+        self._job = threading.Thread(target=self._run, args=(frame, T, time.time()), name="catalog", daemon=True)
+        self._job.start()
+
+    def settle(self, timeout: float = SETTLE_S) -> bool:
+        """Wait for a catalog call: the one in flight, else a new one on a fresh frame. True if one finished."""
+        n = self.calls
+        if not self.refreshing:
+            self._again = True
+            self.step()
+        with self.done:
+            return self.done.wait_for(lambda: self.calls > n, timeout)
+
+    def masks(self, rgb: np.ndarray, max_share: float | None = None) -> list[np.ndarray]:
+        with self._yolo:
+            return super().masks(rgb, max_share)
+
+    def reidentify(self, frame, T, t) -> Segment | None:
+        """The close-up's fallback when YOLOE's masks miss ``t``: one catalog call for its entry only; the box whose depth
+        layer lies within ``REID_M`` of where ``t`` was, nearest first."""
+        e = self._by_id.get(t.category)
+        if e is None or self.vlm is None:
+            return None
+        try:
+            found, _ = find(self.vlm, frame.rgb, [e])
+        except VLMError:
+            log.exception("close-up catalog call failed")
+            return None
+        segs = [s for _, box in found if (fg := pixels(frame, box)) is not None
+                and (s := segment_of(frame, T, fg, bbox=box, with_crop=False)) is not None
+                and np.linalg.norm(s.located.position[:2] - t.position[:2]) < REID_M]
+        return min(segs, key=lambda s: float(np.linalg.norm(s.located.position[:2] - t.position[:2])), default=None)
+
+    def _run(self, frame, T, taken: float) -> None:
+        t0 = time.monotonic()
+        try:
+            found, _ = find(self.vlm, frame.rgb, self.entries)
+            self.vlm_seconds = time.monotonic() - t0
+            segs, cells, ents = self.instances_of(frame, T, found)
+            with self._mx:
+                # The arm picked or put something down while the model looked: the frame shows the old bench (a picked
+                # object would come back as a ghost where it lay). Drop it; the next step looks again.
+                if any(e["t"] >= taken and e["kind"] in ("held", "placed") for e in list(self.world.events)):
+                    self._again = True
+                    return
+                before = {k: (t.name, t.category, t.attributes) for k, t in self.world.tracks.items() if t.category}
+                self.merge(frame, T, segs, cells, [False] * len(segs))
+                with self.world.changed:
+                    for k, e in zip(self.ids, ents):
+                        t = self.world.tracks[k]
+                        if k in before:  # named once: the object keeps its name and entry
+                            t.name, t.category, t.attributes = before[k]
+                        else:
+                            t.category = e.id
+                            t.attributes = {**t.attributes, "aliases": list(e.aliases), "graspable": e.graspable,
+                                            **({"fixture": True} if e.fixture else {}), **({"container": True} if e.container else {})}
+                self._unregistered(cells)
+        except VLMError:
+            log.exception("catalog call failed")
+        except Exception:  # noqa: BLE001 - a background thread must not die silently
+            log.exception("catalog refresh failed")
+        finally:
+            with self.done:
+                self.calls += 1
+                self.done.notify_all()
+
+    def instances_of(self, frame, T, found) -> tuple[list[Segment], list[np.ndarray], list[Entry]]:
+        """The catalog call's boxes as segments (named, sized from the catalog), their height-map cells and entries."""
+        H, W = frame.depth_m.shape
+        xyz = base_xyz(frame, T)
+        yolo = self.masks(frame.rgb) if self.detector is not None else []
+        segs, cells, ents = [], [], []
+        for k, box in found:
+            e = self._by_id[k]
+            # YOLOE's mask for the box: most of it inside, covering a good part of it (else the depth layer alone)
+            area = max(1, (box[2] - box[0]) * (box[3] - box[1]))
+            inside = [(m, int(m[box[1]:box[3], box[0]:box[2]].sum()), int(m.sum())) for m in yolo]
+            fit = max((x for x in inside if x[1] >= 0.8 * x[2] and x[1] >= 0.3 * area), key=lambda x: x[1], default=None)
+            fg = pixels(frame, box, None if fit is None else fit[0])
+            s = segment_of(frame, T, fg, bbox=box, name=e.name, confidence=CONFIDENCE) if fg is not None else None
+            if s is None:
+                if (loc := lift(frame, T, box, e)) is None:
+                    continue
+                region = box_mask((H, W), box)
+                s = Segment(loc, tuple(box), None, appearance(frame.rgb, region), crop(frame.rgb, region, box), e.name, CONFIDENCE,
+                            e.size_m[0] * e.size_m[1])
+            if not self.keep(s):
+                continue  # in the hand, the arm, off the bench
+            top = max(s.located.top_z, e.size_m[2])  # depth reads thin rims low (a tape: 0.6 of 1.8 cm on black cloth)
+            s.located = replace(s.located, position=np.array([*s.located.position[:2], top]), top_z=top,
+                                length=e.size_m[0], width=e.size_m[1])
+            c = self.map.index(xyz[fg][:, :2]) if fg is not None else self.map.disc(s.located.position, min(e.size_m[:2]) / 2)
+            segs.append(s)
+            cells.append(np.unique(c[c >= 0]))
+            ents.append(e)
+        return segs, cells, ents
+
+    def _unregistered(self, cells: list[np.ndarray]) -> None:
+        """未登记: a bump standing ``UNREG_TOP_M`` over ``UNREG_M2`` that no catalog item covers, at the same spot in two
+        calls in a row, is reported once (a world event, ``self.unregistered``); never an object."""
+        hm = self.map
+        up = hm.seen & (np.nan_to_num(hm.height, nan=0.0) >= UNREG_TOP_M)
+        if cells:
+            mine = np.zeros(hm.shape, np.uint8).ravel()
+            mine[np.concatenate(cells)] = 1
+            mine = cv2.dilate(mine.reshape(hm.shape), np.ones((7, 7), np.uint8)).astype(bool)  # 1 cm round each item
+            up &= ~mine
+        lab, n = label(up)
+        bumps = []
+        for i in range(1, n + 1):
+            ix, iy = np.nonzero(lab == i)
+            if len(ix) * CELL_M**2 < UNREG_M2:
+                continue
+            xy = np.array([X_RANGE[0] + (ix.mean() + 0.5) * CELL_M, Y_RANGE[0] + (iy.mean() + 0.5) * CELL_M])
+            r = float(np.hypot(*xy))
+            if xy[0] < self.ws.min_x - 0.1 or r > self.BENCH_R_M or r < self.BASE_M:
+                continue  # off the bench, the arm's base
+            bumps.append(xy)
+            seen_before = any(np.linalg.norm(xy - b) < UNREG_SAME_M for b in self._bumps)
+            reported = any(np.linalg.norm(xy - np.array(u["position_m"][:2])) < UNREG_SAME_M for u in self.unregistered)
+            if seen_before and not reported:
+                u = {"position_m": [round(float(v), 3) for v in xy],
+                     "size_cm": [round(float(np.ptp(ix) + 1) * CELL_M * 100, 1), round(float(np.ptp(iy) + 1) * CELL_M * 100, 1),
+                                 round(float(np.nanmax(hm.height[ix, iy])) * 100, 1)]}
+                self.unregistered.append(u)
+                with self.world.changed:
+                    self.world._emit("unregistered", note="桌上多了个清单外的东西（未登记，不能抓）", **u)
+        self._bumps = bumps

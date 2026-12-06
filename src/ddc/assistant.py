@@ -21,7 +21,8 @@ of every utterance (default on a rig without the overhead camera). DDC_CLOSEUP=o
 Every run logs to runs/<time>/ (see ddc.runlog; replay with ``python -m ddc.trace runs/<time>``).
 
 Env: DDC_LLM_* / DDC_VLM_* (LLM + vision), DDC_NAMER_MODEL (slow-layer model, default qwen4-max),
-DDC_FAST (world-mode fast layer: yoloe, default, or geometry = depth occupancy first),
+DDC_FAST (world-mode fast layer: yoloe, default, geometry = depth occupancy first, or catalog = the predefined item list
+(calib/catalog.json, DDC_CATALOG; model DDC_CATALOG_MODEL, default qwen4-max) found by a vision LLM in the background),
 DASHSCOPE_API_KEY (speech), ALLDAYREC_* (memory).
 """
 
@@ -227,19 +228,36 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
 
         # 快层: YOLOE on the board's BPU, the same model as ONNX in the sim (仿真只模拟硬件: no segmentation rendering);
         # DDC_FAST=geometry: depth occupancy finds the objects, YOLOE only splits touching ones and adds flat ones.
+        # DDC_FAST=catalog: the predefined item list (calib/catalog.json; the sim's from its scene objects) is what can be on
+        # the bench, one vision-LLM call in the background finds them; the height map stays for avoiding and changes.
         fast = os.environ.get("DDC_FAST", "yoloe")
+        kw = {}
         if fast == "geometry":
             from .geomperception import GeometryFastPerception as fast_layer
         elif fast == "yoloe":
             fast_layer = YoloeFastPerception
+        elif fast == "catalog":
+            from . import catalog
+            from .catalog import CatalogFastPerception as fast_layer
+
+            if rig.world is not None:  # sim: the scene's objects are its catalog (as calib/catalog.json is the bench's)
+                objs = [(o.name, tuple(2 * v for v in (o.size if o.shape != "cylinder" else (o.size[0], o.size[0], o.size[1]))))
+                        for o in rig.world.cfg.objects]
+                entries = catalog.for_scene(objs)
+            else:
+                entries = catalog.load(os.environ.get("DDC_CATALOG", catalog.DEFAULT_PATH))
+            finder = vlm("catalog")
+            finder.model = os.environ.get("DDC_CATALOG_MODEL", "qwen4-max")
+            kw = {"vlm": finder, "entries": entries}
         else:
-            raise SystemExit(f"DDC_FAST must be geometry or yoloe, not {fast!r}")
-        agent.fast = fast_layer(agent.world, view, YoloeDetector(), skills.T_base_overhead, rig.arm, skills.ws)
+            raise SystemExit(f"DDC_FAST must be geometry, yoloe or catalog, not {fast!r}")
+        agent.fast = fast_layer(agent.world, view, YoloeDetector(), skills.T_base_overhead, rig.arm, skills.ws, **kw)
         agent.scan_pose = "scan" if scan else None
         agent.resolver = vlm("resolve")
-        namer = vlm("namer")
-        namer.model = os.environ.get("DDC_NAMER_MODEL", "qwen4-max")
-        agent.namer = Namer(agent.world, namer).start()
+        if fast != "catalog":  # catalog items come named
+            namer = vlm("namer")
+            namer.model = os.environ.get("DDC_NAMER_MODEL", "qwen4-max")
+            agent.namer = Namer(agent.world, namer).start()
         if rig.backend != "ros":  # the real arm moves only after the operator's take-over (恢复)
             skills.go_pose(agent.scan_pose or "park")  # first look: from the scan pose, or with the arm out of the overhead's view
         if rig.backend != "ros" or not agent.scan_pose:  # ros + wrist: the first utterance's scan is the first look

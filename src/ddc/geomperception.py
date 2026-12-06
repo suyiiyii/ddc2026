@@ -76,11 +76,9 @@ class GeometryFastPerception(YoloeFastPerception):
         self._claimed = np.zeros(0, int)  # cells of this frame's segments
         self.noise = 0.0  # the table's depth noise in the last frame (``table_noise``)
 
-    def step(self) -> list[str]:
-        t0 = time.monotonic()
-        frame = self.camera.read()
-        T = self.T() if callable(self.T) else self.T
-        line = arm_line(self.arm)
+    def look_changed(self, frame, T, line, t0: float) -> tuple[bool, bool]:
+        """Update the height map from ``frame``: (changed since the last frame, due for a full pass). A full pass also
+        refits the table plane from the cells confirmed flat."""
         st = self.stride
         xyz = base_xyz(frame, T, st)
         pts = xyz.reshape(-1, 3)
@@ -91,34 +89,45 @@ class GeometryFastPerception(YoloeFastPerception):
         changed = self.map.update(pts[ok, :2], h[ok], frame.depth_m[::st, ::st].ravel()[ok], frame.rgb[::st, ::st].reshape(-1, 3)[ok])
         changed = cv2.erode(changed.astype(np.uint8), np.ones((3, 3), np.uint8)).sum() >= MIN_CHANGED
         full = t0 - self._full_at >= FULL_EVERY_S  # the catch-all for what neither height nor colour shows
+        if full and self.ids is not None:
+            flat = ok & (np.abs(np.nan_to_num(h, nan=1.0)) < 0.003)  # the plane from cells confirmed flat
+            self.plane = self.plane + fit_plane(np.c_[pts[flat, :2], h[flat]])
+        if full:
+            self._full_at = t0
+        return bool(changed), full
+
+    def step(self) -> list[str]:
+        t0 = time.monotonic()
+        frame = self.camera.read()
+        T = self.T() if callable(self.T) else self.T
+        line = arm_line(self.arm)
+        changed, full = self.look_changed(frame, T, line, t0)
         # A miss only counts on a changed step: keep stepping until a missing object is gone or back (and a move
         # seen once until the next look confirms or drops it).
         if self.ids is not None and not changed and not full and not any(t.missed or t.jump is not None for t in self.world.objects()):
             self.skipped += 1
         else:
-            if full and self.ids is not None:
-                flat = ok & (np.abs(np.nan_to_num(h, nan=1.0)) < 0.003)  # the plane from cells confirmed flat
-                self.plane = self.plane + fit_plane(np.c_[pts[flat, :2], h[flat]])
-            if full:
-                self._full_at = t0
-            segs, cells, partial = self.instances(frame, T, line)
-            self._claimed = np.unique(np.concatenate(cells)) if cells else np.zeros(0, int)
-            before = set(self.world.tracks)
-            claimed = _claimed(segs, frame)
-            self.ids = self.world.observe(segs, source=f"{self.name}@{frame.timestamp:.2f}", frame=frame,
-                                          hidden=lambda t: _hidden(t, frame, T, claimed) or self.unseen(t), absent=self.absent, T_base_cam=T)
-            for k, c, s, p in zip(self.ids, cells, segs, partial):
-                if self.world.tracks[k].located is s.located:  # observe took this view (not a partial one it kept out)
-                    self.footprint[k] = (c, s.located.position.copy())
-                if p and k not in before:
-                    self.partial.add(k)
-            live = {t.id for t in self.world.objects()}
-            self.footprint = {k: v for k, v in self.footprint.items() if k in live}
-            self.partial &= live
-            self.absorbed = (self.absorbed & live) - set(self.ids)
+            self.merge(frame, T, *self.instances(frame, T, line))
         self._last = time.monotonic()
         self.seconds = self._last - t0
         return self.ids
+
+    def merge(self, frame, T, segs: list[Segment], cells: list[np.ndarray], partial: list[bool]) -> None:
+        """One frame's objects into the world model (``instances``' answer)."""
+        self._claimed = np.unique(np.concatenate(cells)) if cells else np.zeros(0, int)
+        before = set(self.world.tracks)
+        claimed = _claimed(segs, frame)
+        self.ids = self.world.observe(segs, source=f"{self.name}@{frame.timestamp:.2f}", frame=frame,
+                                      hidden=lambda t: _hidden(t, frame, T, claimed) or self.unseen(t), absent=self.absent, T_base_cam=T)
+        for k, c, s, p in zip(self.ids, cells, segs, partial):
+            if self.world.tracks[k].located is s.located:  # observe took this view (not a partial one it kept out)
+                self.footprint[k] = (c, s.located.position.copy())
+            if p and k not in before:
+                self.partial.add(k)
+        live = {t.id for t in self.world.objects()}
+        self.footprint = {k: v for k, v in self.footprint.items() if k in live}
+        self.partial &= live
+        self.absorbed = (self.absorbed & live) - set(self.ids)
 
     def instances(self, frame, T, line) -> tuple[list[Segment], list[np.ndarray], list[bool]]:
         """The objects in one frame: standing regions cut by seeds (known objects, YOLOE) plus flat YOLOE masks,
