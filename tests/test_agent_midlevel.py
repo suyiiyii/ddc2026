@@ -1,5 +1,7 @@
 """The mid-level tools (get_state, move_tcp / nudge, set_gripper, go_pose / save_pose, height_at / grasp_options) on the sim."""
 
+import json
+
 import numpy as np
 
 from ddc import robot
@@ -112,3 +114,39 @@ def test_on_the_fake_ros_arm_refusals_carry_the_arms_reason():
     res = agent.run_tool("set_gripper", {"width_m": 0.0, "force_n": 5})
     assert res == {"ok": True, "width_cm": 3.0} and state.force == 1.5  # stopped on the object; force clamped by RosArm
     assert agent.run_tool("get_state", {})["taken_over"] is True
+
+
+def test_go_pose_lists_the_poses_and_save_pose_writes_the_file(world, make_agent, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    go = {"id": "c1", "type": "function", "function": {"name": "go_pose", "arguments": json.dumps({"name": "ready"})}}
+    s = Script({"tool_calls": [go]}, {"content": "到了。"})
+    agent = make_agent(s)
+    agent.handle("回到 ready")
+    (desc,) = [t["function"]["description"] for t in s.requests[0]["tools"] if t["function"]["name"] == "go_pose"]
+    assert "现有位姿：" in desc and "ready" in desc and "park" in desc
+    assert tool_results(s) == [{"ok": True, "pose": "ready"}]
+    assert agent.run_tool("get_state", {})["pose"] == "ready"  # not parked after the utterance
+    assert "没有叫 nowhere" in agent.run_tool("go_pose", {"name": "nowhere"})["error"]
+    assert "不能是" in agent.run_tool("save_pose", {"name": "park"})["error"]
+    assert agent.run_tool("nudge", {"dy": 0.04})["error"]  # no look yet: refused, still at ready
+    agent.run_tool("look", {})  # parks the arm out of the overhead camera's view
+    assert agent.run_tool("go_pose", {"name": "ready"})["ok"] and agent.run_tool("nudge", {"dy": 0.04})["ok"]
+    res = agent.run_tool("save_pose", {"name": "看板子"})
+    assert res == {"ok": True, "pose": "看板子", "file": "calib/poses.json", "overwrote": False}
+    saved = json.loads((tmp_path / "calib/poses.json").read_text())["看板子"]
+    np.testing.assert_allclose(saved, world.arm.joint_angles(), atol=1e-4)
+    assert agent.run_tool("go_pose", {"name": "park"})["ok"] and agent.run_tool("go_pose", {"name": "看板子"})["ok"]
+    assert agent.run_tool("get_state", {})["pose"] == "看板子"
+
+
+def test_tool_sets_by_mode(make_agent):
+    from ddc.agent import TOOLS, READONLY_TOOL_NAMES, DRAWER_TOOL_NAMES
+
+    names = [t[0] for t in TOOLS]
+    assert names[7:] == ["get_state", "height_at", "grasp_options", "move_tcp", "nudge", "set_gripper", "go_pose", "save_pose"]
+    assert READONLY_TOOL_NAMES == {"look", "recall", "get_state", "height_at", "grasp_options"}
+    assert not DRAWER_TOOL_NAMES & set(names[7:])  # drawer mode stays on its taught moves
+    agent = make_agent(Script(), readonly=True)
+    for name, args in [("move_tcp", {"x": 0.3, "y": 0, "z": 0.1}), ("nudge", {"dz": 0.01}), ("set_gripper", {"width_m": 0.05}),
+                       ("go_pose", {"name": "ready"}), ("save_pose", {"name": "x"})]:
+        assert agent.run_tool(name, args) == {"ok": False, "error": "只读模式：机械臂不能动"}

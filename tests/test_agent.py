@@ -52,7 +52,7 @@ def test_point_flow(world, make_agent):
     tip = world.arm.flange_pose() @ robot.T_FLANGE_TCP
     np.testing.assert_allclose(tip[:2, 3], world.object_pose("red_block")[:2, 3], atol=0.01)
     req = s.requests[0]
-    assert req["messages"][0]["role"] == "system" and req["tools"] == tool_schemas()
+    assert req["messages"][0]["role"] == "system" and [t["function"]["name"] for t in req["tools"]] == [t["function"]["name"] for t in tool_schemas()]
 
 
 def test_tool_set_and_optional_params():

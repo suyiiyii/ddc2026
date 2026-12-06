@@ -136,12 +136,17 @@ TOOLS += [
      "合上时停在比目标宽的地方 = 夹到了东西。手里拿着东西时不能张开（要放下用 place）。"),
      {"width_m": {"type": "number"}, "force_n": {"type": "number", "description": "可选：夹紧力，牛"}}),
 ]
+TOOLS += [
+    ("go_pose", "机械臂去一个命名位姿（低于过渡高度时先竖直升上去再转关节）。", {"name": "位姿名，见说明末尾的现有位姿"}),
+    ("save_pose", "把机械臂现在的关节角存成命名位姿（写进 calib/poses.json，之后 go_pose 可用）；ready、park、scan 不能覆盖。", {"name": "位姿名，如 slot_3、看板子"}),
+]
 READONLY_TOOL_NAMES |= {"get_state", "height_at", "grasp_options"}
 READONLY += "\n- 另外 get_state、height_at、grasp_options 也可用（只查不动）。"
 
 MAX_STEP_M = 0.10  # move_tcp / nudge v1 (主人同意的安全约束): per call
 MAX_TURN_DEG = 45.0
 FLOOR_M = 0.02  # ...fingertips at least this far over whatever is under the open gripper, along the path
+FIXED_POSES = frozenset({"ready", "park", "scan"})  # save_pose never overwrites them: go_home, settle and every look use them
 PROBE_R_M = 0.01  # height_at: highest point within this radius
 DOWN_TOL_DEG = 10.0  # get_state pointing_down; move_tcp / nudge refuse from a tilted pose (scan, park)
 # name_confidence of a name that came from resolve: the pick prompt gives no confidence, so stay under
@@ -327,6 +332,7 @@ class Agent:
         if self.readonly:
             tools = [tool for tool in tools if tool[0] in READONLY_TOOL_NAMES]
             system += READONLY
+        tools = [(n, d + "现有位姿：" + "、".join(sorted(self.skills.poses)) + "。" if n == "go_pose" else d, p) for n, d, p in tools]
         image = os.environ.get("DDC_AGENT_IMAGE", "on") != "off"  # each round sees the newest overhead view
         system += (VIEW_NOTE if image else "") + self._world_note()
         messages = [{"role": "system", "content": system}, *self._history, {"role": "user", "content": utterance}]
@@ -1322,6 +1328,25 @@ class Agent:
         if not ok:
             return {**self._failed("夹爪没到位"), **out, **({"detail": d} if (d := getattr(self.skills.arm, "detail", "")) else {})}
         return {"ok": True, **out}
+
+    def _t_go_pose(self, name: str) -> dict:
+        name = name.strip()
+        if name not in self.skills.poses:
+            return {"ok": False, "error": f"没有叫 {name} 的位姿，现有：{'、'.join(sorted(self.skills.poses))}"}
+        if not self.m.move_to(name):
+            return self._failed(f"没能到 {name}")
+        self._pointed = True  # asked to be there: settle does not park
+        return {"ok": True, "pose": name}
+
+    def _t_save_pose(self, name: str) -> dict:
+        name = name.strip()
+        if not name or name in FIXED_POSES:
+            return {"ok": False, "error": f"位姿名不能为空，也不能是 {'、'.join(sorted(FIXED_POSES))}（系统自己要用）"}
+        q = self.skills.arm.joint_angles()
+        poses.save(name, q)  # refuses joints outside the limits (ValueError -> tool error)
+        existed = name in self.skills.poses
+        self.skills.poses[name] = np.asarray(q, float)
+        return {"ok": True, "pose": name, "file": str(poses.DEFAULT_PATH), "overwrote": existed}
 
     def _unseen(self) -> dict | None:
         """The tool's error answer when the table's contents are unknown (on-demand perception before a full look)."""
