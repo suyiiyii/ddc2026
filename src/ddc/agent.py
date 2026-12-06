@@ -209,6 +209,7 @@ TEAMMATE_DRAWER = frozenset({"open_drawer", "close_drawer", "drawer_lookup"})
 # DDC_PROFILE=xsl on the real arm: of ours only these, then teammate.tools(); no motion of our own, no world note or view
 XSL_TOOL_NAMES = frozenset({"look", "recall"})
 REACH_MAX_M = 0.48  # 12-07 06:40: at r 0.53 m his grasp hit a torque spike
+IN_BOX_M, IN_BOX_Z_M = 0.12, 0.03  # an object this near a seen clear parts box and this high is in it (tonight: not picked)
 # 主人 12-07 05:5x「透明的盒子和一整个白色的抽屉都是比较难搞的，需要复位……今天晚上我们就不测试这些相关的了」「不要让 Agent 去处理那个盒子」
 CONTAINER_FLOWS = frozenset({"open_drawer", "close_drawer", "put_into_drawer", "drawer_lookup"})
 XSL_NO_CONTAINERS = """
@@ -241,6 +242,7 @@ XSL_SYSTEM = SYSTEM.split("你能用工具")[0] + """你的手就是队友写好
 - 做不到的直接说做不到：放到桌上任意指定位置或某物旁边、指给人看、凑近看、直接递到人手里、推拉挪动。能用工作区或盒子代替时提一句。
 - 涉及桌上物体时用工具，不要凭空回答；工具失败如实说原因，不要编造成功；失败原因只照工具返回的说，不要自己猜（比如说「太重了」）。
 - 以最新一次 look 看到的为准：之前工具说放好了、但后来 look 还在桌上看到它，就是没放成，按 look 说。不要只凭之前的对话拒绝抓、放（如"它刚放进抽屉了"）：照样调用工具，让工具去判断，它找不到会返回失败。
+- 工作区就在桌上、用户面前：东西在工作区（或 pick_into_box 说已经在工作区了）就是已经放好了，不要再说"还在桌上、没放成"。
 - put_into_drawer 说抽屉已经放满时，照原话问用户放哪个抽屉，不要自己换别的抽屉。
 - 用户让你停、急停就调用 estop。用户说恢复、可以动了、继续、解除急停时调用 resume；它只解除急停、不动臂。resume 成功后，只有同一句话里还要求了动作（如"恢复一下，把钳子给我"）才接着调用对应工具，否则只说已恢复。resume 失败就把返回的原因告诉用户。"""
 # Read-only backend (the teammate's stack drives the arm): look, never move.
@@ -1820,6 +1822,8 @@ class Agent:
     def _t_pick_into_box(self, object: str, box: str) -> dict:
         if getattr(self, "_xsl", False) and "工作区" in box and self._in_work_zone(object):
             return {"ok": True, "summary": f"{object}已经在工作区了，没有再搬"}
+        if getattr(self, "_xsl", False) and _no_containers() and self._in_clear_box(object):
+            return {"ok": False, "error": f"{object}在透明零件盒里，今晚不从盒里拿（主人定的）"}
         if getattr(self, "_xsl", False) and (far := self._too_far(object)):  # 12-07 06:40: r 0.53 m, box cut at the top, torque spike
             return {"ok": False, "error": f"{object}离机械臂太远了（约 {far * 100:.0f} 厘米），够不稳，挪近一点再叫我拿"}
         if getattr(self, "_xsl", False) and _no_containers() and "工作区" not in box:  # 12-07 05:5x: only the work zone in front of the user
@@ -1874,6 +1878,17 @@ class Agent:
         d = [round(float(np.hypot(t.position[0] - x, t.position[1] - y)), 3) for t in hits]
         self.runlog.event("work_zone_check", object=obj, ids=[t.id for t in hits], dist_m=d, zone=list(zone), front=front)
         return max(d) <= r + ZONE_MARGIN_M or front
+
+    def _in_clear_box(self, obj: str) -> bool:
+        """12-07 06:5x: 「剥线钳」 inside the clear parts box (look z 0.044) — his grasp hit the box. Every ``obj`` of the last
+        look lies within IN_BOX_M of a seen 透明零件盒 and is raised (z > IN_BOX_Z_M); no box seen: not judged."""
+        hits, boxes = self._fresh(obj), self._fresh("透明零件盒")
+        if not hits or not boxes:
+            return False
+        inside = [any(np.hypot(*(np.asarray(t.position[:2]) - np.asarray(b.position[:2]))) <= IN_BOX_M for b in boxes)
+                  and float(t.position[2]) > IN_BOX_Z_M for t in hits]
+        self.runlog.event("in_box_check", object=obj, inside=inside)
+        return all(inside)
 
     def _too_far(self, obj: str) -> float | None:
         """The nearest of ``obj`` in the last look, when farther than REACH_MAX_M from the base: his grasp from the scan pose

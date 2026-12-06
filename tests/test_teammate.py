@@ -1231,3 +1231,19 @@ def test_xsl_pick_already_in_front_of_the_user_or_too_far(make_agent, fake, monk
     assert r["ok"] is False and "太远" in r["error"] and not lent
     at["p"] = (0.30, -0.20, 0.02)
     assert agent.run_tool("pick_into_box", {"object": "焊锡丝", "box": "工作区"})["ok"] and lent
+
+
+def test_xsl_pick_refuses_an_item_inside_the_clear_box(make_agent, fake, monkeypatch):
+    """12-07 06:5x: 剥线钳 at (0.16, -0.064, z 0.044) inside the clear box; his grasp hit the box (no containers tonight)."""
+    monkeypatch.setenv("DDC_XSL_NO_CONTAINERS", "1")
+    monkeypatch.setattr(make_agent(Script()).skills.arm.__class__, "lend", lambda *a, **k: 0, raising=False)
+    agent = make_agent(Script(), xsl=True)
+    lent = []
+    monkeypatch.setattr(agent, "_lend", lambda *a, **k: lent.append(a) or {"ok": True})
+    monkeypatch.setattr(teammate, "work_zone", lambda: None)
+    pos = {"剥线钳": (0.16, -0.064, 0.044), "透明零件盒": (0.18, -0.10, 0.03)}
+    monkeypatch.setattr(agent, "_fresh", lambda obj: [SimpleNamespace(id=obj, position=np.array(pos[obj]))] if obj in pos else [])
+    r = agent.run_tool("pick_into_box", {"object": "剥线钳", "box": "工作区"})
+    assert r["ok"] is False and "透明零件盒里" in r["error"] and not lent
+    pos["剥线钳"] = (0.16, -0.064, 0.01)  # on the table beside it
+    assert agent.run_tool("pick_into_box", {"object": "剥线钳", "box": "工作区"})["ok"] and lent
