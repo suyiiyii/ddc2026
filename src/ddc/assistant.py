@@ -40,7 +40,7 @@ import time
 from pathlib import Path
 
 from . import poses, voice
-from .agent import LLM, STOP_WORDS, Agent, spoken
+from .agent import LLM, STOP_WORDS, Agent, _env_xsl, spoken
 from .backend import open_rig
 from .drawers import ROUTINES_PATH, TAUGHT_ROUTINES_PATH, DrawerBox, DrawerSkills, Inventory, load_routines
 from .perception import ColorDetector
@@ -188,6 +188,8 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
     wrist_cam = rig.cameras.get("wrist")
     moving = rig.backend != "ros-readonly"
     scan = perception == "world" and overview == "wrist" and wrist_cam is not None and drawer_routines is None and moving
+    if _env_xsl() and rig.backend == "ros" and (perception != "world" or os.environ.get("DDC_FAST") != "catalog"):
+        raise SystemExit("DDC_PROFILE=xsl 的 look 是清单识别的快照：用 --perception world 和 DDC_FAST=catalog")
     rl = runlog or RunLog()
     if perception in ("world", "vlm", "hybrid"):
         from .vlm import VLMDetector

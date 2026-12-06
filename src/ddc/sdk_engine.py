@@ -198,6 +198,8 @@ class SdkEngine:
                             self._speak(say, rest)
                     if a.on_preface:  # with on_speech_chunk: to show it only, its words are spoken already
                         a.on_preface(line)
+                elif say and a._xsl and (line := split_reply(text)[0].strip()):  # teammate mode: a line before every flow
+                    self._speak(say, line)
             elif d.type == "response.completed":
                 if called and not first and text.strip():
                     a.runlog.event("think", text=text)
@@ -227,6 +229,11 @@ class SdkEngine:
         a = self.agent
         if self._stop is not None:  # a tool asked to stop: no other call of that response runs
             return json.dumps({"ok": False, "error": self._stop}, ensure_ascii=False)
+        with self._lock:
+            heard = bool(self._pending)
+        if heard and a._xsl:  # teammate mode: a sentence while the model chose this call; a flow takes up to 80 s
+            a.runlog.event("skipped", name=name, args=args)
+            return json.dumps({"ok": False, "error": "没有执行：用户刚说了新的话，先按他说的重新决定"}, ensure_ascii=False)
         self._n += 1
         result, self._view, img = a._tool_step(name, args, self._n, self._view)
         if img is not None:  # view()'s zoom is the image in context until the world changes

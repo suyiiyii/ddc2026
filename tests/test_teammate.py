@@ -11,9 +11,10 @@ from types import SimpleNamespace
 import pytest
 
 from ddc import teammate
-from ddc.agent import TEAMMATE_TOOLS
+from ddc.agent import TEAMMATE_TOOLS, _env_engine
 
-from .test_agent import Script, make_agent  # noqa: F401 - fixture
+from .test_agent import Script, call, make_agent  # noqa: F401 - fixture
+from .test_world import fast, world_agent  # noqa: F401 - fixtures
 from .test_ros_arm import fake_ros_modules, make  # noqa: F401 - fixture
 
 FAKE = """#!{py}
@@ -477,3 +478,82 @@ def test_work_zone_and_a_thin_grip(fake, tmp_path):
     phone["execution"]["gripper_close"]["actual_m"] = 0.0015
     p.write_text(json.dumps(phone))
     assert "没夹住" in teammate.pick_result(0, since, p)["error"]
+
+
+# -- DDC_PROFILE=xsl: teammate mode ---------------------------------------------------------------
+
+OURS = {"pick", "place", "point", "inspect", "push", "slide", "pull", "nudge", "move_tcp", "go_pose", "go_home", "set_gripper",
+        "save_pose", "dry_run", "view", "history", "get_state", "height_at", "grasp_options"}
+
+
+def test_xsl_offers_look_recall_and_his_flows_only(make_agent, fake, monkeypatch):
+    sim = make_agent(Script(), xsl=True)  # no lend: the profile changes nothing
+    assert names(sim) == names(make_agent(Script()))
+    monkeypatch.setattr(sim.skills.arm, "lend", lambda *a, **k: 0, raising=False)
+    default, xsl = make_agent(Script()), make_agent(Script(), xsl=True)
+    assert {"pick", "place", "point", "move_tcp"} <= set(names(default)) and TEAMMATE_TOOLS <= set(names(default))  # unchanged
+    assert names(xsl) == ["look", "recall", "pick_into_box", "tidy_desk", "put_into_drawer", "open_drawer", "close_drawer", "drawer_lookup"]
+    system, _, image = xsl._prompt()
+    assert "工作区" in system and "做不到" in system and "place" not in system and not image
+    assert not OURS & set(names(xsl))
+    assert "没有这个工具" in xsl.run_tool("pick", {"target": "笔"})["error"]
+    assert not make_agent(Script(), xsl=True, readonly=True)._xsl
+    monkeypatch.setenv("DDC_PROFILE", "xsl")  # the env turns it on, and the engine that hears a sentence mid-run
+    assert make_agent(Script())._xsl and _env_engine() == "sdk"
+
+
+def test_xsl_uses_no_world_memory_and_never_parks(world, world_agent, fake, monkeypatch):
+    s = Script({"content": "我看一下。", "tool_calls": [call("look")]}, {"content": "桌上有四样东西。"})
+    agent = world_agent(s)
+    agent.xsl = True
+    monkeypatch.setattr(agent.skills.arm, "lend", lambda *a, **k: 0, raising=False)
+    for f in ("_world_note", "_can_pick", "_changes_text", "_leftover_order"):
+        monkeypatch.setattr(agent, f, lambda *a, f=f, **k: pytest.fail(f"xsl called {f}"))
+    monkeypatch.setattr(agent.world, "changes", lambda: pytest.fail("xsl compared snapshots"))
+    monkeypatch.setattr(agent.m, "move_to", lambda *a: pytest.fail("xsl parked the arm"))
+    whys, perceive = [], agent._perceive
+    monkeypatch.setattr(agent, "_perceive", lambda why, **kw: (whys.append(why), perceive(why, **kw))[1])
+    assert agent.handle("桌上有什么") == "桌上有四样东西。"
+    assert whys == ["utterance"]  # one snapshot for the sentence; no settle look after it
+    res = json.loads(s.requests[-1]["messages"][-1]["content"])
+    assert len(res["objects"]) == 4 and not any("can_pick" in o for o in res["objects"]) and "changes" not in res
+    assert agent._note_job is None and agent._snapping
+
+
+def test_xsl_hears_a_sentence_between_two_flows(make_agent, fake, monkeypatch):
+    from .test_sdk_engine import sdk
+
+    s = Script({"content": "先放笔。", "tool_calls": [call("pick_into_box", object="笔", box="白色小盒子")]},
+               {"content": "笔放好了，接着放胶带。", "tool_calls": [call("pick_into_box", "c2", object="胶带", box="白色小盒子")]},
+               {"content": "好，胶带不放了。"})
+    agent = make_agent(s, xsl=True)
+    said, ran = [], []
+    agent.on_speech_chunk = said.append
+    monkeypatch.setattr(agent.skills.arm, "lend", lambda cmd, timeout, on_line=None: (ran.append(cmd[2]), 0)[1], raising=False)
+    monkeypatch.setattr(teammate, "pick_result", lambda code, since: {"ok": True, "seconds": 30})
+    # the user speaks while the model chooses its second flow: that flow must not start
+    sdk(agent, s, on_request=lambda n: n == 1 and agent.sdk.interject("胶带不用了"))
+    assert agent.handle("把笔和胶带放进白色小盒子") == "好，胶带不放了。"
+    assert ran == ["笔"]
+    third = s.requests[2]["messages"]
+    assert third[-1] == {"role": "user", "content": "胶带不用了"}
+    assert "没有执行" in [m for m in third if m["role"] == "tool"][-1]["content"]
+    assert "先放笔。" in said and "笔放好了，接着放胶带。" in said  # a line before each flow
+
+
+def test_xsl_a_sentence_during_a_flow_reaches_the_model_before_the_next(make_agent, fake, monkeypatch):
+    from .test_sdk_engine import sdk
+
+    s = Script({"content": "先放笔。", "tool_calls": [call("pick_into_box", object="笔", box="工作区")]}, {"content": "好的，不放了。"})
+    agent = make_agent(s, xsl=True)
+
+    def lend(cmd, timeout, on_line=None):
+        assert agent.sdk.interject("别放了")  # said while his flow runs
+        return 0
+
+    monkeypatch.setattr(agent.skills.arm, "lend", lend, raising=False)
+    monkeypatch.setattr(teammate, "pick_result", lambda code, since: {"ok": True})
+    sdk(agent, s)
+    assert agent.handle("把笔和胶带给我") == "好的，不放了。"
+    second = s.requests[1]["messages"]
+    assert second[-1] == {"role": "user", "content": "别放了"} and json.loads(second[-2]["content"]) == {"ok": True}

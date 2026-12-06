@@ -222,6 +222,7 @@ class Console:
                     self._grab(force=True)  # a page is watching: keep the views current
                 now = time.monotonic()
                 if (getattr(agent, "fast", None) is not None and not getattr(agent, "scan_pose", None)  # a wrist scan would move the arm
+                        and not getattr(agent, "_xsl", False)  # teammate mode: only the look tool and his flows look
                         and not self._paused and now - self._last_fast >= IDLE_FAST_S):
                     self._last_fast = now
                     agent.fast.maybe_step()  # 快层: someone may move things while nobody talks; slow while idle

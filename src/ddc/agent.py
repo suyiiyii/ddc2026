@@ -45,8 +45,19 @@ def _env_confident() -> float:
     return v
 
 
+def _env_xsl() -> bool:
+    """DDC_PROFILE=xsl: teammate mode (主人 12-07「把我们自己那些复杂的世界模型、记忆等功能全部禁用掉，只使用它里面的基础功能」):
+    on the real arm the model gets look / recall and the teammate's flows only (Agent._xsl)."""
+    v = os.environ.get("DDC_PROFILE", "default")
+    if v not in ("default", "xsl"):
+        raise ValueError(f"DDC_PROFILE must be default or xsl, got {v!r}")
+    if v == "xsl" and memory_on():
+        raise ValueError("DDC_PROFILE=xsl looks in snapshots only: unset DDC_WORLD_MEMORY")
+    return v == "xsl"
+
+
 def _env_engine() -> str:
-    v = os.environ.get("DDC_AGENT_ENGINE", "native")
+    v = os.environ.get("DDC_AGENT_ENGINE", "sdk" if _env_xsl() else "native")  # xsl: a sentence mid-run reaches the model
     if v not in ("native", "sdk"):
         raise ValueError(f"DDC_AGENT_ENGINE must be native or sdk, got {v!r}")
     return v
@@ -178,6 +189,18 @@ DRAWER_TOOL_NAMES = frozenset({"pick", "place", "recall"})
 TEAMMATE_TOOLS = frozenset({"pick_into_box", "put_into_drawer", "tidy_desk"})  # teammate.tools(), real arm only
 # On the real arm these names run the teammate's drawer flow / read his memory (teammate.tools()), not our replay
 TEAMMATE_DRAWER = frozenset({"open_drawer", "close_drawer", "drawer_lookup"})
+# DDC_PROFILE=xsl on the real arm: of ours only these, then teammate.tools(); no motion of our own, no world note or view
+XSL_TOOL_NAMES = frozenset({"look", "recall"})
+XSL_SYSTEM = SYSTEM.split("你能用工具")[0] + """你的手就是队友写好的几套流程：每个工具一次只处理一样东西，自己找物体、抓取、放好，一次要 30 到 80 秒。
+你能用：look 看一眼桌上现在有什么（只是这一刻的画面，没有记忆）；pick_into_box 把一样东西放进一个盒子，box 写「工作区」就是放到用户面前的工作区（递东西给用户就放这里）；put_into_drawer 放进抽屉；open_drawer、close_drawer 开关抽屉；drawer_lookup 查抽屉记忆；tidy_desk 整理桌面；recall 查自己的操作记录和队友以前的对话。
+规则：
+- "给我 X""拿给我 X""递给我 X" = pick_into_box(object=X, box=工作区)。
+- 要处理几样东西时：不确定桌上有什么就先 look 一次，想好哪几样、各放到哪（某个盒子、工作区、某个抽屉），然后一件一件调用工具，一次一个。
+- 每次调用工具，消息内容都写一句会马上念出来的短话（20 字以内，口语）：第一次说要做什么，之后说上一件的结果和这一件要做什么，如"笔放好了，接着放胶带。"；全部做完再用一句话说结果。
+- 每次调下一个工具之前，先看用户这期间有没有说新的话（会作为新的用户消息出现）：说了"不用了""别放了""算了"就停下，剩下的不做；说"换成…""放到…"就按新的意思改剩下的计划。工具返回"没有执行：用户刚说了新的话"时，按新话重新决定。
+- 工具参数写中文描述（如 黄色大笔、白色小盒子），不是 look 清单的编号。
+- 做不到的直接说做不到：放到桌上任意指定位置或某物旁边、指给人看、凑近看、直接递到人手里、推拉挪动。能用工作区或盒子代替时提一句。
+- 涉及桌上物体时用工具，不要凭空回答；工具失败如实说原因，不要编造成功。"""
 # Read-only backend (the teammate's stack drives the arm): look, never move.
 READONLY_TOOL_NAMES = frozenset({"look", "recall", "view", "history"})
 READONLY = f"""
@@ -413,6 +436,7 @@ class Agent:
     auto_park: bool = field(default_factory=_env_auto_park)  # DDC_AUTO_PARK: _settle parks (and re-perceives) after each reply
     close_up: bool = True  # DDC_CLOSEUP: look again close up before each grasp (_close_up)
     snapshots: bool = field(default_factory=lambda: not memory_on())  # DDC_WORLD_MEMORY off: the world is the latest look (_snapshot)
+    xsl: bool = field(default_factory=_env_xsl)  # DDC_PROFILE=xsl: teammate mode, in effect on the real arm only (_xsl)
     _snap_waited: bool = True  # snapshot mode: a tool already waited for this snapshot's catalog call (or there is none)
     _utterance: str = ""  # the one being handled (a stop word in it: the arm never moves to look)
     _look_due: bool = False  # scan mode, overhearing: the utterance's look waits until a tool shows it was for us
@@ -456,6 +480,11 @@ class Agent:
         """The teammate's flows can run: the real arm (``RosArm.lend``), not read-only."""
         return not self.readonly and hasattr(self.skills.arm, "lend")
 
+    @property
+    def _xsl(self) -> bool:
+        """Teammate mode in effect: DDC_PROFILE=xsl on an arm the teammate's flows can drive."""
+        return self.xsl and self._lendable
+
     def handle(self, utterance: str) -> str:
         """Reply to speak; "" when overhearing and the utterance was not for us."""
         self._turn += 1
@@ -476,7 +505,7 @@ class Agent:
             raise
         finally:
             self._join("_heights_job")
-            if not self._snapping and (self.fast is not None or self.world.objects()):  # planning per object (~0.7 s each in the sim), off the next utterance's path
+            if not self._snapping and not self._xsl and (self.fast is not None or self.world.objects()):  # planning per object (~0.7 s each in the sim), off the next utterance's path
                 self._note_job = threading.Thread(target=self._world_note, name="world-note", daemon=True)
                 self._note_job.start()
             self.summary = self.runlog.end(reply)
@@ -564,6 +593,8 @@ class Agent:
 
     def _prompt(self) -> tuple[str, list, bool]:
         """(system prompt, the TOOLS entries offered, whether each round sees the newest overhead view)."""
+        if self._xsl:  # no motion of ours, no world note, no per-round view: the model looks with look
+            return XSL_SYSTEM + (OVERHEAR if self.overhear else ""), [t for t in TOOLS if t[0] in XSL_TOOL_NAMES] + teammate.tools(), False
         system = SYSTEM + (OVERHEAR if self.overhear else "")
         if self._snapping:
             for old, new in SNAPSHOT_LINES.items():
@@ -657,10 +688,10 @@ class Agent:
         是放在某个地方，而不是拿在手里」): put down whatever is still held, then park out of the overhead
         camera's view and look once. Returns ``reply`` with what it did (or could not do) appended.
 
-        Nothing moves when read-only, in drawer mode, halted, after a tool asked to stop, for chatter that was
+        Nothing moves in teammate mode (DDC_PROFILE=xsl), read-only, in drawer mode, halted, after a tool asked to stop, for chatter that was
         not for us, for a sentence with a stop word, or once the arm reports a fault (collision, ...). After a
         successful point only the park is skipped (DDC_AUTO_PARK=off skips the park and the look after it): the pose is the answer, but nothing stays in the hand."""
-        if (self.readonly or self.drawers or self._stopped or self.skills.arm.halted or IGNORE in reply
+        if (self._xsl or self.readonly or self.drawers or self._stopped or self.skills.arm.halted or IGNORE in reply
                 or any(w in utterance for w in STOP_WORDS)):
             return reply
         if self.m.state()["holding"]:
@@ -898,6 +929,8 @@ class Agent:
             return {"ok": False, "error": "只读模式：机械臂不能动"}
         if self.skills.arm.halted and name not in ("recall", "view", "history"):
             return {"ok": False, "error": "机械臂已急停，需要先恢复"}
+        if self._xsl and name not in XSL_TOOL_NAMES | TEAMMATE_TOOLS | TEAMMATE_DRAWER:
+            return {"ok": False, "error": "队友模式下没有这个工具"}
         if name in TEAMMATE_TOOLS and not self._lendable:
             return {"ok": False, "error": "这个工具只在真机上可用"}
         if self.drawers and name not in TEAMMATE_TOOLS and not (self._lendable and name in TEAMMATE_DRAWER):
@@ -1043,7 +1076,7 @@ class Agent:
     def _describe(self, t: Track) -> dict:
         out = {"id": t.id, "name": t.name or "命名中", "name_confidence": round(float(t.name_confidence), 2),
                "position_m": [round(float(v), 3) for v in t.position], "size_cm": t.size_cm(),
-               **({"can_pick": v} if (v := self._can_pick(t, plan=self.fast is not None)) is not None else {})}
+               **({"can_pick": v} if not self._xsl and (v := self._can_pick(t, plan=self.fast is not None)) is not None else {})}
         if text := t.attributes.get("text"):
             out["text"] = text  # printed on the object: the strongest identity evidence
         if t.pending:
@@ -1086,7 +1119,7 @@ class Agent:
             out["note"] = "画面有变化，正在重新认，这份清单可能不是最新的"
         if unreg := getattr(self.fast, "unregistered", None):
             out["unregistered"] = unreg  # 桌上多出来的清单外东西：不认识、不能抓
-        if self._snapping and (diff := self._changes_text()):
+        if self._snapping and not self._xsl and (diff := self._changes_text()):
             out["changes"] = diff + "（和上一次看相比）"
         return out
 
