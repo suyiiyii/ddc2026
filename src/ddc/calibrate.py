@@ -194,7 +194,7 @@ def main(argv=None) -> int:
                 return 1
         if args.backend == "sim":
             if eye_in_hand:
-                T = make_transform(top_down_rotation(0.0), (*rig.world.cfg.board_xy, 0.15)) @ invert(robot.T_FLANGE_TCP)
+                T = make_transform(top_down_rotation(0.0), (*rig.world.cfg.board_xy, 0.15 - robot.FINGER_EXT_M)) @ invert(robot.T_FLANGE_TCP)  # flange as with stock fingers
                 nominal = rig.arm.solve_ik(T)
             else:
                 nominal = SIM_OVERHEAD_NOMINAL

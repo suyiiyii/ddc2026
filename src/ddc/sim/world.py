@@ -99,7 +99,11 @@ def _calibrated_wrist(offset: tuple, look_ahead: float, n: int) -> np.ndarray:
 
     w = SimWorld(SceneConfig(board="table", objects=[], wrist_offset=offset, wrist_look_ahead=look_ahead))
     try:
-        nominal = w.arm.solve_ik(make_transform(top_down_rotation(0.0), (*w.cfg.board_xy, 0.15)) @ invert(robot.T_FLANGE_TCP))
+        # Flange (so the wrist camera) where it was over the board with stock fingers: a finger sleeve only lowers the
+        # TCP; asking TCP 0.15 with a 5 cm sleeve is out of top-down reach (no IK -> NaN controls, 0/20 views).
+        nominal = w.arm.solve_ik(make_transform(top_down_rotation(0.0), (*w.cfg.board_xy, 0.15 - robot.FINGER_EXT_M)) @ invert(robot.T_FLANGE_TCP))
+        if nominal is None:
+            raise RuntimeError("sim wrist calibration: no top-down pose over the board")
         samples = calib.collect(w.arm, w.cameras["wrist"], nominal, n=n)
         if len(samples) < 12:  # same acceptance as python -m ddc.calibrate
             raise RuntimeError(f"sim wrist calibration saw the board in only {len(samples)}/{n} poses")

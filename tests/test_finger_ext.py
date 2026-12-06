@@ -50,3 +50,23 @@ def test_constants_shift_by_exactly_ext_and_the_sim_grows_sleeves_only_then():
     # closed fingers: inner faces on the pad plane (x 0), 6 mm thick outward, 18 mm wide, from the stock tip to the new one
     assert lo1 == pytest.approx([0.0, -0.009, 0.1425], abs=1e-4) and hi1 == pytest.approx([0.006, 0.009, 0.1925], abs=1e-4)
     assert lo2 == pytest.approx([-0.006, -0.009, 0.1425], abs=1e-4) and hi2 == pytest.approx([0.0, 0.009, 0.1925], abs=1e-4)
+
+
+RIG = """
+import numpy as np
+from ddc import backend
+rig = backend.open_rig("sim", scene="real")
+try:
+    T = rig.T_base_wrist()()
+    assert T.shape == (4, 4) and np.isfinite(T).all(), T
+    print("ok")
+finally:
+    rig.close()
+"""
+
+
+def test_sim_rig_calibrates_the_wrist_camera_with_a_sleeve():
+    """The sim console's startup (12-06 crash): wrist calibration over the board must still find poses with ext 0.05."""
+    env = {**os.environ, "DDC_FINGER_EXT_M": "0.05"}
+    p = subprocess.run([sys.executable, "-c", RIG], env=env, capture_output=True, text=True, timeout=300)
+    assert p.returncode == 0 and "ok" in p.stdout, p.stderr[-2000:]
