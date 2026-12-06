@@ -146,7 +146,7 @@ def test_placed_object_can_be_picked_up_again(feas):
     """A spot is taken only if it can be gripped again 1 cm either way (perception error), inside the
     0.42 m ring that pick also keeps to. Where the arm cannot reach down, the spot is refused."""
     shape = box(0, 0, 0.06, 0.03)[:, :2]
-    xy, ap, _, _ = plan_place(np.array([[0.415, 0.0], [0.405, 0.0]]), 0.02, 0.0, shape, 0.0, 0.03, {}, feas)
+    xy, ap, _ = plan_place(np.array([[0.415, 0.0], [0.405, 0.0]]), 0.02, 0.0, shape, 0.0, 0.03, {}, feas)
     np.testing.assert_allclose(xy, (0.405, 0.0), atol=1e-9)  # 0.415 + 1 cm is out of the ring: a later pick would refuse it
     for s in (-1, 0, 1):
         assert isinstance(feas.top_down(xy + s * REGRASP_MARGIN * xy / np.hypot(*xy), grasp_heights(0.02)[0], ap.yaw), Approach)
@@ -157,7 +157,7 @@ def test_placed_object_can_be_picked_up_again(feas):
 def test_place_keeps_the_footprint_and_fingers_off_others(feas):
     other = {"B": box(0.30, 0.0, 0.04, 0.04)}
     shape = box(0, 0, 0.03, 0.06)[:, :2]  # 6 cm along y, gripped across its 3 cm (yaw 0: fingers along x)
-    xy, _, _, _ = plan_place(np.array([[0.30, 0.0], [0.30, 0.05], [0.30, 0.10]]), 0.02, 0.0, shape, 0.0, 0.03, other, feas)
+    xy, _, _ = plan_place(np.array([[0.30, 0.0], [0.30, 0.05], [0.30, 0.10]]), 0.02, 0.0, shape, 0.0, 0.03, other, feas)
     np.testing.assert_allclose(xy, (0.30, 0.10))  # 5 cm off: its 3 cm half-length would reach 1 cm of B
     res = plan_place(np.array([[0.30, 0.0]]), 0.02, 0.0, shape, 0.0, 0.03, other, feas)
     assert isinstance(res, Failure) and res.reason == "no_spot"
@@ -168,16 +168,14 @@ def walls(gap, cx=0.30, z=0.05):
     return {"L": box(cx - gap - 0.01, 0.0, 0.02, 0.20, z), "R": box(cx + gap + 0.01, 0.0, 0.02, 0.20, z)}
 
 
-def test_place_opens_as_wide_as_the_gap_allows(feas):
+def test_place_checks_the_release_sweep_at_held_width_plus_1cm(feas):
     """real-owner 2026-12-06: fingers fixed at +3 cm came 0.2 mm off the scissors and the tape was refused though
-    it fitted. The opening shrinks to the gap (down to +1 cm); the object itself still keeps 1 cm off everything."""
-    shape = box(0, 0, 0.03, 0.06)[:, :2]  # gripped across its 3 cm (yaw 0: fingers along x)
+    it fitted. L1 lets go at the fingers' width + 1 cm and the planner checks that sweep; the object itself still
+    keeps 1 cm off everything."""
+    shape = box(0, 0, 0.03, 0.06)[:, :2]  # held across its 3 cm (yaw 0: fingers along x)
     spot = np.array([[0.30, 0.0]])
-    assert plan_place(spot, 0.02, 0.0, shape, 0.0, 0.03, {}, feas)[3] == pytest.approx(0.06)  # room: +3 cm as before
-    # Fingers at +1 cm reach 3.2 cm out, + 1 cm clearance: a wall 4.45 cm out leaves room for that only.
-    near = walls(0.0445)
-    xy, _, _, open_w = plan_place(spot, 0.02, 0.0, shape, 0.0, 0.03, near, feas)
-    assert open_w == pytest.approx(0.04)
+    near = walls(0.0445)  # fingers at +1 cm reach 3.2 cm out, + 1 cm clearance: 4.2 cm
+    xy, _, _ = plan_place(spot, 0.02, 0.0, shape, 0.0, 0.03, near, feas)
     assert np.linalg.norm((shape + xy)[:, None] - np.concatenate(list(near.values()))[None, :, :2], axis=2).min() >= 0.01
     res = plan_place(spot, 0.02, 0.0, shape, 0.0, 0.03, walls(0.039), feas)  # the object fits (2.4 cm), no fingers do
     assert isinstance(res, Failure) and res.reason == "no_spot"
@@ -185,10 +183,10 @@ def test_place_opens_as_wide_as_the_gap_allows(feas):
 
 def test_carried_object_turns_to_fit_a_gap_along_its_fingers(feas):
     """Carrying, the gripper may turn up to 90 deg (a hand turns to slide its fingers into a slot): a 3 cm square
-    between walls 2.6 cm out fits (1.1 cm clear) but no fingers across the gap do, even at +1 cm; fingers along it do."""
+    between walls 2.6 cm out fits (1.1 cm clear) but no fingers across the gap do; fingers along it do."""
     shape = box(0, 0, 0.03, 0.03)[:, :2]
     near = walls(0.026)
-    xy, ap, _, open_w = plan_place(np.array([[0.30, 0.0]]), 0.02, 0.0, shape, 0.0, 0.03, near, feas, j6=0.0)
+    xy, ap, _ = plan_place(np.array([[0.30, 0.0]]), 0.02, 0.0, shape, 0.0, 0.03, near, feas, j6=0.0)
     assert abs(wrap(ap.yaw)) >= np.radians(60)  # turned (which way and how far: the j6 limit and the walls' grid)
     unturned = plan_place(np.array([[0.30, 0.0]]), 0.02, 0.0, shape, 0.0, 0.03, near, feas)  # θ / θ+π only: fingers across
     assert isinstance(unturned, Failure) and unturned.reason == "no_spot"
@@ -196,18 +194,33 @@ def test_carried_object_turns_to_fit_a_gap_along_its_fingers(feas):
     t = ap.yaw
     R = np.array([[np.cos(t), -np.sin(t)], [np.sin(t), np.cos(t)]])
     assert np.linalg.norm((shape @ R.T + xy)[:, None] - W[None], axis=2).min() >= 0.01  # the object turned with it
-    h = open_w / 2 + 0.012  # FINGER_T
+    h = (0.03 + 0.01) / 2 + 0.012  # held width + 1 cm, FINGER_T
     f = np.mgrid[-h : h + 1e-9 : 0.002, -0.0075 : 0.0075 + 1e-9 : 0.0025].reshape(2, -1).T @ R.T + xy
     assert np.linalg.norm(f[:, None] - W[None], axis=2).min() >= 0.01
 
 
+def test_turning_never_eats_the_unturned_search(feas):
+    """Review 2026-12-06: 13 headings per spot spent the 40-check budget on 3 spots at the rim (no IK for a 15 cm
+    top) and missed a plain spot further down the list. Every spot is tried as carried first."""
+    shape = box(0, 0, 0.03, 0.06)[:, :2]
+    a = np.radians(np.linspace(-40, 40, 9))
+    spots = np.vstack([np.c_[0.415 * np.cos(a), 0.415 * np.sin(a)], [[0.30, 0.0]]])
+    xy, ap, spot = plan_place(spots, 0.15, 0.0, shape, 0.0, 0.03, {}, feas, j6=0.0)
+    np.testing.assert_allclose(spot, (0.30, 0.0))
+    assert abs(wrap(ap.yaw)) < 1e-9  # not turned
+
+
 def test_grasp_opens_as_wide_as_the_gap_allows(feas):
-    """Same for picking: the finger landing spots decide the opening, +3 cm where there is room."""
-    bar = box(0.30, 0.0, 0.03, 0.12)  # 12 cm along y: gripped across x only
+    """Same for picking: the finger landing spots decide the opening, +3 cm where there is room, narrower only past
+    things lower than the object (a taller one may lie on it: clutter-2, the notebook on the box)."""
+    bar = box(0.30, 0.0, 0.03, 0.12, z=0.03)  # 12 cm along y: gripped across x only; fingertips 1.5 cm down
     assert all(c.open_w == pytest.approx(c.width + 0.03) for c in plan_grasp(bar, {}, feas))
-    plan = plan_grasp(bar, walls(0.0325), feas)  # an open finger reaches <= 0.032 m out at +1 cm, >= 0.035 m at +2 cm (width 2.6-3 cm)
+    low = walls(0.0325, z=0.025)  # an open finger reaches <= 0.032 m out at +1 cm, >= 0.035 m at +2 cm (width 2.6-3 cm)
+    plan = plan_grasp(bar, low, feas)
     assert isinstance(plan, list) and plan[0].open_w == pytest.approx(plan[0].width + 0.01)
-    plan = plan_grasp(bar, walls(0.025), feas)  # no room even at +1 cm
+    plan = plan_grasp(bar, walls(0.0325, z=0.05), feas)  # taller than the bar: as with a fixed +3 cm
+    assert isinstance(plan, Failure) and plan.reason == "crowded"
+    plan = plan_grasp(bar, walls(0.025, z=0.025), feas)  # no room even at +1 cm
     assert isinstance(plan, Failure) and plan.reason == "crowded"
 
 
@@ -257,8 +270,16 @@ def test_clutter_seed2_covered_only_what_lies_under_something():
             assert not (isinstance(v, Failure) and v.reason == "covered"), (name, v)
         assert isinstance(verdict("tweezers"), Failure)  # under the cable and the red tape (and 3 mm thin anyway)
         v = verdict("rdk_x5_box")  # the notebook lies on it: no grip, and it is named
-        # Or, opening only +1 cm (2026-12-06), the fingers fit beside the notebook at the box's far corner, 0.435 m out.
-        assert isinstance(v, Failure) and (v.reason in ("covered", "crowded") and v.detail["by"] == "notebook" or v.reason == "out_of_reach")
+        assert isinstance(v, Failure) and v.reason in ("covered", "crowded") and v.detail["by"] == "notebook"
+
+        class Reach:  # reach never decides: no grip on the box at all (a +1 cm opening once gripped it under the notebook)
+            ws = sk.feas.ws
+
+            def top_down(self, xy, *a, **k):
+                return Approach((float(xy[0]), float(xy[1])), 0.0, np.zeros(6), np.zeros(6))
+
+        v = plan_grasp(pts["rdk_x5_box"], {k: q for k, q in pts.items() if k != "rdk_x5_box"}, Reach(), 50)
+        assert isinstance(v, Failure) and v.detail["by"] == "notebook"
     finally:
         rig.close()
 

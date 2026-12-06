@@ -344,12 +344,12 @@ def test_leftover_goes_user_then_back_and_the_arm_parks(world, make_agent):
     p0 = world.object_pose("red_block")[:2, 3].copy()
     real, tries = agent.skills.release_at, []
 
-    def release_at(target, open_w=None, yaw=None):  # the asked spot and the whole user zone fail, the pick-up spot works
+    def release_at(target, yaw=None):  # the asked spot and the whole user zone fail, the pick-up spot works
         tries.append(np.asarray(target)[:2].copy())
         if np.linalg.norm(tries[-1] - p0) > 0.008:  # the zone's near edge is 1.6 cm from it
             agent.skills._refused = "NO_SOLUTION"
             return False
-        return real(target, open_w, yaw)
+        return real(target, yaw)
 
     agent.skills.release_at = release_at
     reply = agent.handle("把红色方块放到我的右上角")
@@ -364,7 +364,7 @@ def test_nothing_works_says_it_still_holds_it(make_agent):
     s = Script({"tool_calls": [call("pick", target="红色方块")]}, {"content": "拿起来了。"})
     agent = make_agent(s)
 
-    def nowhere(target, open_w=None, yaw=None):
+    def nowhere(target, yaw=None):
         agent.skills._refused = "NO_SOLUTION"
         return False
 
@@ -378,12 +378,12 @@ def test_user_zone_is_an_area_but_exact_spots_are_not(make_agent):
     assert agent.run_tool("pick", {"target": "红色方块"})["ok"]
     real, tries = agent.skills.release_at, []
 
-    def release_at(target, open_w=None, yaw=None):  # the zone centre has no IK, as in the real scene (2026-12-05)
+    def release_at(target, yaw=None):  # the zone centre has no IK, as in the real scene (2026-12-05)
         tries.append(np.asarray(target)[:2].copy())
         if len(tries) == 1:
             agent.skills._refused = "NO_SOLUTION"
             return False
-        return real(target, open_w, yaw)
+        return real(target, yaw)
 
     agent.skills.release_at = release_at
     res = agent.run_tool("place", {"where": "user"})
@@ -420,12 +420,12 @@ def test_settle_stops_on_an_arm_fault_and_never_raises(world, make_agent):
         return st
 
     agent.skills.arm.status = collided
-    agent.skills.release_at = lambda target, open_w=None, yaw=None: pytest.fail("moved after a collision")
+    agent.skills.release_at = lambda target, yaw=None: pytest.fail("moved after a collision")
     reply = agent.handle("把红色方块拿起来")
     assert "碰撞防护触发" in reply and "还拿着" in reply and agent.skills.holding
     agent.skills.arm.status = status
 
-    def broken(target, open_w=None, yaw=None):
+    def broken(target, yaw=None):
         raise RuntimeError("CAN bus down")
 
     agent.skills.release_at = broken

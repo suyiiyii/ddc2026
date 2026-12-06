@@ -255,7 +255,7 @@ def main(argv=None):
                     c = plan[0]
                     z0 = w.object_pose(name)[2, 3]
                     s0 = w.time
-                    held = sk.grasp(c.point, c.width, c.yaw)
+                    held = sk.grasp(c.point, c.width, c.yaw, open_w=c.open_w)
                     rise = w.object_pose(name)[2, 3] - z0
                     rec.update(ok=bool(rise >= LIFT_M), held=bool(held), rise_m=round(float(rise), 4), grasp_sim_s=round(w.time - s0, 2),
                                point=[round(float(x), 4) for x in c.point], yaw_deg=round(math.degrees(c.yaw), 1), width=round(c.width, 4))
