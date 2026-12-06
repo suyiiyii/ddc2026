@@ -356,7 +356,7 @@ class WorldModel:
             else:
                 t.located = replace(t.located, position=at, aim=at, footprint=None)
             t.cover, t.jump = _keys(footprint_xy(t.located)), None
-            t.present, t.missed, t.last_seen = True, 0, time.time()
+            t.present, t.missed, t.last_seen, t.source = True, 0, time.time(), "place"
             t.mask = None  # it was drawn where the object used to be; the next frame brings the new one
             self._emit("placed", t)
 

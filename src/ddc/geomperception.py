@@ -42,7 +42,7 @@ from scipy.ndimage import find_objects
 
 from . import robot
 from .occupancy import ELEVATED_M, HeightMap, above, arm_line, base_xyz, fit_plane, height
-from .world import APPEARANCE_SAME, GONE_STANDING, Segment, Track, YoloeFastPerception, _claimed, _hidden, _similarity, appearance, segment_of
+from .world import APPEARANCE_SAME, GONE_STANDING, MISS_LIMIT, Segment, Track, YoloeFastPerception, _claimed, _hidden, _similarity, appearance, segment_of
 
 MIN_OBJECT_M2 = 1.5e-4  # a standing region smaller than 1.5 cm² is noise (a depth speck, a cable edge)...
 SMALL_OBJECT_M2 = 0.3e-4  # ...unless it is 0.3 cm² or more and a YOLOE mask is about it (a screw, a nut)
@@ -62,6 +62,8 @@ CLEAR_M2 = 5e-4  # twice that if smaller than 5 cm² (real black cloth: blobs of
 
 class GeometryFastPerception(YoloeFastPerception):
     """Geometry-first fast layer; ``detector`` (YOLOE) only seeds splits of touching objects and adds flat ones."""
+
+    miss_limit = MISS_LIMIT  # passes an object is missing (``absent``, not hidden) before it is gone
 
     def __init__(self, world, camera, detector, T_base_cam, arm, workspace, stride: int = 2, **kw):
         super().__init__(world, camera, detector, T_base_cam, arm, workspace, **kw)
@@ -126,7 +128,8 @@ class GeometryFastPerception(YoloeFastPerception):
         before = set(self.world.tracks)
         claimed = _claimed(segs, frame)
         self.ids = self.world.observe(segs, source=f"{self.name}@{frame.timestamp:.2f}", frame=frame,
-                                      hidden=lambda t: _hidden(t, frame, T, claimed) or self.unseen(t), absent=self.absent, T_base_cam=T, assign=assign)
+                                      hidden=lambda t: _hidden(t, frame, T, claimed) or self.unseen(t), absent=self.absent, T_base_cam=T, assign=assign,
+                                      miss_limit=self.miss_limit)
         for k, c, s, p in zip(self.ids, cells, segs, partial):
             if self.world.tracks[k].located is s.located:  # observe took this view (not a partial one it kept out)
                 self.footprint[k] = (c, s.located.position.copy())

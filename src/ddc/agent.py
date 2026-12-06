@@ -1185,8 +1185,34 @@ class Agent:
         return self.world.frame_T if self.world.frame_T is not None else self.skills._T_overhead()
 
     def _others(self, skip: str | None) -> dict[str, np.ndarray]:
-        """Points of every object on the table except ``skip`` and the held one."""
-        return {t.id: self._points(t) for t in self.world.objects() if t.id not in (skip, self.world.held)}
+        """Points of every object on the table except ``skip`` and the held one, each as far as it is still seen."""
+        return {t.id: self._confirmed(t, self._points(t)) for t in self.world.objects() if t.id not in (skip, self.world.held)}
+
+    def _confirmed(self, t: Track, P: np.ndarray) -> np.ndarray:
+        """``t``'s points ``P`` as an obstacle. Seen in the latest look or close up since (or put down by the arm and not
+        missed since): all. Else only where the latest look's depth stands clear of the table along that point's ray, and
+        no higher than that surface: a stale track never blocks a fresh one (real 2026-12-06 run 20261206-203556: a
+        白色卡片 from an old catalog call "压着" the free 斜口钳 next to it). Out of that view or no depth: kept (no evidence)."""
+        frame = self.world.frame
+        if (self.world.frame_seq in (t.frame_seq, self._close.get(t.id, (None,))[0]) or (t.source == "place" and not t.missed)
+                or frame is None or not len(P)):
+            return P
+        T = self._frame_T()
+        p = transform_points(invert(T), P)
+        H, W = frame.depth_m.shape
+        front = p[:, 2] > 0
+        uv = np.full((len(P), 2), -1)
+        uv[front] = np.round(frame.intrinsics.project(p[front])).astype(int).reshape(-1, 2)
+        ok = (uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)
+        ok[ok] = frame.depth_m[uv[ok, 1], uv[ok, 0]] > 0
+        u, v = uv[ok, 0], uv[ok, 1]
+        surf = np.full(len(P), np.inf)
+        surf[ok] = transform_points(T, frame.intrinsics.deproject(u, v, frame.depth_m[v, u]))[:, 2]
+        pl = self._table_plane()
+        keep = ~ok | (surf - (P[:, 0] * pl[0] + P[:, 1] * pl[1] + pl[2]) > 2 * ELEVATED_M)  # over the depth noise
+        P = P[keep].copy()
+        P[:, 2] = np.minimum(P[:, 2], surf[keep])
+        return P
 
     def _grasp_plan(self, t: Track, n: int = 3, net: bool = False):
         return planning.plan_grasp(self._points(t), self._others(t.id), self.skills.feas, n,

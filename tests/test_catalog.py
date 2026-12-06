@@ -360,3 +360,65 @@ def test_real_look_pose_keeps_what_lies_under_the_gripper(caplog):
     assert len(segs) == 1, caplog.text
     assert np.linalg.norm(segs[0].located.position[:2] - [0.28, 0.02]) < 0.03
     assert fl.notes[0].startswith("white_box") and "depth" in fl.notes[0]
+
+
+def test_a_ghost_the_calls_stop_reporting_is_retired_and_never_blocks(caplog):
+    """Real 2026-12-06 run 20261206-203556: one catalog call saw a 白色卡片 D next to the 斜口钳 J; later calls never
+    reported D, yet it stayed (its spot still stood: J) and planning said J was 「被 D（白色卡片）压着」 while J lay free.
+    A call that sees D's spot and does not report it is a miss, two in a row and D is gone; meanwhile D counts as an
+    obstacle only where the height map stands now, no higher than it reads."""
+    import logging
+
+    from ddc import planning
+    from ddc.agent import Agent
+
+    pliers = catalog.Entry("cutters", "斜口钳", "pliers", "blue pliers", (0.16, 0.055, 0.018))
+    card = catalog.Entry("white_card", "白色卡片", "white card", "white card", (0.085, 0.055, 0.003))
+    J, D = (0.30, 0.46, -0.04, 0.015, 0.012), (0.33, 0.415, -0.075, -0.03, 0.02)
+    bench = Bench((*J, (30, 30, 200)), (*D, (240, 240, 240)))  # t0: a white thing on J's edge
+    say = [[("cutters", J), ("white_card", D)]]
+    world, fl = _layer(bench, lambda: say[0])
+    fl.entries, fl._by_id = [pliers, card], {"cutters": pliers, "white_card": card}
+    _call(fl)
+    j, d = (next(t for t in world.objects() if t.category == k) for k in ("cutters", "white_card"))
+
+    def obstacle(t):
+        return Agent._confirmed(SimpleNamespace(world=world, _close={}, _frame_T=lambda: world.frame_T, _table_plane=Agent._table_plane), t,
+                                planning.track_points(t, world.frame, T_DOWN, world.frame_seq))
+
+    bench.boxes.pop()  # t1: it is gone; the calls report J only, D's spot shows J and the table
+    say[0] = [("cutters", J)]
+    with caplog.at_level(logging.INFO, logger="ddc.catalog"):
+        _call(fl)
+        assert world.get(d.id) is not None and d.missed == 1  # one miss is VLM flakiness
+        Pj = planning.track_points(j, world.frame, T_DOWN, world.frame_seq)
+        stale = planning.track_points(d, world.frame, T_DOWN, world.frame_seq)  # its old footprint at its old top
+        assert planning.covered_by(Pj, {d.id: stale}) == d.id  # what planning said on the board
+        Pd = obstacle(d)
+        assert planning.covered_by(Pj, {d.id: Pd}) is None  # only J's own height stands there now
+        assert (Pd[:, 2] <= np.percentile(Pj[:, 2], 80) + 0.002).all()  # no grip finds D over J either
+        assert len(Pd) < len(stale)  # its part on the bare table is gone
+        np.testing.assert_array_equal(obstacle(j), Pj)  # J, seen now, is taken whole
+        _call(fl)
+    assert world.get(d.id) is None and world.get(j.id) is not None  # two calls in a row: D is gone
+    assert any(e["kind"] == "gone" and e["id"] == d.id for e in world.events)
+    assert f"catalog {d.id} (白色卡片)" in caplog.text and "gone" in caplog.text
+
+
+def test_an_object_out_of_the_calls_view_is_not_missed():
+    """The wrist camera turned away: a call that does not see an object's spot says nothing about it."""
+    bench = Bench((0.27, 0.33, 0.05, 0.11, 0.03, (200, 30, 30)))
+    say = [[("tape", (0.27, 0.33, 0.05, 0.11, 0.03))]]
+    world, fl = _layer(bench, lambda: say[0])
+    _call(fl)
+    (t,) = world.objects()
+    say[0] = []
+    fl.T = _shifted(-0.25)  # the frame now covers x < 0.25 m: the tape's spot (x 0.30) is out of it
+    for _ in range(3):
+        _call(fl)
+        assert fl.unseen(t)
+    assert world.get(t.id) is not None and t.missed == 0
+    fl.T = T_DOWN  # back in view and still not reported: missed, then gone
+    for _ in range(2):
+        _call(fl)
+    assert world.get(t.id) is None

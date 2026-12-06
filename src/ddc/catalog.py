@@ -23,6 +23,7 @@ import logging
 import re
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -31,12 +32,13 @@ import numpy as np
 from scipy.ndimage import label
 
 from . import robot
+from .geometry import transform_points
 from .geomperception import GeometryFastPerception
 from .interfaces import RGBDFrame
 from .occupancy import CELL_M, X_RANGE, Y_RANGE, arm_line, base_xyz
 from .perception import Detection, Located, locate
 from .vlm import VLMError, downscale
-from .world import Segment, appearance, box_mask, crop, segment_of
+from .world import Segment, appearance, box_mask, crop, footprint_xy, segment_of
 
 log = logging.getLogger(__name__)
 
@@ -245,6 +247,7 @@ SETTLE_S = 20.0  # look waits at most this long for a catalog call when the worl
 UNREG_TOP_M = 0.03  # 未登记: standing this high (black cloth wrinkles reach ~2 cm) ...
 UNREG_M2 = 30e-4  # ... over this much area (a cable is narrower) ...
 UNREG_SAME_M = 0.03  # ... at the same spot in two catalog calls in a row, with no catalog item on it
+MISSES = 2  # catalog calls in a row that cover an object's spot and do not report it: it is gone (one is VLM flakiness)
 
 
 class CatalogFastPerception(GeometryFastPerception):
@@ -256,7 +259,9 @@ class CatalogFastPerception(GeometryFastPerception):
     calling the same object (by place and look, the world model's matching) something else does not rename it (two amber
     tapes: the model's colour word flips between calls). Identity is the entry: an entry has at most ``count`` objects, a
     sighting of one at its count is the known one wherever it lands (a wrist camera seen from another pose lifts it
-    elsewhere), never a second object (real 2026-12-06: two 白盒子, 键帽块 and 白色卡片 after the arm moved). ``settle`` waits for the call in flight (look: empty world, or
+    elsewhere), never a second object (real 2026-12-06: two 白盒子, 键帽块 and 白色卡片 after the arm moved). An object
+    the call does not report although its spot is in view (``unseen``) is missing; ``MISSES`` such calls in a row and it is
+    gone (real 2026-12-06 run 20261206-203556: a 白色卡片 seen once stayed for minutes and "压着" the free 斜口钳 next to it). ``settle`` waits for the call in flight (look: empty world, or
     the item asked for missing). YOLOE (``detector``) masks the found boxes when one fits, and serves the close-up."""
 
     def __init__(self, world, camera, detector, T_base_cam, arm, workspace, vlm=None, entries=(), **kw):
@@ -275,6 +280,9 @@ class CatalogFastPerception(GeometryFastPerception):
         self.vlm_seconds = 0.0
         self.unregistered: list[dict] = []  # 未登记 bumps reported: {"position_m", "size_cm"}
         self._bumps: list[np.ndarray] = []  # last call's candidates (base xy)
+        self.miss_limit = MISSES
+        self._seen: tuple | None = None  # (frame, T_base_cam) of the call being merged
+        self._dropped: set[str] = set()  # entries that call reported but whose box was dropped on the way
 
     @property
     def refreshing(self) -> bool:
@@ -345,6 +353,7 @@ class CatalogFastPerception(GeometryFastPerception):
             found, _ = find(self.vlm, frame.rgb, self.entries)
             self.vlm_seconds = time.monotonic() - t0
             segs, cells, ents = self.instances_of(frame, T, found)
+            n_found, n_kept = Counter(k for k, _ in found), Counter(e.id for e in ents)
             with self._mx:
                 # The arm picked or put something down while the model looked: the frame shows the old bench (a picked
                 # object would come back as a ghost where it lay). Drop it; the next step looks again.
@@ -359,7 +368,16 @@ class CatalogFastPerception(GeometryFastPerception):
                 notes = [n for n, k in zip(self.notes, keep) if k]
                 segs, cells, ents, assign = ([x for x, k in zip(v, keep) if k] for v in (segs, cells, ents, assign))
                 before = {k: (t.name, t.category, t.attributes) for k, t in self.world.tracks.items() if t.category}
+                present = {k for k, t in self.world.tracks.items() if t.present}
+                self._seen, self._dropped = (frame, T), {k for k in n_found if n_found[k] > n_kept[k]}
                 self.merge(frame, T, segs, cells, [False] * len(segs), assign)
+                for k in present - set(self.ids):
+                    t = self.world.tracks[k]
+                    if not t.present:
+                        log.info("catalog %s (%s) at %s: gone, not reported by %d calls in a row that saw its spot", k, t.name,
+                                 np.round(t.position, 3).tolist(), self.miss_limit)
+                    elif t.missed:
+                        log.info("catalog %s (%s): not reported though its spot is in view (%d/%d)", k, t.name, t.missed, self.miss_limit)
                 with self.world.changed:
                     for k, e in zip(self.ids, ents):
                         t = self.world.tracks[k]
@@ -381,6 +399,26 @@ class CatalogFastPerception(GeometryFastPerception):
             with self.done:
                 self.calls += 1
                 self.done.notify_all()
+
+    def unseen(self, t) -> bool:
+        """This call's frame says nothing about ``t``: under half of its footprint (at its top) projects into the frame
+        onto a depth reading no nearer than it (out of view, a depth hole, the arm or the fingers in front)."""
+        frame, T = self._seen
+        xy = footprint_xy(t)
+        p = transform_points(np.linalg.inv(T), np.c_[xy, np.full(len(xy), t.located.top_z)])
+        H, W = frame.depth_m.shape
+        front = p[:, 2] > 0
+        uv = np.full((len(p), 2), -1)
+        uv[front] = np.round(frame.intrinsics.project(p[front])).astype(int).reshape(-1, 2)
+        ok = (uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)
+        d = np.zeros(len(p))
+        d[ok] = frame.depth_m[uv[ok, 1], uv[ok, 0]]
+        return float(((d > OWN_FINGERS_M) & (d > p[:, 2] - 0.02)).mean()) < 0.5
+
+    def absent(self, t) -> bool:
+        """``t`` was not reported by this call (its spot in view: ``unseen``): a miss. Not when the model reported its
+        entry and the box was dropped on the way (no depth, in the hand): the model saw it."""
+        return t.category not in self._dropped
 
     def _assign(self, segs: list[Segment], ents: list[Entry]) -> tuple[list[str | None], list[bool]]:
         """Identity by entry: which known object each sighting is (None: a new one or the world model's place matching),
