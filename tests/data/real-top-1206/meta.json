@@ -37,5 +37,27 @@
  "arm_over_tape": [
   "arm-a",
   "arm-b"
- ]
+ ],
+ "three_tapes": [
+  "three-a",
+  "three-b"
+ ],
+ "tapes3_assumed": [
+  [
+   0,
+   0.10015,
+   0.0
+  ],
+  [
+   0,
+   -0.10015,
+   0.0
+  ],
+  [
+   0.2031,
+   0.0418,
+   -0.0099
+  ]
+ ],
+ "note3": "three-*: 20:4x, a third tape stuck on the table cloth (px ~ (778, 268)); its base position is the median over 20 frames of the 2-anchor pose (not measured), so the 3-anchor check is consistency, not accuracy"
 }

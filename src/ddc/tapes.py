@@ -33,6 +33,9 @@ TAPE_H_M = (0.005, 0.02)  # the tapes' height above the table plane: the plate (
 FLAT_M = 0.005  # a tape lies flat on the plate: its depth and the plate around it agree (a keycap stands above the table)
 PAIR_M = 0.015  # the pair's spacing may differ this much from the measured one
 PAIR_DH_M = 0.005  # both on the same plate
+TABLE_H_M = (-0.002, 0.005)  # a tape stuck on the table cloth (overhead_tapes rows 2..)
+SEARCH_M = 0.05  # an anchor is looked for this far around where the base pair (or the last pose) puts it
+TABLE_TOL_M = 0.005  # a table tape further than this from where the base pair puts it was moved: not used
 RING_PX = 5  # the plate around a tape, in pixels
 PLANE_TOL_M = 0.004
 NEAR_M = 0.5  # plane points: within this of a red candidate (the floor beside the bench is ~0.7 m lower)
@@ -109,28 +112,41 @@ def fit_plane(pts: np.ndarray, tol: float = PLANE_TOL_M, iters: int = 300, seed:
     return n, d, float(inl.mean()), float(np.sqrt(np.mean(r[inl] ** 2)))
 
 
-def pose_from(n: np.ndarray, d: float, pa: np.ndarray, pb: np.ndarray, PA: np.ndarray, PB: np.ndarray) -> np.ndarray:
-    """``T_base_cam`` from the table normal ``n`` (camera frame; it is base z) and the tapes at ``pa``, ``pb`` (camera
-    frame) known at ``PA``, ``PB`` (base frame): the tape direction on the table fixes yaw, the tapes the translation."""
+def anchor_names(n: int) -> list[str]:
+    """``overhead_tapes`` rows: the two base-plate tapes (+y first), then tapes stuck on the table."""
+    return ["base_left", "base_right"] + [f"table_{i}" for i in range(1, n - 1)]
+
+
+def solve(n: np.ndarray, cam: np.ndarray, base: np.ndarray) -> tuple[np.ndarray, float]:
+    """``T_base_cam`` from the table normal ``n`` (camera frame; it is base z) and anchors seen at ``cam`` (camera
+    frame) known at ``base`` (base frame), 2 or more: yaw and x, y by 2D least squares (Kabsch) on the table, z from
+    the anchors' heights. Also the anchors' RMS residual on the table (m)."""
     ez = n / np.linalg.norm(n)
-    u = pb - pa
-    w = u - (u @ ez) * ez
-    w /= np.linalg.norm(w)
-    w2 = np.cross(ez, w)
-    phi = math.atan2(PB[1] - PA[1], PB[0] - PA[0])
-    ex = math.cos(phi) * w - math.sin(phi) * w2
-    ey = np.cross(ez, ex)
-    R = np.stack([ex, ey, ez])  # rows: base axes in camera coordinates = R_base_cam
-    t = np.mean([PA - R @ pa, PB - R @ pb], axis=0)
+    a = np.array([1.0, 0.0, 0.0]) if abs(ez[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    e1 = a - (a @ ez) * ez
+    e1 /= np.linalg.norm(e1)
+    R0 = np.stack([e1, np.cross(ez, e1), ez])  # camera -> a frame with base z
+    q, Q = (cam @ R0.T)[:, :2], base[:, :2]
+    q, Q = q - q.mean(0), Q - Q.mean(0)
+    th = math.atan2(float(np.sum(q[:, 0] * Q[:, 1] - q[:, 1] * Q[:, 0])), float(np.sum(q * Q)))
+    c, s = math.cos(th), math.sin(th)
+    R = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ R0
+    t = (base - cam @ R.T).mean(0)
     T = np.eye(4)
     T[:3, :3], T[:3, 3] = R, t
-    return T
+    r = base - transform_points(T, cam)
+    return T, float(np.sqrt(np.mean(np.sum(r[:, :2] ** 2, axis=1))))
 
 
-def estimate(frame: RGBDFrame, tapes: np.ndarray, stride: int = 6) -> tuple[np.ndarray | None, dict]:
-    """One frame's ``T_base_cam`` from the plane and the tape pair (None if not both found), and its quality:
-    candidates, plane inliers / RMS, the pair's spacing error and height, and why it failed."""
-    PA, PB = np.asarray(tapes, float).reshape(2, 3)
+def estimate(frame: RGBDFrame, tapes: np.ndarray, prior: np.ndarray | None = None, stride: int = 6,
+             table_out: list | None = None) -> tuple[np.ndarray | None, dict]:
+    """One frame's ``T_base_cam`` from the table plane and the anchors (``overhead_tapes``, ``anchor_names``) seen, None
+    with fewer than two; and its quality: candidates, plane inliers / RMS, the base pair's spacing error and height,
+    the anchors used and dropped, their residual, and why it failed. The base pair is found by its spacing; a table
+    tape (not rigid with the arm: the cloth can be bumped) only where the base pair (else ``prior``, the last good pose)
+    puts it, and dropped when more than ``TABLE_TOL_M`` off. Without the pair, anchors near where ``prior`` puts them."""
+    P = np.asarray(tapes, float).reshape(-1, 3)
+    names = anchor_names(len(P))
     q: dict = {"ok": False}
     blobs = red_blobs(frame)
     q["red"] = len(blobs)
@@ -148,36 +164,68 @@ def estimate(frame: RGBDFrame, tapes: np.ndarray, stride: int = 6) -> tuple[np.n
         return None, q
     n, d, frac, rms = fit_plane(pts[near])
     q.update(plane_inliers=round(frac, 3), plane_rms_mm=round(rms * 1000, 2))
-    cands = []
+    plate, table = [], []
     for b in blobs:
         h_in = float(np.median(b.inner @ n + d)) if len(b.inner) >= 5 else math.nan
         h_ring = float(np.median(b.ring @ n + d)) if len(b.ring) >= 5 else math.nan
         b.h = h_ring if not math.isnan(h_ring) else h_in
-        if not TAPE_H_M[0] <= b.h <= TAPE_H_M[1] or abs(h_in - h_ring) > FLAT_M:  # nan compares False: one side missing is fine
+        if abs(h_in - h_ring) > FLAT_M:  # nan compares False: one side missing is fine
             continue
-        ray = np.array([(b.uv[0] - k.cx) / k.fx, (b.uv[1] - k.cy) / k.fy, 1.0])
-        b.p = ray * (b.h - d) / (n @ ray)
-        cands.append(b)
-    q["on_plate"] = len(cands)
-    L = float(np.linalg.norm(PB - PA))
+        kind = plate if TAPE_H_M[0] <= b.h <= TAPE_H_M[1] else table if TABLE_H_M[0] <= b.h <= TABLE_H_M[1] else None
+        if kind is not None:
+            ray = np.array([(b.uv[0] - k.cx) / k.fx, (b.uv[1] - k.cy) / k.fy, 1.0])
+            b.p = ray * (b.h - d) / (n @ ray)
+            kind.append(b)
+    q["on_plate"], q["on_table"] = len(plate), len(table)
+    if table_out is not None:  # learn_table: the table-height candidates
+        table_out[:] = table
+    L = float(np.linalg.norm(P[1] - P[0]))
     best = None
-    for i in range(len(cands)):
-        for j in range(i + 1, len(cands)):
-            a, b = cands[i], cands[j]
+    for i in range(len(plate)):
+        for j in range(i + 1, len(plate)):
+            a, b = plate[i], plate[j]
             dl, dh = abs(float(np.linalg.norm(a.p - b.p)) - L), abs(a.h - b.h)
             if dl < PAIR_M and dh < PAIR_DH_M and max(a.side_m, b.side_m) / min(a.side_m, b.side_m) < 1.6:
                 if best is None or dl + dh < best[0]:
                     best = (dl + dh, a, b, dl)
-    if best is None:
-        q["why"] = "没有间距对得上的一对胶带"
+    seen: dict[int, Blob] = {}
+    ref = prior
+    if best is not None:
+        _, a, b, dl = best
+        # Which tape is which: the image centre looks at the table in front of the arm (base +x), never behind it.
+        centre = np.array([0.0, 0.0, 1.0]) * -d / n[2] if abs(n[2]) > 1e-6 else np.zeros(3)
+        ref, seen = max(((solve(n, np.array([x.p, y.p]), P[:2])[0], {0: x, 1: y}) for x, y in ((a, b), (b, a))),
+                        key=lambda c: transform_points(c[0], centre)[0])
+        q.update(pair_err_mm=round(dl * 1000, 1), tape_h_mm=round((a.h + b.h) / 2 * 1000, 1),
+                 tape_px=[np.round(a.uv, 1).tolist(), np.round(b.uv, 1).tolist()])
+    elif prior is not None:  # a base tape covered: the other one where the last pose puts it
+        for i in (0, 1):
+            if (m := _nearest(plate, transform_points(np.linalg.inv(prior), P[i]), SEARCH_M)) is not None:
+                seen[i] = m
+    dropped = []
+    if ref is not None:
+        inv = np.linalg.inv(ref)
+        for i in range(2, len(P)):
+            want = transform_points(inv, P[i])
+            if (m := _nearest(table, want, SEARCH_M)) is not None:
+                off = m.p - want
+                if np.linalg.norm(off - (off @ n) * n) <= TABLE_TOL_M:  # on the table: a bumped cloth moves it sideways
+                    seen[i] = m
+                else:
+                    dropped.append(names[i])
+    q["dropped"] = dropped
+    if len(seen) < 2:
+        q["why"] = "认出的胶带不到两块"
         return None, q
-    _, a, b, dl = best
-    # Which tape is which: the image centre looks at the table in front of the arm (base +x), never behind it.
-    centre = np.array([0.0, 0.0, 1.0]) * -d / n[2] if abs(n[2]) > 1e-6 else np.zeros(3)
-    T = max((pose_from(n, d, a.p, b.p, PA, PB), pose_from(n, d, b.p, a.p, PA, PB)), key=lambda T: (T[:3, :3] @ centre + T[:3, 3])[0])
-    q.update(ok=True, pair_err_mm=round(dl * 1000, 1), tape_h_mm=round((a.h + b.h) / 2 * 1000, 1),
-             tape_px=[np.round(a.uv, 1).tolist(), np.round(b.uv, 1).tolist()])
+    idx = sorted(seen)
+    T, res = solve(n, np.array([seen[i].p for i in idx]), P[idx])
+    q.update(ok=True, anchors={names[i]: np.round(seen[i].uv, 1).tolist() for i in idx}, residual_mm=round(res * 1000, 2))
     return T, q
+
+
+def _nearest(blobs: list[Blob], p: np.ndarray, within: float) -> Blob | None:
+    b = min(blobs, key=lambda b: float(np.linalg.norm(b.p - p)), default=None)
+    return b if b is not None and np.linalg.norm(b.p - p) <= within else None
 
 
 def _median_pose(Ts) -> np.ndarray:
@@ -201,7 +249,7 @@ class TapeRegistration:
     the window on the new pose, so one bad frame never moves it."""
 
     def __init__(self, tapes, window: int = 5, jump=(20.0, 2.0)):
-        self.tapes = np.asarray(tapes, float).reshape(2, 3)
+        self.tapes = np.asarray(tapes, float).reshape(-1, 3)
         self._good: deque = deque(maxlen=window)
         self.jump = jump
         self.T: np.ndarray | None = None
@@ -211,8 +259,10 @@ class TapeRegistration:
         self._lock = threading.Lock()
 
     def update(self, frame: RGBDFrame) -> bool:
-        T, q = estimate(frame, self.tapes)
+        T, q = estimate(frame, self.tapes, prior=self.T)
         with self._lock:
+            if q.get("dropped") and not self.quality.get("dropped"):
+                log.warning("桌面胶带被挪了：%s 离底座胶带算出的位置超过 %.0f mm，先不用它", q["dropped"], TABLE_TOL_M * 1000)
             if T is not None:
                 self._good.append(T)
                 new = _median_pose(self._good)
@@ -259,17 +309,32 @@ class LiveOverhead:
         return False
 
 
+def learn_table(frames, tapes, reach: float = 0.35) -> list[np.ndarray]:
+    """Base-frame positions of the tapes stuck on the table, from the 335 itself: each frame registered by the base pair
+    alone (``tapes`` rows 0, 1), every table-height red blob within ``reach`` of the base placed on the table plane;
+    the median of each that shows in at least 80 % of the registered frames."""
+    pts, ok = [], 0
+    for f in frames:
+        table: list[Blob] = []
+        T, _ = estimate(f, np.asarray(tapes, float).reshape(-1, 3)[:2], table_out=table)
+        if T is None:
+            continue
+        ok += 1
+        pts += [p for b in table if np.hypot(*(p := transform_points(T, b.p))[:2]) <= reach]
+    return cluster(pts, 2 * math.ceil(0.8 * ok)) if ok else []  # cluster keeps groups seen in half its `frames`
+
+
 def tapes_seen(frame: RGBDFrame, T_base_cam: np.ndarray, table_z: float, reach: float = 0.35) -> list[np.ndarray]:
-    """Base-frame centres of tape-like red blobs lying on the plate in one frame of a camera at a known pose (the
-    wrist camera, ``python -m ddc.calibrate tapes``): ``TAPE_H_M`` above ``table_z``, flat with the plate around them,
-    within ``reach`` of the base."""
+    """Base-frame centres of tape-like red blobs in one frame of a camera at a known pose (the wrist camera,
+    ``python -m ddc.calibrate tapes``): on the plate (``TAPE_H_M`` above ``table_z``) or on the table (``TABLE_H_M``),
+    flat with what is around them, within ``reach`` of the base."""
     out = []
     k = frame.intrinsics
     for b in red_blobs(frame):
         z_in = float(np.median(transform_points(T_base_cam, b.inner)[:, 2])) if len(b.inner) >= 5 else math.nan
         z_ring = float(np.median(transform_points(T_base_cam, b.ring)[:, 2])) if len(b.ring) >= 5 else math.nan
         z = z_ring if not math.isnan(z_ring) else z_in
-        if not TAPE_H_M[0] <= z - table_z <= TAPE_H_M[1] or abs(z_in - z_ring) > FLAT_M:
+        if not (TAPE_H_M[0] <= z - table_z <= TAPE_H_M[1] or TABLE_H_M[0] <= z - table_z <= TABLE_H_M[1]) or abs(z_in - z_ring) > FLAT_M:
             continue
         depth = float(np.median(np.r_[b.inner, b.ring][:, 2]))
         p = transform_points(T_base_cam, k.deproject(b.uv[0], b.uv[1], depth)[None])[0]

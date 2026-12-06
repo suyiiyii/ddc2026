@@ -5,12 +5,14 @@
     python -m ddc.calibrate overhead --via-wrist                      # S100P 335: read-only, chained through the wrist
     python -m ddc.calibrate tapes                                     # S100P: the two base-plate tapes, read-only (teach mode)
     python -m ddc.calibrate tapes --backend ros --i-am-at-estop       # the same, the arm takes the wrist camera there
-    python -m ddc.calibrate tapes --set "x,y,z;x,y,z"                 # or typed in (base frame, m)
+    python -m ddc.calibrate tapes --set "x,y,z;x,y,z[;x,y,z...]"     # or typed in (base frame, m): base_left, base_right, table_1 ...
+    python -m ddc.calibrate tapes --add-table-from-overhead           # then the tapes on the table, placed by the 335 (read-only)
 
-``tapes``: the 335 has no fixed mount (主人 12-06), so its pose is solved live from two red tape squares on the arm's
-base plate (``ddc.tapes``); this measures them once in the base frame with the calibrated wrist camera and saves
-``overhead_tapes`` (2 x 3: the +y tape first, z = the plate top) to calib/handeye.json. Read-only: drag the arm in
-teach mode until the wrist camera sees a tape (both is fine), hold still, Enter; twice. ``--backend ros``: the arm
+``tapes``: the 335 has no fixed mount (主人 12-06), so its pose is solved live from red tape squares: two on the arm's
+base plate and any stuck on the table (``ddc.tapes``); this measures them once in the base frame with the calibrated
+wrist camera and saves ``overhead_tapes`` (N x 3: base_left (+y), base_right, table_1 ...; a 2-row file from before is
+the base pair) to calib/handeye.json. Read-only: drag the arm in teach mode until the wrist camera sees tape(s), hold
+still, Enter; as many looks as it takes to see all of them. ``--backend ros``: the arm
 goes to each ``--look`` TCP point (top-down, through Skills.move_tcp's safety checks) and back to where it started.
 
 On hardware: put the board in place, drag the arm (teach mode) to a pose where the camera sees the
@@ -161,7 +163,7 @@ def _via_wrist(args) -> int:
     return 0
 
 
-LOOKS = "0.16,0.10,0.20;0.16,-0.10,0.20"  # TCP points (m) from which the wrist camera should see each tape
+LOOKS = "0.16,0.10,0.20;0.16,-0.10,0.20;0.25,0.0,0.22"  # TCP points (m) from which the wrist camera should see each tape (base pair, table)
 
 
 def _measure_tapes(cam, to_base, table_z: float, frames: int) -> list[np.ndarray]:
@@ -173,13 +175,49 @@ def _measure_tapes(cam, to_base, table_z: float, frames: int) -> list[np.ndarray
     return found
 
 
-def _tapes(args) -> int:
-    """Measure (or ``--set``) the two base-plate tapes and save them as ``overhead_tapes``."""
-    from .ros_backend import TABLE_Z, fk
-    from .tapes import cluster
+def _table_from_overhead(args) -> int:
+    """Read-only: the tapes on the table placed by the 335 itself, registered by the two measured base tapes (no wrist
+    look needed); appended to ``overhead_tapes`` after the base pair (earlier table rows replaced)."""
+    from .tapes import anchor_names, learn_table
 
+    path = Path(args.out)
+    base = calib.load(path).get("overhead_tapes") if path.exists() else None
+    if base is None or len(base) < 2:
+        print(f"{path} has no overhead_tapes: measure the base tapes first (python -m ddc.calibrate tapes)")
+        return 1
+    rig = open_rig("ros-readonly")
+    try:
+        cam = rig.cameras["overhead"]
+        cam = getattr(cam, "camera", cam)  # the raw 335 under LiveOverhead
+        print(f"keep the arm off the base plate; {args.n} frames from the 335 ...")
+        table = learn_table([cam.read() for _ in range(args.n)], base[:2])
+    except Exception as e:
+        print(f"{type(e).__name__}: {e}")
+        return 1
+    finally:
+        rig.close()
+    if not table:
+        print("no tape on the table found (base tapes not both in view, or no flat red square within 35 cm of the base)")
+        return 1
+    rows = [*base[:2], *sorted(table, key=lambda p: p[0])]
+    for name, p in zip(anchor_names(len(rows)), rows):
+        print(f"{name:10s} {np.round(p, 4).tolist()}")
+    calib.save(args.out, overhead_tapes=np.array(rows))
+    print(f"saved overhead_tapes ({len(rows)}) -> {args.out}")
+    return 0
+
+
+def _tapes(args) -> int:
+    """Measure (or ``--set``) the base-plate tapes and any tapes on the table; save them as ``overhead_tapes``:
+    base_left (+y), base_right, then table_1, table_2 ... (``tapes.anchor_names``; a 2-row file is the base pair)."""
+    from .ros_backend import TABLE_Z, fk
+    from .tapes import TAPE_H_M, anchor_names, cluster
+
+    if args.add_table_from_overhead:
+        return _table_from_overhead(args)
     if args.set:
         found = [np.array([float(v) for v in t.split(",")]) for t in args.set.split(";")]
+        base, table = found[:2], found[2:]
     else:
         moving = args.backend == "ros"
         rig = open_rig("ros" if moving else "ros-readonly", confirm_motion=args.i_am_at_estop)
@@ -207,26 +245,32 @@ def _tapes(args) -> int:
                 finally:
                     rig.arm.move_j(start)
             else:
-                for i in range(2):
-                    input(f"[{i + 1}/2] drag the arm (teach mode) so the wrist camera sees a tape on the base plate, hold still, Enter ")
+                i = 0
+                while (i := i + 1) == 1 or input("another look? Enter = yes, q + Enter = done ").strip().lower() != "q":
+                    input(f"[{i}] drag the arm (teach mode) so the wrist camera sees tape(s) on the base plate / table, hold still, Enter ")
                     found += _measure_tapes(cam, to_base, TABLE_Z, args.n)
         except Exception as e:
             print(f"{type(e).__name__}: {e}")
             return 1
         finally:
             rig.close()
-        found = cluster(found, 1)  # the same tape seen from both looks: one
-    if len(found) != 2:
-        print(f"need exactly 2 tapes, got {len(found)}: {[np.round(p, 4).tolist() for p in found]}")
+        found = cluster(found, 1)  # the same tape seen from two looks: one
+        base = [p for p in found if p[2] - TABLE_Z >= TAPE_H_M[0]]
+        table = sorted((p for p in found if p[2] - TABLE_Z < TAPE_H_M[0]), key=lambda p: p[0])
+    if len(base) != 2:
+        print(f"need exactly 2 tapes on the base plate, got {len(base)}: {[np.round(p, 4).tolist() for p in base]}")
         return 1
-    A, B = sorted(found, key=lambda p: -p[1])  # +y first
+    A, B = sorted(base, key=lambda p: -p[1])  # +y first
     gap = float(np.linalg.norm(A - B))
-    print(f"tapes A {np.round(A, 4).tolist()}  B {np.round(B, 4).tolist()}  spacing {gap * 1000:.1f} mm, plate top z {(A[2] + B[2]) / 2:.4f} m")
+    rows = [A, B, *table]
+    for name, p in zip(anchor_names(len(rows)), rows):
+        print(f"{name:10s} {np.round(p, 4).tolist()}")
+    print(f"base spacing {gap * 1000:.1f} mm, plate top z {(A[2] + B[2]) / 2:.4f} m")
     if not 0.1 <= gap <= 0.5:
-        print("spacing should be ~0.25 m: wrong blobs?")
+        print("base spacing should be ~0.2 m: wrong blobs?")
         return 1
-    calib.save(args.out, overhead_tapes=np.array([A, B]))
-    print(f"saved overhead_tapes -> {args.out}")
+    calib.save(args.out, overhead_tapes=np.array(rows))
+    print(f"saved overhead_tapes ({len(rows)}) -> {args.out}")
     return 0
 
 
@@ -243,6 +287,8 @@ def main(argv=None) -> int:
     ap.add_argument("--force", action="store_true", help="--via-wrist: save even if a measurement spread more than 2 mm / 0.3 deg")
     ap.add_argument("--settle", type=float, help="seconds to wait after each move before the photo (default 0.6 on hardware, 0 on sim)")
     ap.add_argument("--set", help='tapes: "x,y,z;x,y,z" base frame (m) instead of measuring')
+    ap.add_argument("--add-table-from-overhead", action="store_true",
+                    help="tapes: place the tapes stuck on the table with the 335, registered by the measured base tapes (read-only)")
     ap.add_argument("--look", default=LOOKS, help='tapes --backend ros: TCP points "x,y,z[,yaw];..." to look from')
     args = ap.parse_args(argv)
     if args.camera == "tapes":

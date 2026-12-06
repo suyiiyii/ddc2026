@@ -14,6 +14,8 @@ from ddc.interfaces import CameraIntrinsics, RGBDFrame
 
 K = CameraIntrinsics(1280, 720, 691.8, 691.9, 637.5, 359.2)  # the real 335's colour camera_info
 TAPES = np.array([[0.0, 0.125, 0.01], [0.0, -0.125, 0.01]])  # on the plate top, 10 mm above the table (z = 0)
+TABLE_TAPE = np.array([0.22, 0.06, 0.0005])  # a third tape stuck on the table cloth
+TAPES3 = np.vstack([TAPES, TABLE_TAPE])
 BLACK, RED, PINK, GREY = (25, 25, 25), (200, 40, 45), (220, 90, 140), (150, 150, 140)
 
 
@@ -40,7 +42,7 @@ def box(x0, x1, y0, y1):
     return lambda xy: (xy[..., 0] >= x0) & (xy[..., 0] <= x1) & (xy[..., 1] >= y0) & (xy[..., 1] <= y1)
 
 
-def render(T_base_cam, occlude=None, noise=0.0005, seed=0) -> RGBDFrame:
+def render(T_base_cam, occlude=None, noise=0.0005, seed=0, table_tape=TABLE_TAPE) -> RGBDFrame:
     """Horizontal surfaces only (z, inside(xy), rgb), nearest hit wins: floor, table, base plate with the two tapes,
     a black arm-base column, and red decoys: two strips on the table edge 25 cm apart, the tape roll lying flat, pink
     keycaps 26 mm up. ``occlude``: a base point hidden behind a black disc 0.3 m up on its line of sight (the arm over a tape)."""
@@ -56,6 +58,7 @@ def render(T_base_cam, occlude=None, noise=0.0005, seed=0) -> RGBDFrame:
         (0.01, box(-0.07, 0.06, -0.17, 0.17), BLACK),
         (0.0101, square(TAPES[0, :2], 0.014, 0.2), RED),
         (0.0101, square(TAPES[1, :2], 0.014, -0.1), RED),
+        (0.0005, square(table_tape[:2], 0.025, 0.3), RED),
         (0.12, lambda xy: np.linalg.norm(xy - (-0.02, 0.0), axis=-1) < 0.05, BLACK),
     ]
     if occlude is not None:
@@ -121,6 +124,37 @@ def test_holds_through_occlusion_and_logs_a_move(caplog):
             reg.update(render(moved, seed=s))
     assert tp.pose_delta(reg.T, moved)[0] < 2 and reg.moves == 1
     assert "335 挪了" in caplog.text
+
+
+def test_three_anchors_by_least_squares():
+    """The table tape joins the base pair: three anchors, a residual, the same accuracy."""
+    truth = POSES["turned"]
+    T, q = tp.estimate(render(truth), TAPES3)
+    assert q["ok"] and set(q["anchors"]) == {"base_left", "base_right", "table_1"} and q["residual_mm"] < 1.5, q
+    mm, deg = tp.pose_delta(T, truth)
+    assert mm < 2.0 and deg < 0.1, (mm, deg)
+
+
+def test_moved_table_tape_is_dropped_and_logged(caplog):
+    """The cloth was bumped (table tape 2 cm off): the base tapes stay the authority, the table tape is left out."""
+    truth = POSES["bench"]
+    reg = tp.TapeRegistration(TAPES3)
+    with caplog.at_level(logging.WARNING, logger="ddc.tapes"):
+        for s in range(2):
+            assert reg.update(render(truth, seed=s, table_tape=TABLE_TAPE + (0.02, 0.0, 0.0)))
+    assert reg.quality["dropped"] == ["table_1"] and set(reg.quality["anchors"]) == {"base_left", "base_right"}
+    assert caplog.text.count("桌面胶带被挪了") == 1  # once, not every frame
+    assert tp.pose_delta(reg.T, truth)[0] < 2
+
+
+def test_one_base_tape_covered_uses_the_table_tape():
+    """The arm over one base tape: the other one and the table tape, found where the last pose puts them, still solve."""
+    truth = POSES["bench"]
+    frame = render(truth, occlude=TAPES[0])
+    assert tp.estimate(frame, TAPES3)[0] is None  # no pair, no prior: nothing to tell the table tape by
+    T, q = tp.estimate(frame, TAPES3, prior=make_transform(np.eye(3), (0.005, 0.0, 0.0)) @ truth)
+    assert q["ok"] and set(q["anchors"]) == {"base_right", "table_1"}, q
+    assert tp.pose_delta(T, truth)[0] < 2
 
 
 class _Cam:
@@ -220,7 +254,7 @@ def test_calibrate_tapes_cli_read_only(monkeypatch, tmp_path):
 
     from ddc import calib, calibrate, ros_backend
 
-    T = look_at((0.20, 0.0, 0.30), (0.0, 0.0, 0.0))
+    T = look_at((0.15, 0.0, 0.35), (0.10, 0.0, 0.0))
     frame = render(T)
     rig = SimpleNamespace(cameras={"wrist": SimpleNamespace(read=lambda: frame)}, arm=SimpleNamespace(joint_angles=lambda: np.zeros(6)),
                           close=lambda: None)
@@ -229,8 +263,46 @@ def test_calibrate_tapes_cli_read_only(monkeypatch, tmp_path):
     monkeypatch.setattr(ros_backend, "TABLE_Z", 0.0)
     real_load = calib.load
     monkeypatch.setattr(calib, "load", lambda path=calib.DEFAULT_PATH: {"T_flange_wrist": np.eye(4)} if path == calib.DEFAULT_PATH else real_load(path))
-    monkeypatch.setattr("builtins.input", lambda *_: "")
+    answers = iter(["", "q"])  # one look, then done
+    monkeypatch.setattr("builtins.input", lambda *_: next(answers))
     out = tmp_path / "handeye.json"
     assert calibrate.main(["tapes", "-n", "2", "--out", str(out)]) == 0
     saved = json.loads(out.read_text())["overhead_tapes"]
-    np.testing.assert_allclose(saved, TAPES, atol=0.003)
+    np.testing.assert_allclose(saved, TAPES3, atol=0.003)  # base pair (+y first) and the table tape
+    assert calibrate.main(["tapes", "--set", "0,0.1,0.01;0,-0.1,0.01", "--out", str(out)]) == 0  # the 2-row format still works
+    assert len(json.loads(out.read_text())["overhead_tapes"]) == 2
+
+
+@pytest.mark.skipif(not REAL.exists(), reason="no real 335 frames")
+def test_real_335_table_tape_joins_the_base_pair():
+    meta = json.loads((REAL / "meta.json").read_text())
+    T2s, T3s = [], []
+    for name in meta["three_tapes"]:
+        T2, _ = tp.estimate(_real(name), np.array(meta["tapes_assumed"]))
+        T3, q = tp.estimate(_real(name), np.array(meta["tapes3_assumed"]))
+        assert q["ok"] and set(q["anchors"]) == {"base_left", "base_right", "table_1"} and q["residual_mm"] < 2, (name, q)
+        assert np.hypot(*np.subtract(q["anchors"]["table_1"], (778, 268))) < 6, q
+        assert tp.pose_delta(T2, T3)[0] < 4
+        T2s.append(T2)
+        T3s.append(T3)
+    assert tp.pose_delta(*T3s)[0] < 3
+
+
+def test_table_tape_learned_from_the_overhead(monkeypatch, tmp_path):
+    """calibrate tapes --add-table-from-overhead: with only the base pair measured (the 2-row file on the board), the
+    335 places the table tape itself; the edge strips (beyond 35 cm) and the keycaps (not table height) stay out."""
+    from itertools import count
+    from types import SimpleNamespace
+
+    from ddc import calib, calibrate
+
+    seeds = count()
+    cam = SimpleNamespace(read=lambda: render(POSES["bench"], seed=next(seeds)))
+    rig = SimpleNamespace(cameras={"overhead": tp.LiveOverhead(cam, tp.TapeRegistration(TAPES))}, close=lambda: None)
+    monkeypatch.setattr(calibrate, "open_rig", lambda backend, **kw: rig if backend == "ros-readonly" else None)
+    out = tmp_path / "handeye.json"
+    calib.save(out, T_flange_wrist=np.eye(4), overhead_tapes=TAPES)
+    assert calibrate.main(["tapes", "--add-table-from-overhead", "-n", "4", "--out", str(out)]) == 0
+    saved = calib.load(out)
+    np.testing.assert_allclose(saved["overhead_tapes"], TAPES3, atol=0.003)
+    assert "T_flange_wrist" in saved
