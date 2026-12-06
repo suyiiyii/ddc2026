@@ -2,8 +2,10 @@
 the ray fallback without depth), identity by place not by the model's word, 未登记 bumps, fixtures never picked."""
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import pytest
 
@@ -13,7 +15,7 @@ from ddc.geometry import make_transform
 from ddc.interfaces import RGBDFrame
 from ddc.skills import Workspace
 from ddc.world import WorldModel
-from tests.test_geometry_world import CAM_Z, K, T_DOWN, Arm, Bench
+from tests.test_geometry_world import CAM_Z, T_DOWN, Arm, Bench, K
 
 TAPE = catalog.Entry("tape", "胶带", "tape", "a ring", (0.07, 0.07, 0.02), ("红胶带",))
 BIG = catalog.Entry("tape_big", "大胶带", "tape", "a ring", (0.07, 0.07, 0.02))
@@ -195,3 +197,139 @@ def test_a_call_that_spans_a_pick_is_dropped():
     fl._job.join(5.0)
     assert [x.id for x in world.objects()] == [t.id]  # no ghost tape where it lay
     assert fl._again  # the next step looks again
+
+
+def _shifted(dx):
+    T = T_DOWN.copy()
+    T[0, 3] += dx  # the same image lifted as from another pose with a few cm of hand-eye error
+    return T
+
+
+def test_one_object_per_entry_whatever_the_view():
+    """Real 2026-12-06: the arm moved, the wrist camera saw the bench from other poses and every view lifted the same
+    white box a few cm elsewhere: two 白盒子, two 键帽块, two 白色卡片. A count-1 entry's sighting is its known object."""
+    bench = Bench((0.27, 0.33, 0.05, 0.11, 0.03, (200, 30, 30)))
+    world, fl = _layer(bench, lambda: [("tape", (0.27, 0.33, 0.05, 0.11, 0.03)), ("tape", (0.27, 0.33, -0.11, -0.05, 0.03))])
+    _call(fl)
+    (t,) = world.objects()  # two boxes for a one-of entry: one object
+    for dx in (0.08, -0.12, 0.2):
+        fl.T = _shifted(dx)
+        _call(fl)
+        assert [x.id for x in world.tracks.values()] == [t.id]
+    assert world.get(t.id).position[0] == pytest.approx(0.30 + 0.2, abs=0.02)  # it took the new place (after the jump check)
+
+
+def test_an_entry_of_count_two_keeps_two():
+    two = catalog.Entry("tape", "胶带", "tape", "a ring", (0.07, 0.07, 0.02), count=2)
+    bench = Bench((0.27, 0.33, 0.05, 0.11, 0.03, (200, 30, 30)), (0.27, 0.33, -0.11, -0.05, 0.03, (200, 30, 30)),
+                  (0.40, 0.46, -0.03, 0.03, 0.03, (200, 30, 30)))
+    shapes = [(0.27, 0.33, 0.05, 0.11, 0.03), (0.27, 0.33, -0.11, -0.05, 0.03), (0.40, 0.46, -0.03, 0.03, 0.03)]
+    world, fl = _layer(bench, lambda: [("tape", s) for s in shapes])
+    fl.entries, fl._by_id = [two], {"tape": two}
+    _call(fl)
+    assert len(world.objects()) == 2  # the third sighting has no room
+    a = {t.id: t.position[1] for t in world.objects()}
+    fl.T = _shifted(0.04)  # both seen again from another view: still the same two, each the nearest
+    _call(fl)
+    assert {t.id: t.position[1] for t in world.objects()}.keys() == a.keys()
+
+
+def test_duplicates_from_before_are_merged_keeping_the_latest():
+    bench = Bench((0.27, 0.33, 0.05, 0.11, 0.03, (200, 30, 30)))
+    world, fl = _layer(bench, lambda: [("tape", (0.27, 0.33, 0.05, 0.11, 0.03))])
+    _call(fl)
+    (t,) = world.objects()
+    old = catalog.Segment(t.located, t.bbox, t.mask, t.appearance, None, "胶带", 0.9, t.area)
+    with world.changed:
+        k = world._add(old, "old", 0.0)
+    world.tracks[k].category, world.tracks[k].last_seen = "tape", 0.0
+    world.tracks[t.id].position[1] += 0.2  # far from the sighting: only the entry ties them
+    _call(fl)
+    assert [x.id for x in world.tracks.values()] == [t.id]
+
+
+def test_a_view_change_calls_again():
+    bench = Bench((0.27, 0.33, 0.05, 0.11, 0.03, (200, 30, 30)))
+    _, fl = _layer(bench, lambda: [("tape", (0.27, 0.33, 0.05, 0.11, 0.03))])
+    _call(fl)
+    fl.look_changed = lambda *a: (False, False)  # the height map says nothing changed
+    n = fl.calls
+    fl.step()
+    assert not fl.refreshing and fl.calls == n
+    fl.T = _shifted(0.02)  # 2 cm: the same view
+    fl.step()
+    assert not fl.refreshing
+    turn = make_transform(np.array([[np.cos(0.2), -np.sin(0.2), 0], [np.sin(0.2), np.cos(0.2), 0], [0, 0, 1.0]]), (0, 0, 0))
+    fl.T = turn @ T_DOWN  # 11.5 degrees
+    fl.step()
+    fl._job.join(5.0)
+    assert fl.calls == n + 1
+    fl.T = _shifted(0.04) @ np.linalg.inv(T_DOWN) @ turn @ T_DOWN  # then 4 cm
+    assert fl._moved(fl.T)
+
+
+def test_overlay_draws_only_what_this_frame_saw():
+    from ddc.console import Console
+
+    bench = Bench((0.27, 0.33, 0.05, 0.11, 0.03, (200, 30, 30)), (0.27, 0.33, -0.11, -0.05, 0.03, (30, 30, 200)))
+    shapes = [("tape", (0.27, 0.33, 0.05, 0.11, 0.03)), ("tape_big", (0.27, 0.33, -0.11, -0.05, 0.03))]
+    world, fl = _layer(bench, lambda: shapes)
+    _call(fl)
+    shapes.pop()  # the next view no longer shows the big tape: it stays in the world model, unseen here
+    _call(fl)
+    stale = next(t for t in world.objects() if t.category == "tape_big")
+    assert stale.present and stale.frame_seq != world.frame_seq
+
+    def drawn(mode):
+        con = SimpleNamespace(agent=SimpleNamespace(world=world, fast=SimpleNamespace(name=mode)), _annotated=None, frames={})
+        Console._annotate(con)
+        img = cv2.imdecode(np.frombuffer(con.frames["detect"], np.uint8), cv2.IMREAD_COLOR)
+        x0, y0, x1, y1 = stale.bbox
+        b, g, r = np.moveaxis(img[y0:y1, x0:x1].astype(int), -1, 0)
+        return int(((b < 90) & (g > 130) & (r > 200)).sum()) > 20  # the overlay's yellow
+
+    assert drawn("geom") and not drawn("catalog")
+
+
+REAL = Path(__file__).parent / "data" / "real-wrist-1206"
+# The vision LLM's answers on those two frames (qwen4-max, 2026-12-06, t18 ev2), pixel boxes in the 848 x 530 frame.
+REAL_ANSWERS = {
+    0: [("solder_spool", [551, 122, 637, 205]), ("red_tape", [604, 395, 741, 529]), ("black_tape", [286, 311, 404, 431]),
+        ("diagonal_cutters", [150, 295, 291, 482]), ("tweezers", [358, 429, 393, 529]), ("desoldering_pump", [559, 278, 648, 521]),
+        ("white_card", [459, 252, 592, 362]), ("drawer_cabinet", [279, 0, 664, 70]), ("dev_board", [40, 83, 242, 267])],
+    7: [("solder_spool", [551, 124, 637, 205]), ("red_tape", [287, 311, 406, 431]), ("red_tape", [604, 395, 742, 530]),
+        ("diagonal_cutters", [148, 295, 291, 483]), ("desoldering_pump", [559, 278, 648, 521]), ("white_card", [459, 252, 592, 362]),
+        ("drawer_cabinet", [279, 0, 667, 69]), ("dev_board", [36, 84, 240, 267])],
+}
+
+
+def test_real_two_views_no_duplicate_objects():
+    """The two real wrist frames replayed as two views (the second lifted with 8 cm and 5 degrees of pose error, what the
+    arm moving does to hand-eye): every entry keeps at most its count, the colour word flipping (black -> red tape)
+    included."""
+    from tests.test_geometry_world import _real_frame
+
+    entries = [e for e in catalog.load() if e.id != "amber_tape_large"] + [
+        catalog.Entry("red_tape", "红胶带", "tape", "a red ring", (0.1, 0.1, 0.012), count=2)]
+    i = [0]
+
+    def ask(img, prompt, body_extra=None):
+        return json.dumps({"found": [{"id": k, "bbox_2d": [round(v * 1000 / s) for v, s in zip(b, (848, 530, 848, 530))]}
+                                     for k, b in REAL_ANSWERS[i[0]]]})
+
+    cams = {n: _real_frame(n) for n in (0, 7)}
+    cam, T0, arm = cams[0]
+    world = WorldModel()
+    fl = catalog.CatalogFastPerception(world, cam, None, T0, arm, Workspace(), vlm=SimpleNamespace(_ask=ask), entries=entries)
+    _call(fl)
+    n0 = len(world.objects())
+    assert n0 >= 7
+    a = np.radians(5)
+    err = make_transform(np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1.0]]), (0.08, 0.0, 0.0))
+    i[0] = 7
+    fl.camera, fl.T = cams[7][0], err @ T0
+    _call(fl)
+    cats = [t.category for t in world.tracks.values()]
+    by = {e.id: e for e in entries}
+    assert all(cats.count(c) <= by[c].count for c in set(cats)), cats
+    assert len(world.tracks) <= n0 + 1  # at most the second red tape

@@ -150,14 +150,16 @@ class Console:
 
     def _annotate(self) -> None:
         """Draw the world model's objects (mask outline, box, id and name confidence) on the frame it
-        last saw into frames["detect"]; redrawn whenever its version changes."""
+        last saw into frames["detect"]; redrawn whenever its version changes. Catalog mode: only those seen in that frame."""
         w = self.agent.world
         if w.version == self._annotated or w.frame is None:
             return
         self._annotated = w.version
         img = cv2.cvtColor(w.frame.rgb, cv2.COLOR_RGB2BGR)
+        # catalog (a wrist camera that moves): only what this frame's pass saw; an older box is in another view's pixels
+        now = getattr(getattr(self.agent, "fast", None), "name", "") == "catalog"
         for t in w.objects():
-            if t.id == w.held:
+            if t.id == w.held or (now and t.frame_seq != w.frame_seq):
                 continue
             colour = (0, 160, 255) if t.pending else (0, 220, 255)
             if t.mask is not None:

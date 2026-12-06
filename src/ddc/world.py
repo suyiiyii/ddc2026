@@ -167,12 +167,14 @@ class WorldModel:
 
     def observe(self, segs: list[Segment], source: str, full: bool = True, frame: RGBDFrame | None = None,
                 miss_limit: int = MISS_LIMIT, hidden: Callable[[Track], bool] | None = None,
-                absent: Callable[[Track], bool] | None = None, T_base_cam: np.ndarray | None = None) -> list[str]:
+                absent: Callable[[Track], bool] | None = None, T_base_cam: np.ndarray | None = None,
+                assign: list[str | None] | None = None) -> list[str]:
         """Merge one frame's segments; returns their object ids in order. ``full``: the frame shows
         the whole bench, so known objects missing from ``miss_limit`` such frames in a row are gone,
         unless ``hidden(track)`` says something stands in front of where it was (the arm).
         ``absent(track)`` (geometry fast layer): a missing object only counts a miss when its spot is seen
-        empty; things do not vanish, a segmenter just failed to cut it out, so otherwise it stays."""
+        empty; things do not vanish, a segmenter just failed to cut it out, so otherwise it stays.
+        ``assign`` (catalog fast layer): the known object each segment is, whatever its place (None: match as usual)."""
         with self._lock:
             now = time.time()
             if frame is not None:
@@ -181,6 +183,11 @@ class WorldModel:
             out: list[str | None] = [None] * len(segs)
             keys = {k: _keys(footprint_xy(t.located)) for k, t in free.items()}
             seg_keys = [_keys(footprint_xy(s.located)) for s in segs]
+            for i, k in enumerate(assign or ()):
+                if k is not None and (t := free.pop(k, None)) is not None:
+                    out[i] = k
+                    self._update(t, segs[i], source, now, moved=float(np.linalg.norm(t.position[:2] - segs[i].located.position[:2])) > MOVED_M,
+                                 hidden=hidden)
             # Most overlapping footprints first (then nearest): a mask over two objects goes to the one it mostly is,
             # the arm hiding most of a tool leaves a piece on its footprint far from its centre. A gone object only
             # comes back if it also looks the same; nothing is taken for an object it neither looks like nor matches in size.

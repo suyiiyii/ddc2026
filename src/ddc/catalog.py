@@ -53,6 +53,7 @@ class Entry:
     graspable: bool = True
     container: bool = False
     fixture: bool = False  # only avoided (in the height map), never picked
+    count: int = 1  # how many of it can be on the bench: one object per entry unless the file says more
 
 
 def load(path: str | Path = DEFAULT_PATH) -> list[Entry]:
@@ -61,9 +62,9 @@ def load(path: str | Path = DEFAULT_PATH) -> list[Entry]:
     for it in items:
         e = Entry(str(it["id"]), str(it["name"]), str(it.get("prompt") or it["id"].replace("_", " ")), str(it.get("look", "")),
                   tuple(float(v) for v in it["size_m"]), tuple(it.get("aliases", ())), bool(it.get("graspable", True)),
-                  bool(it.get("container", False)), bool(it.get("fixture", False)))
-        if e.id in seen or len(e.size_m) != 3 or min(e.size_m) <= 0:
-            raise ValueError(f"catalog entry {e.id!r}: duplicate id or bad size_m {e.size_m}")
+                  bool(it.get("container", False)), bool(it.get("fixture", False)), int(it.get("count", 1)))
+        if e.id in seen or len(e.size_m) != 3 or min(e.size_m) <= 0 or e.count < 1:
+            raise ValueError(f"catalog entry {e.id!r}: duplicate id, bad size_m {e.size_m} or count {e.count}")
         if e.fixture and e.graspable:
             raise ValueError(f"catalog entry {e.id!r}: a fixture cannot be graspable")
         seen.add(e.id)
@@ -236,7 +237,9 @@ def _above_background(d: np.ndarray, box) -> np.ndarray:
 
 CONFIDENCE = 0.9  # a catalog item the vision LLM placed is named: no 等命名, no pick confirmation
 REFRESH_EVERY_S = 60.0  # a catalog call at least this often while the fast layer steps, changed or not
-REID_M = 0.05  # the close-up's catalog fallback takes a box this near the object's last place
+REID_M = 0.05  # the close-up's catalog fallback takes a box this near the object's last place (and a sighting of an
+# entry with room for more is the known one within this distance)
+VIEW_M, VIEW_DEG = 0.03, 10.0  # the camera moved this far / turned this much since the last call: a new view, call again
 SETTLE_S = 20.0  # look waits at most this long for a catalog call when the world is empty or the item is missing
 UNREG_TOP_M = 0.03  # 未登记: standing this high (black cloth wrinkles reach ~2 cm) ...
 UNREG_M2 = 30e-4  # ... over this much area (a cable is narrower) ...
@@ -246,11 +249,13 @@ UNREG_SAME_M = 0.03  # ... at the same spot in two catalog calls in a row, with 
 class CatalogFastPerception(GeometryFastPerception):
     """``DDC_FAST=catalog``: objects are the catalog's (``entries``), found by ``vlm`` in the background.
 
-    ``step`` only updates the height map (fast; the planners' occupancy) and, when it changed (or every
-    ``REFRESH_EVERY_S``), starts a catalog call on that frame unless one is in flight (then one more follows on the next
+    ``step`` only updates the height map (fast; the planners' occupancy) and, when it changed, the camera moved
+    (``VIEW_M`` / ``VIEW_DEG``) or every ``REFRESH_EVERY_S``, starts a catalog call on that frame unless one is in flight (then one more follows on the next
     step). The answer goes into the world model when it arrives: each object named from its entry once; a later call
     calling the same object (by place and look, the world model's matching) something else does not rename it (two amber
-    tapes: the model's colour word flips between calls). ``settle`` waits for the call in flight (look: empty world, or
+    tapes: the model's colour word flips between calls). Identity is the entry: an entry has at most ``count`` objects, a
+    sighting of one at its count is the known one wherever it lands (a wrist camera seen from another pose lifts it
+    elsewhere), never a second object (real 2026-12-06: two 白盒子, 键帽块 and 白色卡片 after the arm moved). ``settle`` waits for the call in flight (look: empty world, or
     the item asked for missing). YOLOE (``detector``) masks the found boxes when one fits, and serves the close-up."""
 
     def __init__(self, world, camera, detector, T_base_cam, arm, workspace, vlm=None, entries=(), **kw):
@@ -263,6 +268,7 @@ class CatalogFastPerception(GeometryFastPerception):
         self._job: threading.Thread | None = None
         self._again = False
         self._refresh_at = -np.inf
+        self._view: np.ndarray | None = None  # T_base_cam of the last call's frame
         self.done = threading.Condition()
         self.calls = 0  # finished catalog calls
         self.vlm_seconds = 0.0
@@ -279,7 +285,7 @@ class CatalogFastPerception(GeometryFastPerception):
         T = self.T() if callable(self.T) else self.T
         with self._mx:
             changed, _ = self.look_changed(frame, T, arm_line(self.arm), t0)
-        if changed or self._again or t0 - self._refresh_at >= REFRESH_EVERY_S:
+        if changed or self._again or t0 - self._refresh_at >= REFRESH_EVERY_S or self._moved(T):
             self.refresh(frame, T)
         else:
             self.skipped += 1
@@ -292,9 +298,16 @@ class CatalogFastPerception(GeometryFastPerception):
         if self.refreshing:
             self._again = True
             return
-        self._again, self._refresh_at = False, time.monotonic()
+        self._again, self._refresh_at, self._view = False, time.monotonic(), np.array(T, float)
         self._job = threading.Thread(target=self._run, args=(frame, T, time.time()), name="catalog", daemon=True)
         self._job.start()
+
+    def _moved(self, T) -> bool:
+        """The camera (on the wrist) moved ``VIEW_M`` or turned ``VIEW_DEG`` since the last call's frame."""
+        if self._view is None:
+            return False
+        c = (np.trace(self._view[:3, :3].T @ T[:3, :3]) - 1) / 2
+        return float(np.linalg.norm(T[:3, 3] - self._view[:3, 3])) > VIEW_M or np.degrees(np.arccos(np.clip(c, -1, 1))) > VIEW_DEG
 
     def settle(self, timeout: float = SETTLE_S) -> bool:
         """Wait for a catalog call: the one in flight, else a new one on a fresh frame. True if one finished."""
@@ -337,8 +350,11 @@ class CatalogFastPerception(GeometryFastPerception):
                 if any(e["t"] >= taken and e["kind"] in ("held", "placed") for e in list(self.world.events)):
                     self._again = True
                     return
+                self._dedupe()
+                assign, keep = self._assign(segs, ents)
+                segs, cells, ents, assign = ([x for x, k in zip(v, keep) if k] for v in (segs, cells, ents, assign))
                 before = {k: (t.name, t.category, t.attributes) for k, t in self.world.tracks.items() if t.category}
-                self.merge(frame, T, segs, cells, [False] * len(segs))
+                self.merge(frame, T, segs, cells, [False] * len(segs), assign)
                 with self.world.changed:
                     for k, e in zip(self.ids, ents):
                         t = self.world.tracks[k]
@@ -357,6 +373,48 @@ class CatalogFastPerception(GeometryFastPerception):
             with self.done:
                 self.calls += 1
                 self.done.notify_all()
+
+    def _assign(self, segs: list[Segment], ents: list[Entry]) -> tuple[list[str | None], list[bool]]:
+        """Identity by entry: which known object each sighting is (None: a new one or the world model's place matching),
+        and which to keep. An entry's sightings take its known objects within ``REID_M`` first (nearest first); the
+        rest fill the room left under its ``count``, then take the remaining known ones (nearest), then are dropped.
+        A sighting given the object in the hand is dropped (it is not on the bench)."""
+        assign: list[str | None] = [None] * len(segs)
+        keep = [True] * len(segs)
+        for e in {e.id: e for e in ents}.values():
+            mine = [i for i, x in enumerate(ents) if x.id == e.id]
+            have = [t for t in self.world.tracks.values() if t.category == e.id]
+            dist = lambda i, t: float(np.linalg.norm(t.position - segs[i].located.position))
+            used: set[str] = set()
+            for d, i, k in sorted((dist(i, t), i, t.id) for i in mine for t in have):
+                if d <= REID_M and assign[i] is None and k not in used:
+                    assign[i] = k
+                    used.add(k)
+            rest = [i for i in mine if assign[i] is None]
+            for i in rest[max(0, e.count - len(have)):]:
+                t = min((t for t in have if t.id not in used), key=lambda t: dist(i, t), default=None)
+                if t is None:
+                    keep[i] = False
+                else:
+                    assign[i] = t.id
+                    used.add(t.id)
+            for i in mine:
+                keep[i] = keep[i] and (assign[i] is None or assign[i] != self.world.held)
+        return assign, keep
+
+    def _dedupe(self) -> None:
+        """More objects of an entry than its ``count`` (a world from before identity by entry): keep the one in the hand,
+        then present ones, most recently seen first; the rest go."""
+        by: dict[str, list] = {}
+        for t in self.world.tracks.values():
+            if t.category in self._by_id:
+                by.setdefault(t.category, []).append(t)
+        with self.world.changed:
+            for k, ts in by.items():
+                ts.sort(key=lambda t: (t.id == self.world.held, t.present, t.last_seen), reverse=True)
+                for t in ts[self._by_id[k].count:]:
+                    del self.world.tracks[t.id]
+                    self.world._emit("gone", t, source="catalog:duplicate")
 
     def instances_of(self, frame, T, found) -> tuple[list[Segment], list[np.ndarray], list[Entry]]:
         """The catalog call's boxes as segments (named, sized from the catalog), their height-map cells and entries."""

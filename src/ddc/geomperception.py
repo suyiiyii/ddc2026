@@ -112,13 +112,13 @@ class GeometryFastPerception(YoloeFastPerception):
         self.seconds = self._last - t0
         return self.ids
 
-    def merge(self, frame, T, segs: list[Segment], cells: list[np.ndarray], partial: list[bool]) -> None:
-        """One frame's objects into the world model (``instances``' answer)."""
+    def merge(self, frame, T, segs: list[Segment], cells: list[np.ndarray], partial: list[bool], assign=None) -> None:
+        """One frame's objects into the world model (``instances``' answer; ``assign``: ``WorldModel.observe``'s)."""
         self._claimed = np.unique(np.concatenate(cells)) if cells else np.zeros(0, int)
         before = set(self.world.tracks)
         claimed = _claimed(segs, frame)
         self.ids = self.world.observe(segs, source=f"{self.name}@{frame.timestamp:.2f}", frame=frame,
-                                      hidden=lambda t: _hidden(t, frame, T, claimed) or self.unseen(t), absent=self.absent, T_base_cam=T)
+                                      hidden=lambda t: _hidden(t, frame, T, claimed) or self.unseen(t), absent=self.absent, T_base_cam=T, assign=assign)
         for k, c, s, p in zip(self.ids, cells, segs, partial):
             if self.world.tracks[k].located is s.located:  # observe took this view (not a partial one it kept out)
                 self.footprint[k] = (c, s.located.position.copy())
