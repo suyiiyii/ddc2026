@@ -32,7 +32,8 @@ import numpy as np
 from .vlm import Transport, _http_post_once, retrying
 
 RUNS_DIR = Path(os.environ.get("DDC_RUNS_DIR", "runs"))  # relative to where you start it, the repo root as in README
-MOTION_TOOLS = frozenset({"pick", "place", "point", "inspect", "go_home", "open_drawer", "close_drawer", "settle"})
+MOTION_TOOLS = frozenset({"pick", "place", "point", "inspect", "go_home", "open_drawer", "close_drawer", "settle",
+                          "move_tcp", "nudge", "push", "slide", "pull", "set_gripper", "go_pose"})
 _utterance: contextvars.ContextVar[str | None] = contextvars.ContextVar("utterance", default=None)
 
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -73,7 +74,9 @@ def save(name: str, joints, path: Path = DEFAULT_PATH) -> None:
     data = json.loads(path.read_text()) if path.exists() else {}
     data[name] = [round(float(v), 5) for v in q]
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2))
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    os.replace(tmp, path)  # atomic: a crash mid-write never leaves a half poses.json (the agent's save_pose writes it live)
 
 
 def _check(q: np.ndarray, what: str) -> None:

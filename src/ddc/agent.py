@@ -16,6 +16,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -29,8 +30,8 @@ from .runlog import MOTION_TOOLS, RunLog
 from .skills import FINGERTIP_BELOW_TCP, FindResult, Skills, tool_angles, tool_rotation
 from .vlm import Transport, _http_post, numbered
 from .geometry import invert, make_transform, transform_points
-from .occupancy import CELL_M, X_RANGE, Y_RANGE
-from .world import FastPerception, mosaic, Segment, Track, WorldModel, _alike, appearance, bbox_of, box_mask, metric_area, segment_of
+from .occupancy import CELL_M, ELEVATED_M, X_RANGE, Y_RANGE, HeightMap, arm_line, base_xyz, fit_plane, height
+from .world import FastPerception, mosaic, Segment, Track, WorldModel, _alike, appearance, box_mask, metric_area, segment_of, bbox_of
 
 log = logging.getLogger(__name__)
 
@@ -157,6 +158,9 @@ TOOLS += [
     ("go_pose", "机械臂去一个命名位姿（低于过渡高度时先竖直升上去再转关节）。", {"name": "位姿名，见说明末尾的现有位姿"}),
     ("save_pose", "把机械臂现在的关节角存成命名位姿（写进 calib/poses.json，之后 go_pose 可用）；ready、park、scan 不能覆盖。", {"name": "位姿名，如 slot_3、看板子"}),
 ]
+# A successful one leaves the arm where it is (settle does not park): the pose is the answer. set_gripper too: sim,
+# 「张开夹爪到 5 厘米」 parked the arm the user was positioning.
+KEEP_POSE = frozenset({"point", "move_tcp", "nudge", "push", "slide", "pull", "go_pose", "set_gripper"})
 DRY_TOOLS = ("move_tcp", "nudge", "push", "slide", "pull", "go_pose", "pick", "place")
 TOOLS += [
     ("dry_run", ("只检查不动：对 " + "、".join(DRY_TOOLS) + " 做和真调用一样的检查（步长和角度上限、离障碍物的高度下限、工作范围、关节解、"
@@ -170,7 +174,14 @@ MAX_STEP_M = 0.10  # move_tcp / nudge v1 (主人同意的安全约束): per call
 MAX_TURN_DEG = 45.0
 TABLE_MIN_M = 0.005  # push / slide / pull: fingertips this far over the bare table at least (as a grasp)
 FLOOR_M = 0.02  # ...fingertips at least this far over whatever is under the open gripper, along the path
-FIXED_POSES = frozenset({"ready", "park", "scan"})  # save_pose never overwrites them: go_home, settle and every look use them
+FIXED_POSES = frozenset({"ready", "park", "scan", "hand_over"})  # save_pose never overwrites them: go_home, settle, every look, the hand-over
+HALF_OPEN_M = robot.GRIPPER_MAX_WIDTH / 2  # the floor checks the fingers fully open: an opening later must not land in anything
+FOOT_MARGIN_M = 0.01  # footprint: past the fingers along the closing direction
+FOOT_ACROSS_M = 0.035  # ...and across it. shortcut: the housing's ~6 cm + margin by eye; measure the real gripper
+UNKNOWN_MAX = 0.1  # share of never-seen cells in a footprint above which it counts as unknown (refused); depth holes at edges
+HAND_REACH_M = 0.13  # _heights: the hand's own points lie within this of the TCP, seen from above (fingers 6 cm, camera mount ~8 cm)
+SKIP_M = 0.015  # push: cells this close to the pushed object's points are its own (mask edges, the unseen sliver along its sides)
+MAP_STRIDE = 2  # pixels per height-map sample (3 mm cells: 1-2 mm pixels at the mounts)
 PROBE_R_M = 0.01  # height_at: highest point within this radius
 DOWN_TOL_DEG = 10.0  # get_state pointing_down
 MAX_TILT_DEG = 30.0  # move_tcp / nudge v1: the tool at most this far off straight down (and refused from a pose tilted more: scan, park)
@@ -244,6 +255,13 @@ def tool_schemas(tools=TOOLS) -> list[dict]:
     ]
 
 
+for _code, _zh in {"NOT_TAKEN_OVER": "还没接管机械臂（控制台点恢复）", "OUTSIDE_SAFETY_BOX": "会出安全区",
+                   "SEED_TOO_FAR": "离现在的姿态太远，走不成直线：分小步", "IK_TOO_FAR": "解出的姿态离现在太远",
+                   "TRACKING_ERROR": "跟踪误差太大（可能被挡住了），已停下", "TIMEOUT": "超时没到位", "ARM_BUSY": "别的程序在控制机械臂",
+                   "NO_FEEDBACK": "收不到关节反馈", "NOT_CAN_CONTROL": "机械臂不在 CAN 控制模式：重新接管", "NOT_ENABLED": "有电机没使能"}.items():
+    ARM_STATUS_ZH.setdefault(_code, _zh)  # RosArm's own refusals (ros_backend), for the mid-level tools' answers
+
+
 class LLM:
     def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 60.0, transport: Transport = _http_post):
         self.url = base_url.rstrip("/") + "/chat/completions"
@@ -314,6 +332,10 @@ class Agent:
     _stopped: bool = False  # a tool asked to stop: nothing more may move
     _beyond: dict | None = None  # this place: the out_of_reach failure for the part of a side out of reach
     _held_shape: tuple | None = None  # (outline relative to the grip point, gripper yaw, width, grip z) of what pick took
+    poses_file: Path | None = poses.DEFAULT_PATH  # save_pose writes here; None (sim): only in memory
+    _hmap: HeightMap = field(default_factory=HeightMap)  # mid-level floor checks: _heights
+    _plane: np.ndarray | None = None  # its table plane, fitted on the first frame
+    _free: np.ndarray | None = None  # per cell never seen: the lowest height any view saw through its column (_see_through)
     _pts_cache: dict = field(default_factory=dict)  # id -> (frame key, its 3D points): one deprojection per frame
     _pick_notes: dict = field(default_factory=dict)  # (id, frame_seq, held) -> the planner's 能抓 / 不能抓 for the world note
     _close: dict = field(default_factory=dict)  # id -> (world frame_seq, its 3D points from the close-up look before the grasp)
@@ -416,7 +438,7 @@ class Agent:
                 if self.on_tool:
                     self.on_tool(name, args, result)
                 if name in MOTION_TOOLS:
-                    self._pointed = name == "point" and bool(result.get("ok"))
+                    self._pointed = name in KEEP_POSE and bool(result.get("ok"))
                 if result.get("stop"):
                     # End this utterance without trying another movement or release.
                     reply = result["error"]
@@ -518,6 +540,8 @@ class Agent:
             extra["scan_s"] = round(time.monotonic() - t0, 3)
         if (self.fast.step() if fresh else self.fast.maybe_step()) is not None:
             self.runlog.event("perceive", after=why, seconds=round(self.fast.seconds, 3), version=self.world.version, **extra)
+            if getattr(self.world.frame, "depth_m", None) is not None:  # the mid-level tools' height map too, the arm as it is now
+                self._heights(self.world.frame, self.world.frame_T)
 
     def _scan_blocked(self) -> str | None:
         """Why the arm must not go to the scan pose to look now, or None: stopped (e-stop, a stop word, a tool said
@@ -612,7 +636,7 @@ class Agent:
         try:
             return fn(**args)
         except TypeError as e:
-            return {"ok": False, "error": f"bad arguments: {e}"}
+            return {"ok": False, "error": f"参数不对：{e}"}
         except Exception as e:  # noqa: BLE001 - a hardware/perception failure becomes a tool error the LLM can explain
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
@@ -708,6 +732,8 @@ class Agent:
             ids = self._resolve(query) if query else [t.id for t in self.world.objects()]
         else:
             ids = self._observe(self.skills.scan(park=not self.readonly, query=query or SCAN_QUERY), full=not query)  # read-only: never try to move
+            if not self.readonly:  # read-only: no joint reads on a look (height_at reads its own frame)
+                self._heights()  # the mid-level tools' height map, seen with the arm parked
         self._record("look", query or f"{len(ids)} 个物体", True)
         objects = [self._describe(t) for k in ids if (t := self.world.get(k)) is not None]
         if not objects:
@@ -1254,7 +1280,6 @@ class Agent:
 
     # -- mid-level tools -------------------------------------------------------------------------
     def _t_get_state(self) -> dict:
-        self._pointed = True  # mid-level tools (even queries) leave the arm where it is: settle does not park it away
         st, arm = self.m.state(), self.skills.arm
         T = self.skills.tcp_pose()
         tip = (arm.flange_pose() @ [0.0, 0.0, robot.FINGERTIP_Z, 1.0])[:3]
@@ -1269,14 +1294,13 @@ class Agent:
                 "pose": next((k for k, v in self.skills.poses.items() if np.max(np.abs(q - v)) < 0.05), None)}
 
     def _t_height_at(self, x, y) -> dict:
-        self._pointed = True
-        if (why := self._unseen()) is not None:
-            return why
-        top, what = self._top_at(np.array([float(x), float(y)]), PROBE_R_M)
-        return {"ok": True, "top_m": round(top, 3), "what": what or "桌面"}
+        if (hm := self._heights()) is None:
+            return {"ok": False, "error": "没有相机画面，不知道那里有什么"}
+        xy = np.array([float(x), float(y)])
+        top, what = self._top_in(hm, hm.disc(xy, PROBE_R_M), xy)
+        return {"ok": True, "top_m": None if top is None else round(top, 3), "what": what or "桌面"}
 
     def _t_grasp_options(self, target: str) -> dict:
-        self._pointed = True  # a pick after it still parks (pick resets this)
         hit = self._target("grasp_options", target)
         if isinstance(hit, dict):
             return hit
@@ -1287,8 +1311,7 @@ class Agent:
         return {"ok": True, "id": k, "options": [
             {"grip_m": [round(float(v), 3) for v in c.point], "width_cm": round(c.width * 100, 1),
              "open_cm": None if c.open_w is None else round(c.open_w * 100, 1),
-             "yaw_deg": round(float(np.degrees(c.approach.yaw if c.approach else c.yaw)), 1), "approach": "竖直向下，抓完竖直抬起",
-             "why_ok": "两根手指的落点有空隙、上面没压着东西、整条下抓和抬起的线机械臂都够得着", "source": c.source} for c in plan]}
+             "yaw_deg": round(float(np.degrees(c.approach.yaw if c.approach else c.yaw)), 1), "source": c.source} for c in plan]}
 
     def _t_move_tcp(self, x, y, z, yaw=None, tilt=None, roll=None, dry=False) -> dict:
         return self._move_line(np.array([x, y, z], float), yaw, tilt, roll, dry)
@@ -1300,12 +1323,11 @@ class Agent:
     def _move_line(self, xyz: np.ndarray, yaw=None, tilt=None, roll=None, dry=False) -> dict:
         """move_tcp / nudge: checked by ``_line`` (limits, obstacle floor), then ``Skills.move_line`` (the arm's own
         checks: workspace, and on RosArm the box / zone, speed, tracking, take-over)."""
-        if (why := self._unseen()) is not None:  # faults, e-stop, take-over: the arm's own checks refuse the move
-            return why
         line = self._line(self.skills.tcp_pose(), xyz, yaw, tilt, roll)
         return line if isinstance(line, dict) else (self._reach if dry else self._go)(line)
 
-    def _line(self, T: np.ndarray, xyz, yaw=None, tilt=None, roll=None, skip: str | None = None, table: float = FLOOR_M):
+    def _line(self, T: np.ndarray, xyz, yaw=None, tilt=None, roll=None, skip: str | None = None, table: float = FLOOR_M,
+              half: float = HALF_OPEN_M):
         """The straight TCP move from pose ``T`` to ``xyz`` with the tool at (yaw, tilt, roll) degrees (None: as now), as
         (xyz, yaw, tilt, roll) in rad for ``Skills.move_line``, or the tool's error answer: v1 limits (10 cm, 45 deg turn,
         30 deg off vertical) and the obstacle floor (``_floor``; ``skip`` / ``table`` as there)."""
@@ -1324,7 +1346,10 @@ class Agent:
             return {"ok": False, "error": f"一次最多平移 {MAX_STEP_M * 100:.0f} 厘米，这次要 {step * 100:.1f} 厘米：分几次调用"}
         if abs(turn) > MAX_TURN_DEG + 1e-6:
             return {"ok": False, "error": f"一次最多转 {MAX_TURN_DEG:.0f} 度，这次要 {abs(turn):.0f} 度：分几次调用"}
-        if (why := self._floor(T, xyz, R, skip, table)) is not None:
+        tip = lambda M, p: p[2] + min((M @ [h, 0.0, FINGERTIP_BELOW_TCP])[2] for h in (-HALF_OPEN_M, HALF_OPEN_M))
+        if self.m.state()["holding"] and tip(R, xyz) < tip(T[:3, :3], T[:3, 3]) - 1e-3:  # it hangs below the fingertips
+            return {"ok": False, "error": "手里拿着东西时不能往下移（会把它压到下面的东西上）：放下请用 place"}
+        if (why := self._floor(T, xyz, R, skip, table, half=half)) is not None:
             return {"ok": False, "error": why}
         return xyz, *np.radians([now[0] + turn, want[1], want[2]])
 
@@ -1340,8 +1365,6 @@ class Agent:
     def _shove(self, kind: str, target: str | None, direction_deg, distance_m, height_m, dry=False) -> dict:
         """push / slide / pull: down (or up) to ``height_m`` in place, then a straight horizontal line, orientation as now;
         both checked before anything moves. The line leaves the object it acts on out of the floor."""
-        if (why := self._unseen()) is not None:
-            return why
         k = None
         if target:
             if isinstance(hit := self._target(kind, target), dict):
@@ -1360,13 +1383,14 @@ class Agent:
         if height_m is not None and not float(height_m) >= TABLE_MIN_M:
             return {"ok": False, "error": f"height_m 不能低于 {TABLE_MIN_M:.3f} 米（指尖会蹭桌面）"}
         low = here + [0.0, 0.0, dz]
-        first = self._line(T, low, table=TABLE_MIN_M)  # straight down onto nothing, the object included
+        half = 0.0 if kind == "push" else HALF_OPEN_M  # push closes the fingers first and keeps them closed
+        first = self._line(T, low, table=TABLE_MIN_M, half=half)  # straight down onto nothing, the object included
         if isinstance(first, dict):
             return first
         T_low = T.copy()
         T_low[:3, 3] = low
         end = low + d * np.array([np.cos(heading), np.sin(heading), 0.0])
-        second = self._line(T_low, end, skip=k, table=TABLE_MIN_M)
+        second = self._line(T_low, end, skip=k, table=TABLE_MIN_M, half=half)
         if isinstance(second, dict):
             return second
         if k is not None and (why := self._misses(k, low, end, tip, 0.0 if kind == "push" else None)) is not None:
@@ -1376,11 +1400,8 @@ class Agent:
         if kind == "push" and not self.skills.arm.set_gripper(0.0):
             return self._failed("没能合上手指")
         res = self._go(first, second)
-        if res["ok"]:  # the object moved: the world model's view of it is stale
-            if self.fast is None:
-                self._full_look = False
-            elif not self.scan_pose:  # shortcut: on the scan-pose camera the next utterance's look catches up
-                self._perceive(kind)
+        if res["ok"] and self.fast is not None and not self.scan_pose:  # it moved: look again (names, ids; heights are read per move)
+            self._perceive(kind)
         return {**res, **({"id": k} if k else {})}
 
     def _misses(self, k: str, a: np.ndarray, b: np.ndarray, tip_dz: float, width: float | None) -> str | None:
@@ -1408,7 +1429,6 @@ class Agent:
                 if detail := getattr(self.skills.arm, "detail", ""):
                     out["detail"] = detail  # RosArm: which check refused (box, zone, tracking...)
                 return out
-        self._pointed = True  # the pose is the answer: settle does not park
         return {"ok": True, "tcp_m": [round(float(v), 3) for v in self.skills.tcp_pose()[:3, 3]]}
 
     @staticmethod
@@ -1416,69 +1436,179 @@ class Agent:
         """Degrees between the tool axis and straight down."""
         return float(np.degrees(np.arccos(np.clip(-R[2, 2], -1.0, 1.0))))
 
-    def _floor(self, T: np.ndarray, to: np.ndarray, R: np.ndarray, skip: str | None = None, table: float = FLOOR_M) -> str | None:
-        """Why the straight TCP line from pose ``T`` to ``to`` (tool turning to ``R``) takes the lower fingertip under
-        ``FLOOR_M`` over what lies below the gripper's span, or under ``table`` over the bare table, else None. ``skip``:
-        an object the move acts on (push), left out. Starting lower than that (just after a grasp), it may not go lower.
+    def _floor(self, T: np.ndarray, to: np.ndarray, R: np.ndarray, skip: str | None = None, table: float = FLOOR_M,
+               strict: bool = False, half: float = HALF_OPEN_M) -> str | None:
+        """Why the straight TCP line from pose ``T`` to ``to`` (tool turning to ``R``) takes the lower fingertip of the
+        fully open gripper under ``FLOOR_M`` over what stands in its footprint (``_top_in``, a fresh height map), or
+        under ``table`` over the bare table, or over cells it cannot see; else None. ``skip``: the object the move acts
+        on (push), left out. Starting under that floor (or blind there), only straight up as it is; ``strict``: not even that.
+        ``half``: the fingers' half opening checked, fully open unless they are closed for the whole move (push: an
+        opening later is checked by set_gripper).
         shortcut: the tool turn is interpolated linearly in the fingertip offsets (not slerp); fine within 45 deg."""
-        w = self.skills.arm.status().get("gripper_width")
-        half = (robot.GRIPPER_MAX_WIDTH if w is None else w) / 2
-        r = half + planning.FINGER_T
-        tips = lambda M: M @ np.array([[half, 0.0, FINGERTIP_BELOW_TCP], [-half, 0.0, FINGERTIP_BELOW_TCP], [0.0, 0.0, FINGERTIP_BELOW_TCP]]).T
+        if (hm := self._heights()) is None:
+            return "没有相机画面，不知道下面有什么：不能移"
+        tips = lambda M: M @ np.array([[half, 0.0, FINGERTIP_BELOW_TCP], [-half, 0.0, FINGERTIP_BELOW_TCP],
+                                       [0.0, 0.0, FINGERTIP_BELOW_TCP]]).T
         a, b, here = tips(T[:3, :3]), tips(R), T[:3, 3]
 
         def clear(s):
-            p = here + s * (to - here) + (1 - s) * a.T + s * b.T  # the two fingertips and their middle
-            top, what = self._top_at(p[2, :2], r, skip)
-            return min(p[0, 2], p[1, 2]) - top - (FLOOR_M if what else table), top, what
+            p = here + s * (to - here) + ((1 - s) * a + s * b).T  # the two fingertips and their middle
+            axis = ((1 - s) * T[:3, 0] + s * R[:, 0])[:2]  # the fingers' closing direction, seen from above
+            top, what = self._top_in(hm, self._footprint(hm, p[2, :2], axis, half), p[2, :2], skip)
+            return (None if top is None else min(p[0, 2], p[1, 2]) - top - (FLOOR_M if what else table)), top, what
 
-        need = min(0.0, clear(0.0)[0])
+        c0, top, what = clear(0.0)
+        if c0 is None or c0 < 0:
+            why = (f"{what}" if c0 is None else f"现在离{what or '桌面'}只有 {(c0 + (FLOOR_M if what else table)) * 100:.1f} 厘米")
+            if strict:
+                return why + "：先往上抬"
+            if np.linalg.norm((to - here)[:2]) > 1e-3 or to[2] < here[2] - 1e-4 or not np.allclose(R, T[:3, :3], atol=0.01):
+                return why + "：只能先竖直往上抬，再平移或转动"
+            return None
         for s in np.linspace(0.0, 1.0, max(2, int(np.ceil(np.linalg.norm(to - here) / 0.01)) + 1))[1:]:
             c, top, what = clear(s)
-            if c < need - 1e-4:
+            if c is None:
+                return f"路径下面有一片看不清（深度缺失或被挡住）：{what}，不能移"
+            if c < 0:
                 floor = FLOOR_M if what else table
-                return (f"太低了：路径上指尖会到{what or '桌面'}（顶面离桌 {top * 100:.1f} 厘米）上方 {(c + floor) * 100:.1f} 厘米，"
+                return (f"太低了：路径上张开的指尖会到{what or '桌面'}（顶面离桌 {top * 100:.1f} 厘米）上方 {(c + floor) * 100:.1f} 厘米，"
                         f"至少要 {floor * 100:.1f} 厘米；先查 height_at，抬高一点再移")
         return None
 
+    def _heights(self, frame=None, T=None):
+        """The agent's height map (``occupancy.HeightMap``) updated from ``frame`` (taken with the arm as it is now) or
+        the global camera now, the arm cut out by its joints, so every move is checked against a fresh look; None without
+        a frame. Cells hidden now (under the hand) keep their last reading, never-seen cells stay unknown (``_top_in``
+        refuses them); every look (``_t_look``, ``_perceive``) feeds it too, with the arm out of the way.
+        shortcut: a cell hidden now may keep a reading from before someone put something there; a second camera would see it."""
+        try:
+            if frame is None:
+                frame, T = self.skills.overhead.read(), self.skills._T_overhead()
+            line, tcp = arm_line(self.skills.arm), self.skills.tcp_pose()
+        except Exception:  # noqa: BLE001 - no frame: nothing to check against, the caller refuses
+            log.exception("height map: no frame")
+            return None
+        T = T if T is not None else self.skills._T_overhead()
+        xyz = base_xyz(frame, T, MAP_STRIDE)
+        pts = xyz.reshape(-1, 3)
+        if self._plane is None:
+            self._plane = fit_plane(pts)
+        h = height(xyz, self._plane, line).ravel()
+        # Above the fingertips right by the hand it is (most likely) the hand: arm_points misses the tilted housing / camera
+        # mount. Those cells keep their last reading instead of taking the hand as an obstacle.
+        tip = tcp[2, 3] + min((tcp[:3, :3] @ [d, 0.0, FINGERTIP_BELOW_TCP])[2] for d in (-HALF_OPEN_M, HALF_OPEN_M))
+        with np.errstate(invalid="ignore"):
+            h[(np.hypot(pts[:, 0] - tcp[0, 3], pts[:, 1] - tcp[1, 3]) < HAND_REACH_M) & (pts[:, 2] > tip - 0.005)] = np.nan
+        ok = ~np.isnan(h)
+        self._hmap.update(pts[ok, :2], h[ok], frame.depth_m[::MAP_STRIDE, ::MAP_STRIDE].ravel()[ok])
+        if self._free is None:
+            self._free = np.full(self._hmap.height.size, np.nan)
+        if len(unseen := np.flatnonzero(np.isnan(self._hmap.height.ravel()))):  # shadows: bound them by what this view sees through
+            self._free[unseen] = np.fmin(self._free[unseen], self._see_through(_cell_xy(self._hmap, unseen), frame, T))
+        return self._hmap
+
+    @staticmethod
+    def _footprint(hm, c: np.ndarray, axis: np.ndarray, half: float = HALF_OPEN_M) -> np.ndarray:
+        """Cells of the gripper's footprint centred at ``c``: the fingers ``half`` open each side along ``axis`` (closing
+        direction) plus their thickness and a margin, the housing across it (``FOOT_*``)."""
+        n = float(np.linalg.norm(axis))
+        u = axis / n if n > 1e-6 else np.array([1.0, 0.0])
+        along = half + planning.FINGER_T + FOOT_MARGIN_M
+        cells = hm.disc(c, float(np.hypot(along, FOOT_ACROSS_M)))
+        d = _cell_xy(hm, cells) - c
+        return cells[(np.abs(d @ u) <= along) & (np.abs(d @ [-u[1], u[0]]) <= FOOT_ACROSS_M)]
+
+    def _top_in(self, hm, cells: np.ndarray, near: np.ndarray, skip: str | None = None) -> tuple[float | None, str | None]:
+        """(highest top above the table among ``cells`` standing clear of it, what it is: an object's id and name, 桌上的东西,
+        or None for the bare table); top None (what says why) when over ``UNKNOWN_MAX`` of them were never seen.
+        ``skip``: an object whose cells (within ``SKIP_M`` of its points) do not count."""
+        if not len(cells):
+            return None, f"({near[0]:.2f}, {near[1]:.2f}) 在桌面范围外"
+        if skip is not None and (t := self.world.get(skip)) is not None:
+            cells = cells[cKDTree(self._points(t)[:, :2]).query(_cell_xy(hm, cells))[0] > SKIP_M]
+        h = hm.height.ravel()[cells]
+        up = hm.standing(cells)
+        if (unk := np.isnan(h)).any() and self._free is not None:  # never seen (a shadow): as high as no view saw through
+            h, up = h.copy(), up.copy()
+            h[unk] = self._free[cells[unk]]
+            up[unk] = h[unk] > ELEVATED_M
+        if np.isnan(h).mean() > UNKNOWN_MAX:
+            return None, f"({near[0]:.2f}, {near[1]:.2f}) 附近看不清"
+        if not up.any():
+            return 0.0, None
+        i = int(np.nanargmax(np.where(up, h, np.nan)))
+        if unk[i]:
+            return float(h[i]), "被挡住看不见的地方"
+        at = _cell_xy(hm, cells[[i]])[0]
+        what = next((f"{o.id}（{o.name or '命名中'}）" for o in self.world.objects() if o.id not in (self.world.held, skip)
+                     and np.min(np.linalg.norm(self._points(o)[:, :2] - at, axis=1)) < 0.01), "桌上的东西")
+        return float(h[i]), what
+
+    def _see_through(self, xy: np.ndarray, frame, T: np.ndarray) -> np.ndarray:
+        """For cells never seen (behind something from the camera): the lowest height (m over the table) at which this
+        view sees through the space over each, i.e. an upper bound on what can stand there if things stand on the table;
+        NaN where it does not see through up to 20 cm."""
+        hs = np.arange(0.005, 0.2001, 0.005)
+        P = np.c_[np.repeat(xy, len(hs), axis=0), np.tile(hs, len(xy))]
+        P[:, 2] += P[:, 0] * self._plane[0] + P[:, 1] * self._plane[1] + self._plane[2]
+        Pc = transform_points(invert(T), P)
+        uv = np.round(frame.intrinsics.project(Pc)).astype(int)
+        H, W = frame.depth_m.shape
+        ok = (Pc[:, 2] > 0) & (uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)
+        d = np.zeros(len(P))
+        d[ok] = frame.depth_m[uv[ok, 1], uv[ok, 0]]
+        free = (ok & (d > Pc[:, 2] + 0.005)).reshape(len(xy), len(hs))  # the ray reaches past the point: nothing there
+        return np.where(free.any(axis=1), hs[np.argmax(free, axis=1)], np.nan)
+
     def _t_set_gripper(self, width_m, force_n=None) -> dict:
-        self._pointed = True
         w, f = float(width_m), 1.0 if force_n is None else float(force_n)
         if not 0.0 <= w <= robot.GRIPPER_MAX_WIDTH:
             return {"ok": False, "error": f"开口要在 0 到 {robot.GRIPPER_MAX_WIDTH * 100:.1f} 厘米之间"}
         if not 0.0 < f < np.inf:
             return {"ok": False, "error": "夹紧力要是正数"}
         st = self.m.state()
-        if st["holding"] and w > (st.get("gripper_width") or 0.0) + 0.002:
+        was = st.get("gripper_width") or 0.0
+        if st["holding"] and w > was + 0.002:
             return {"ok": False, "error": "手里拿着东西，张开会把它掉下去：要放下请用 place"}
+        if w > was + 0.002:  # opening: the open fingers must not land in something
+            T = self.skills.tcp_pose()
+            if (why := self._floor(T, T[:3, 3], T[:3, :3], strict=True)) is not None:
+                return {"ok": False, "error": "张开会碰到东西：" + why}
         ok = self.skills.arm.set_gripper(w, f)  # RosArm clamps the force to its grip_force range
         now = self.skills.arm.status().get("gripper_width")
         out = {"width_cm": None if now is None else round(now * 100, 1)}
+        if ok and now is not None and w < was and now > w + 0.003:  # closed onto something: it is held now
+            self.skills.holding, self.skills._held_w = True, now  # (no opening while holding, put down at settle, no scan)
+            out["holding"] = True
         if not ok:
             return {**self._failed("夹爪没到位"), **out, **({"detail": d} if (d := getattr(self.skills.arm, "detail", "")) else {})}
         return {"ok": True, **out}
 
     def _t_go_pose(self, name: str, dry=False) -> dict:
-        name = name.strip()
+        name = str(name).strip()
         if name not in self.skills.poses:
             return {"ok": False, "error": f"没有叫 {name} 的位姿，现有：{'、'.join(sorted(self.skills.poses))}"}
+        if name == (self.scan_pose or "scan") and self.m.state()["holding"]:  # as _scan_blocked: the wrist tilts, joint 6 turns round
+            return {"ok": False, "error": "手里拿着东西不能去扫描位：先放下"}
         if dry:  # shortcut: the joint move only, not go_pose's rise to transit height first (straight up from where it is)
             return self._joints_ok(self.skills.arm.joint_angles(), self.skills.poses[name]) or {"ok": True, "dry_run": True}
         if not self.m.move_to(name):
             return self._failed(f"没能到 {name}")
-        self._pointed = True  # asked to be there: settle does not park
         return {"ok": True, "pose": name}
 
     def _t_save_pose(self, name: str) -> dict:
-        self._pointed = True
-        name = name.strip()
-        if not name or name in FIXED_POSES:
-            return {"ok": False, "error": f"位姿名不能为空，也不能是 {'、'.join(sorted(FIXED_POSES))}（系统自己要用）"}
+        if not isinstance(name, str) or not 0 < len(name := name.strip()) <= 32:
+            return {"ok": False, "error": "位姿名要是 1 到 32 个字"}
+        if name in FIXED_POSES:
+            return {"ok": False, "error": f"不能覆盖 {'、'.join(sorted(FIXED_POSES))}（系统自己要用）"}
+        if (z := float(self.skills.tcp_pose()[2, 3])) < self.skills.ws.transit_z:  # go_pose drives there with a joint move
+            return {"ok": False, "error": f"太低了不能存：TCP 离桌 {z * 100:.0f} 厘米，要在过渡高度 {self.skills.ws.transit_z * 100:.0f} 厘米以上"}
         q = self.skills.arm.joint_angles()
-        poses.save(name, q)  # refuses joints outside the limits (ValueError -> tool error)
+        if self.poses_file is not None:
+            poses.save(name, q, self.poses_file)  # refuses joints outside the limits (ValueError -> tool error)
         existed = name in self.skills.poses
         self.skills.poses[name] = np.asarray(q, float)
-        return {"ok": True, "pose": name, "file": str(poses.DEFAULT_PATH), "overwrote": existed}
+        return {"ok": True, "pose": name, "file": None if self.poses_file is None else str(self.poses_file), "overwrote": existed}
 
     def _t_dry_run(self, tool: str, args: dict | None = None) -> dict:
         args = dict(args or {})
@@ -1546,35 +1676,6 @@ class Agent:
         res = self._spot(target[0], k, origin)
         return res if isinstance(res, dict) else {"ok": True, "dry_run": True, "position_m": [round(float(v), 3) for v in res[0]]}
 
-    def _unseen(self) -> dict | None:
-        """The tool's error answer when the table's contents are unknown (on-demand perception before a full look)."""
-        if self.fast is None and not self._full_look:
-            return {"ok": False, "error": "还没看过整张桌面，不知道哪里有东西：先 look（query 不填）"}
-        return None
-
-    def _top_at(self, xy: np.ndarray, r: float, skip: str | None = None) -> tuple[float, str | None]:
-        """Highest top (m above the table, base z) within ``r`` of ``xy``: the objects' points (not the held one, nor
-        ``skip``) and, with the geometry fast layer, its height map (minus cells within 1 cm of ``skip``'s points); and
-        what it is (None: the bare table)."""
-        top, what = 0.0, None
-        if (hm := self.world.occupancy) is not None:
-            cells = hm.disc(xy, r)
-            if skip is not None and (t := self.world.get(skip)) is not None and len(cells):
-                i, j = np.divmod(cells, hm.shape[1])
-                c = np.c_[X_RANGE[0] + (i + 0.5) * CELL_M, Y_RANGE[0] + (j + 0.5) * CELL_M]
-                cells = cells[cKDTree(self._points(t)[:, :2]).query(c)[0] > 0.01]
-            h = hm.height.ravel()[cells]
-            if np.isfinite(h).any() and (m := float(np.nanmax(h))) > top:
-                top, what = m, "桌上的东西（高度图）"
-        for t in self.world.objects():
-            if t.id in (self.world.held, skip):
-                continue
-            P = self._points(t)
-            near = np.hypot(P[:, 0] - xy[0], P[:, 1] - xy[1]) <= r
-            if near.any() and (m := float(P[near, 2].max())) > top:
-                top, what = m, f"{t.id}（{t.name or '命名中'}）"
-        return top, what
-
     @staticmethod
     def _pointing_down(T: np.ndarray) -> bool:
         """The tool points straight down within ``DOWN_TOL_DEG`` (move_tcp / nudge only move top-down)."""
@@ -1590,6 +1691,12 @@ def _hull(pts: np.ndarray, frame, T_base_cam: np.ndarray) -> np.ndarray:
     if len(p) >= 3:
         cv2.fillConvexPoly(m, cv2.convexHull(np.round(frame.intrinsics.project(p)).astype(np.int32)), 1)
     return m
+
+
+def _cell_xy(hm, cells: np.ndarray) -> np.ndarray:
+    """Base xy of height-map cell centres."""
+    i, j = np.divmod(cells, hm.shape[1])
+    return np.c_[X_RANGE[0] + (i + 0.5) * CELL_M, Y_RANGE[0] + (j + 0.5) * CELL_M]
 
 
 def _projected_match(segs: list[Segment], pts: np.ndarray, frame, T_base_cam: np.ndarray) -> Segment | None:

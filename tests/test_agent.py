@@ -117,7 +117,7 @@ def test_failures_are_reported_not_raised(make_agent):
     results = tool_results(s)
     assert [r["ok"] for r in results] == [False] * 4
     assert "没有" in results[0]["error"] and "手里没有" in results[1]["error"]
-    assert "unknown tool" in results[2]["error"] and "bad arguments" in results[3]["error"]
+    assert "unknown tool" in results[2]["error"] and "参数不对" in results[3]["error"]
 
 
 def test_inspect_confirms_close_up(make_agent):

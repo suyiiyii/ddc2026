@@ -221,7 +221,7 @@ def build_agent(rig, perception: str, *, arm_poses=None, drawer_routines=None, r
     except (ImportError, RuntimeError):
         pass
     agent = Agent(skills, LLM.from_env(transport=rl.transport("agent")), memory=memory, readonly=rig.backend == "ros-readonly", runlog=rl,
-                  close_up=close_up == "on")
+                  close_up=close_up == "on", poses_file=None if rig.backend == "sim" else poses.DEFAULT_PATH)  # sim: save_pose in memory only
     agent.world.listeners.append(rl.world)
     if perception == "world":
         from .world import Namer, YoloeFastPerception
