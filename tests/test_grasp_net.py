@@ -174,3 +174,22 @@ def test_default_source_is_the_networks_fallback(feas, monkeypatch):
     plan = plan_grasp(pts, {}, feas, 3)
     np.testing.assert_allclose(plan[0].point, geo[0].point)
     assert plan[0].source == "geometry" and "net" in [c.source for c in plan]
+
+
+def test_fallback_keeps_a_rings_middle_first(feas):
+    """A tape: geometry's ring-middle grip (across the whole ring) stays the first try; the network's wall grip
+    comes only as the retry."""
+    def ring(x, y):
+        r = np.hypot(x - 0.30, y)
+        return (r >= 0.019) & (r <= 0.033)
+
+    from test_planning import flat
+
+    pts = flat(ring, z=0.02)
+    geo = plan_grasp(pts, {}, feas, 1, source=False)
+    h = _fake_hint([(np.array([0.30, 0.026]), np.pi / 2)], grid=True, quality=np.ones((gn.N, gn.N), np.float32))
+    h.first = 1
+    plan = plan_grasp(pts, {}, feas, 3, source=lambda *_: h)
+    assert plan[0].source == "geometry" and np.linalg.norm(plan[0].point[:2] - (0.30, 0.0)) < 0.004 and plan[0].width > 0.06
+    np.testing.assert_allclose(plan[0].point, geo[0].point)
+    assert plan[1].source == "net"
