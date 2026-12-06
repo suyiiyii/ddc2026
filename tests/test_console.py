@@ -220,6 +220,12 @@ def test_ros_cameras_subscribe_only_while_watched_or_talking(monkeypatch):
     assert req(base + "/api/say", {"text": "桌上有什么"})["ok"]  # an utterance resubscribes before the agent looks
     assert wait_for(lambda: any(e["kind"] == "reply" for e in console.events)) and cam.reads > reads
     assert wait_for(lambda: not cam.subscribed)
+    assert req(base + "/api/hear", {"text": "焊锡丝快用完了"})["ok"]  # people talking (no wake word): cameras wake and stay
+    assert wait_for(lambda: cam.subscribed)
+    time.sleep(0.5)
+    assert cam.subscribed
+    console._talk -= console_mod.TALK_S
+    assert wait_for(lambda: not cam.subscribed)
 
 
 class SimCam:

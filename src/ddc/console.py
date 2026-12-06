@@ -56,7 +56,8 @@ from .agent import STOP_WORDS, _env_engine, spoken
 
 log = logging.getLogger(__name__)
 FRAME_PERIOD = 1 / float(os.environ.get("DDC_CONSOLE_FPS", "10"))  # preview refresh; set DDC_CONSOLE_FPS=0.3 on slow boards (a sim render costs ~1.1 s on the X5 CPU)
-IDLE_S = float(os.environ.get("DDC_CONSOLE_IDLE_S", "10"))  # stop previews / unsubscribe pausable (ROS) cameras after this long with no viewer and no utterance
+IDLE_S = float(os.environ.get("DDC_CONSOLE_IDLE_S", "10"))
+TALK_S = 120.0  # cameras stay subscribed this long after the last sentence heard at the table: resubscribing costs ~2 s  # stop previews / unsubscribe pausable (ROS) cameras after this long with no viewer and no utterance
 IDLE_FAST_S = float(os.environ.get("DDC_CONSOLE_IDLE_FAST_S", "5"))  # idle: fast layer at most this often (utterances still step it at once)
 MAX_PTT_S = 30.0  # a press longer than this lost its release (tab closed, network gone): end it, do not act on it
 HEAR_S, HEAR_N = 180.0, 40  # listening: the conversation a woken round gets, at most this old / this many sentences
@@ -95,6 +96,7 @@ class Console:
         self.views: set[str] = set()  # camera views this rig has ("overhead", "wrist")
         self.viewers = 0  # open /api/stream/ responses
         self._active = 0.0  # monotonic time someone last watched or talked
+        self._talk = -TALK_S  # monotonic time a sentence (or partial) was last heard at the table
         self._paused = False  # pausable cameras unsubscribed
         self._last_fast = 0.0  # monotonic time of the last idle fast-layer step
         self.ready = threading.Event()
@@ -132,7 +134,7 @@ class Console:
         now = time.monotonic()
         if self.viewers or self.busy or not self.inbox.empty():
             self._active = now
-        live = now - self._active < IDLE_S
+        live = now - self._active < IDLE_S or now - self._talk < TALK_S  # owner 12-07: no sleeping while people talk
         skills = self.agent.skills
         cams = {id(c): c for c in (skills.overhead, skills.wrist) if hasattr(c, "pause")}.values()
         if cams and live == self._paused:
@@ -207,7 +209,9 @@ class Console:
             except queue.Empty:
                 text = None
             if text is PRIME:  # not busy: the sentence that called us is still being spoken
-                if (prime := getattr(agent, "prime", None)) is not None:
+                cold = self._paused
+                self._watched()  # wake the cameras now; a cold camera has no frame for ~2 s, so no early look then
+                if not cold and (prime := getattr(agent, "prime", None)) is not None:
                     try:
                         prime()
                     except Exception:  # noqa: BLE001 - a failed early look: the utterance looks as before
@@ -321,6 +325,7 @@ class Console:
     def partial(self, text: str) -> dict:
         """An interim transcript from a mic that is not ours (the worn mic on the X5, 12-07): the name primes a look,
         a stop word halts a moving arm, and a hush word cuts our speech (that mic still hears while we speak)."""
+        self._talk = time.monotonic()
         hushed = bool(self.speaking and self.speaker and any(w in text for w in HUSH_WORDS) and self.speaker.hush())
         self._heard(text)
         return {"ok": True, "hushed": hushed}
@@ -329,6 +334,7 @@ class Console:
         """A sentence heard at the table (the listener's, or /api/hear's): into the buffer; a stop word e-stops; one that
         calls the arm hands it the conversation since its last round (new round when idle, else joins the running one)."""
         text = text.strip()
+        self._talk = time.monotonic()
         self._primed = False  # the sentence is over: the next one may prime again
         if not text:
             return {"ok": False, "error": "empty"}
