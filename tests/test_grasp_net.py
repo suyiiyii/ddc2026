@@ -131,16 +131,19 @@ def test_source_failure_and_missing_model_fall_back_to_geometry(feas, monkeypatc
 
     geo = plan_grasp(pts, {}, feas, 1)
     np.testing.assert_allclose(plan_grasp(pts, {}, feas, 1, source=boom)[0].point, geo[0].point)
-    for env in ("off", str(tmp_path / "missing.onnx")):
+    for env in (None, "off", str(tmp_path / "missing.onnx")):  # unset: off (the default, owner 2026-12-06)
         monkeypatch.setattr(gn, "_net", None)
         monkeypatch.setattr(gn, "_failed", False)
-        monkeypatch.setenv("DDC_GRASP_NET", env)
+        if env:
+            monkeypatch.setenv("DDC_GRASP_NET", env)
+        else:
+            monkeypatch.delenv("DDC_GRASP_NET", raising=False)
         assert gn.candidate_source(pts, {}) is None
 
 
 @pytest.mark.skipif(not HAVE_MODEL, reason="models/ has no grasp net (scripts/fetch_grasp_net_onnx.sh)")
-def test_default_source_runs_the_model(feas, monkeypatch, fresh_model):
-    monkeypatch.delenv("DDC_GRASP_NET", raising=False)
+def test_opt_in_source_runs_the_model(feas, monkeypatch, fresh_model):
+    monkeypatch.setenv("DDC_GRASP_NET", gn.DEFAULT_MODEL)
     pts = bar(0.30, 0.0, 0.02, 0.08)
     h = planning.candidate_source(pts, {"B": bar(0.30, 0.08, 0.03, 0.03, z=0.04)})
     assert isinstance(h, gn.Hint) and h.view.maps[0].shape == (gn.N, gn.N) and h.seeds

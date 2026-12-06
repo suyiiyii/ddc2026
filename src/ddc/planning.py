@@ -408,4 +408,4 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
 
 from . import grasp_net  # noqa: E402
 
-candidate_source = grasp_net.candidate_source  # the grasp network's grips (Agent.pick's retries); None without its model
+candidate_source = grasp_net.candidate_source  # the grasp network's grips (Agent.pick's retries); None unless DDC_GRASP_NET opts in

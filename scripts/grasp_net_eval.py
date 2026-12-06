@@ -1,11 +1,11 @@
-"""The agent's pick loop in the sim, geometry vs the default (the grasp network as the retry after a miss).
+"""The agent's pick loop in the sim, geometry vs the grasp network as the retry after a miss (opt-in).
 
 As ``Agent.pick``: up to 3 attempts; the first plans with geometry only (the network only when geometry
 has no feasible grip), after a miss the arm parks, looks again and plans with ``planning.candidate_source``
 (the network's grips first), taking the first grip that is not ``same_grip`` as a tried one. Success = the
 object rose >= 3 cm (sim ground truth: evaluation only). Ground-truth segmentation masks stand in for the
 fast layer so both variants see the same objects; every variant's first look gets the same depth noise.
-Variants: "geom" (DDC_GRASP_NET=off) and "default". docs/grasp-net.md has the results (the earlier
+Variants: "geom" and "net" (DDC_GRASP_NET set to grasp_net.DEFAULT_MODEL unless already set). docs/grasp-net.md has the results (the earlier
 first-choice comparison of views, weights and uses ran with this script at 9f05eac).
 
     PYTHONPATH=src python scripts/grasp_net_eval.py --scene real --rot 0 --out results.jsonl [--targets ...]
@@ -20,10 +20,12 @@ import math
 import sys
 import time
 
+import os
+
 import mujoco
 import numpy as np
 
-from ddc import planning, poses
+from ddc import grasp_net, planning, poses
 from ddc.backend import open_rig
 from ddc.planning import Failure, covered_by, plan_grasp, same_grip, track_points
 from ddc.skills import Skills
@@ -31,7 +33,7 @@ from ddc.world import WorldModel, segment_of
 
 LIFT_M = 0.03
 IRREGULAR = ("pliers", "cutters", "scissors", "tweezers", "screwdriver", "wrench", "clamp", "cable", "banana")
-VARIANTS = ("geom", "default")
+VARIANTS = ("geom", "net")
 
 
 def rotate_objects(world, names, deg: float) -> None:
@@ -97,7 +99,7 @@ def trial(rig, sk, T, name, var) -> dict:
             break
         P, others = pts[name], {k: v for k, v in pts.items() if k != name}
         t0 = time.perf_counter()
-        net = planning.candidate_source if var == "default" else None
+        net = planning.candidate_source if var == "net" else None
         plan = plan_grasp(P, others, sk.feas, 3 + len(tried), source=net if tried else None)
         if net and not tried and isinstance(plan, Failure) and isinstance(p := plan_grasp(P, others, sk.feas, 3, source=net), list):
             plan = p
@@ -156,6 +158,7 @@ def main(argv=None):
     ap.add_argument("--out")
     ap.add_argument("--list", action="store_true", help="print the targets (not covered) and stop")
     a = ap.parse_args(argv)
+    os.environ.setdefault("DDC_GRASP_NET", grasp_net.DEFAULT_MODEL)  # the "net" variant opts in
     rig = open_rig("sim", scene=a.scene, seed=a.seed)
     w = rig.world
     loose = [w.model.body(b).name for b in range(w.model.nbody)

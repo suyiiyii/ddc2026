@@ -10,7 +10,7 @@
   "closeup-on": {"env": {"DDC_CLOSEUP": "on"}, "needs": ["DDC_CLOSEUP"], "note": "R1：抓前近景复检（bfe9212 起默认 on）"},
   "closeup-off": {"env": {"DDC_CLOSEUP": "off"}, "needs": ["DDC_CLOSEUP"], "note": "R1：不复检（a5f2f55 及以前的行为）"},
   "overview-wrist": {"env": {"DDC_OVERVIEW": "wrist"}, "needs": ["DDC_OVERVIEW"], "note": "R1：腕部相机当全局视角（仿真默认 overhead）"},
-  "grasp-net-default": {"env": {"DDC_GRASP_NET": "jacquard-grconvnet3-d.onnx"}, "needs": ["DDC_GRASP_NET"], "note": "GN：默认，抓空后的重试先用抓取网络（Jacquard 深度版）的抓取点；需要 models/ 里有它（scripts/fetch_grasp_net_onnx.sh）"},
-  "grasp-net-off": {"env": {"DDC_GRASP_NET": "off"}, "needs": ["DDC_GRASP_NET"], "note": "GN：关掉网络，只用几何（14ede6a 及以前的行为）"}
+  "grasp-net-off": {"env": {"DDC_GRASP_NET": "off"}, "needs": ["DDC_GRASP_NET"], "note": "GN：只用几何（默认）"},
+  "grasp-net-on": {"env": {"DDC_GRASP_NET": "jacquard-grconvnet3-d.onnx"}, "needs": ["DDC_GRASP_NET"], "note": "GN：opt-in，抓空后的重试先用抓取网络（Jacquard 深度版）的抓取点；需要 models/ 里有它（scripts/fetch_grasp_net_onnx.sh）"}
  }
 }

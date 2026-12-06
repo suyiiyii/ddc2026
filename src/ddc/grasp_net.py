@@ -8,16 +8,14 @@ so a pixel is a fixed size on the table and the angle is a yaw. Its peaks inside
 grip seeds (``Hint``) that go through ``planning.plan_grasp``'s width / finger-spot / covered / reach
 checks like the geometric ones.
 
-Used only where its result is used (``Agent.pick``): the first try is always geometry's best feasible
-grip, without the network; after a physical miss (or when geometry has no feasible grip at all) the
-plan is made with ``candidate_source`` and the network's grips come first. Chosen in the sim
-(docs/grasp-net.md, the agent's 3-attempt loop): geometry 71 of 132, this 83; irregular 28 -> 37,
-regular 22 -> 25, tapes 21 = 21. As the first choice it hurt tapes or regular objects. Sim only for
-now: the S100P has neither onnxruntime nor the model file.
-
-``DDC_GRASP_NET``: "off", or the depth model (default ``models/jacquard-grconvnet3-d.onnx``, from
-``scripts/fetch_grasp_net_onnx.sh``). No model file, onnxruntime missing or an error: geometry only,
-logged once.
+Off by default (owner, 2026-12-06: the board has neither onnxruntime nor the model; the focus is the
+real arm). Opted in with ``DDC_GRASP_NET=jacquard-grconvnet3-d.onnx`` (in models/, from
+``scripts/fetch_grasp_net_onnx.sh``, or a path), it is used only where its result is used
+(``Agent.pick``): the first try is always geometry's best feasible grip, without the network; after a
+physical miss (or when geometry has no feasible grip at all) the plan is made with
+``candidate_source`` and the network's grips come first. In the sim (docs/grasp-net.md, the agent's
+3-attempt loop, 129 objects): geometry 72, with it 86 (+16 / -2); irregular 27 -> 40, tapes and
+regular objects not worse. Unset / "off", no model file, onnxruntime missing or an error: geometry only.
 """
 
 from __future__ import annotations
@@ -35,7 +33,7 @@ log = logging.getLogger(__name__)
 N = 224  # network input / output size
 WIDTH_SCALE = N / 2  # training labels: opening in pixels clipped to N/2, divided by N/2
 MODELS = Path(__file__).resolve().parents[2] / "models"
-DEFAULT_MODEL = "jacquard-grconvnet3-d.onnx"  # depth only: the view is rendered from points
+DEFAULT_MODEL = "jacquard-grconvnet3-d.onnx"  # the model to opt in with (DDC_GRASP_NET): depth only, the view is rendered from points
 VIEW_FILL = 0.5  # the object spans this share of the view (Jacquard objects fill about half)
 VIEW_MIN_M, VIEW_MAX_M = 0.10, 0.30
 PEAKS = 8  # network grip candidates per object
@@ -186,14 +184,14 @@ _failed = False
 
 
 def model() -> GraspNet | None:
-    """The depth model ``DDC_GRASP_NET`` names (default ``DEFAULT_MODEL`` in models/, or a path; "off": none), loaded once."""
+    """The depth model ``DDC_GRASP_NET`` names (a file in models/, e.g. ``DEFAULT_MODEL``, or a path; unset / "off": none), loaded once."""
     global _net, _failed
     if _net is None and not _failed:
-        name = os.environ.get("DDC_GRASP_NET", DEFAULT_MODEL)
+        name = os.environ.get("DDC_GRASP_NET", "off")
         path = Path(name) if os.sep in name else MODELS / name
         if name == "off":
             _failed = True  # the normal case: nothing to say
-            log.debug("DDC_GRASP_NET=off: grip candidates from geometry only")
+            log.debug("DDC_GRASP_NET unset / off: grip candidates from geometry only")
             return None
         try:
             _net = GraspNet(path)
