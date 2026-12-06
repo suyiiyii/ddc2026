@@ -769,8 +769,13 @@ class Agent:
             ok = self.m.release_at(target)
         else:
             spots, zone = target
+            in_zone = np.arange(len(spots)) < (0 if zone is None else len(zone))  # spots starts with the zone's
             for _ in range(4):  # the planner's spot; one L1 still refuses (it is not ours) drops out, next one
-                res = self._spot(spots, k, origin)
+                # The zone first on its own, turned too if need be (the planner turns only where nothing fits as
+                # carried), before anywhere else on the table as carried.
+                res = self._spot(spots[in_zone], k, origin) if in_zone.any() else None
+                if res is None or isinstance(res, dict):
+                    res = self._spot(spots, k, origin)
                 if isinstance(res, dict):
                     self._failed_where.add(where)
                     self._record(f"place:{where}", k, False)
@@ -778,7 +783,8 @@ class Agent:
                 target, spot, yaw = res
                 if (ok := self.m.release_at(target, yaw=yaw)) or self.m.state()["arm_status"] != "NO_SOLUTION":
                     break
-                spots = spots[np.linalg.norm(spots - spot, axis=1) >= 0.025]
+                keep = np.linalg.norm(spots - spot, axis=1) >= 0.025
+                spots, in_zone = spots[keep], in_zone[keep]
             if zone is not None and not any(np.allclose(spot, q) for q in zone):  # say so: it is not where the user asked
                 cell = min(GRID, key=lambda c: np.linalg.norm(self._grid(GRID[c]) - spot))
                 note = f"用户区已满，改放在桌面{ {'中': '中间', '左': '左边', '右': '右边', '上': '上边', '下': '下边'}.get(cell, cell)}一带"
