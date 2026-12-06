@@ -684,6 +684,7 @@ class Agent:
         reason = " ".join(str(a.pop("reason", "") or "") for a in (args, inner) if a is not None).strip()
         ws = self.skills.ws
         if over:  # the reach advice off for this call (planner and L1 alike); the rule sites log what they let through
+            self._join("_note_job")  # the verdicts for the world note are the advice's, not this call's
             self._over = {"tool": str(args.get("tool")) if inner is not None else name, "reason": reason, "dry": inner is not None, "ws": ws}
             self.skills.ws = self.skills.feas.ws = ws.widened()
         try:
@@ -983,7 +984,8 @@ class Agent:
         if self.readonly:  # no motion, no planner: only whether it lies in the reach ring
             return "够得着" if self.skills.ws.contains_xy(t.position) else "够不着"
         self._join("_note_job")  # one writer of the verdict cache at a time
-        key = (t.id, self.world.version, self.world.held)  # a new frame of an unchanged world keeps the verdict
+        # A new frame of an unchanged world keeps the verdict; r_max: one taken under an override's widening is not reused.
+        key = (t.id, self.world.version, self.world.held, self.skills.ws.r_max)
         if key not in self._pick_notes:
             if any(k[1:] != key[1:] for k in self._pick_notes):  # the world changed: the old verdicts are stale
                 self._pick_notes.clear()
