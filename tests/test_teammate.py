@@ -785,27 +785,86 @@ def test_verify_real_1207_frames_and_numbers():
     assert verify.left_on_table([[0.367, 0.288, 0.02]], o, rel) is None  # in the work zone, 6.7 cm away: done
 
 
+# The board's wrist camera at the scan pose (calib/poses.json "scan" x handeye.json, 12-07) and its intrinsics fitted from
+# the 05:11:48 / 06:07:41 catalog boxes vs their 3D points (no camera_info offline).
+T_SCAN = np.array([[-0.034873, -0.984596, 0.17133, 0.248667], [-0.999358, 0.035755, 0.002068, 0.002584],
+                   [-0.008162, -0.171148, -0.985212, 0.307289], [0, 0, 0, 1.0]])
+K_SCAN = SimpleNamespace(fx=394.7, fy=399.2, cx=419.1, cy=278.9)
+
+
+@pytest.mark.parametrize("case, origin, release, answer, verdict, crop", [
+    # 05:06 put 斜口钳: dragged 8 cm and dropped (05:11:48 frame; the catalog look put it 0.082 m off)
+    ("0506 put", [0.31, 0.181, -0.002], None, '{"boxes": [[187, 54, 466, 420]]}', "still", [0, 65, 430, 530]),
+    # 06:11 pick 斜口钳: contacted, still next to where it was (the catalog look after: 0.042 m)
+    ("0611 pick", [0.324, 0.292, -0.002], [0.402, 0.344, 0.04], '{"boxes": [[0, 194, 342, 536]]}', "still", [0, 56, 288, 518]),
+    # 06:10 pick 吸锡带: gone
+    ("0610 pick", [0.307, -0.109, 0.032], [0.358, 0.334, 0.04], '{"boxes": []}', "moved", [321, 25, 848, 530]),
+    # 06:07 pick 黑笔: the one it saw lies in the work zone (nearer the release than where it was)
+    ("0607 pick", [0.294, 0.102, 0.001], [0.396, 0.292, 0.04], '{"boxes": [[0, 42, 51, 398]]}', "moved", [34, 76, 543, 530]),
+])
+def test_look_near_real_1207_answers(case, origin, release, answer, verdict, crop):
+    """qwen4-max's answers (no thinking, 2.1-2.6 s from the MBA) on crops of the board's after frames, 12-07."""
+    from ddc import verify
+
+    asked = []
+    v, info = verify.look_near(lambda im, p: asked.append((im.shape, p)) or answer, np.zeros((530, 848, 3), np.uint8),
+                               T_SCAN, K_SCAN, "斜口钳", "blue pliers", np.array(origin), None if release is None else np.array(release))
+    assert v == verdict and info["crop"] == crop and asked[0][0] == (crop[3] - crop[1], crop[2] - crop[0], 3)
+    if case == "0506 put":
+        assert info["left_on_table_m"] == pytest.approx(0.10, abs=0.01) and "cut off by\nthe image edge" in asked[0][1]
+    if case == "0611 pick":
+        assert info["left_on_table_m"] == pytest.approx(0.037, abs=0.005)
+
+
+def test_look_near_unsure_and_crop():
+    from ddc import verify
+
+    frame, o = np.zeros((530, 848, 3), np.uint8), np.array([0.31, 0.181, -0.002])
+    assert verify.look_near(lambda im, p: 1 / 0, frame, T_SCAN, K_SCAN, "x", "", o)[0] is None  # gateway error
+    assert verify.look_near(lambda im, p: "我看不清", frame, T_SCAN, K_SCAN, "x", "", o)[0] is None  # no JSON
+    assert verify.look_near(lambda im, p: '{"boxes": [[1, 2]]}', frame, T_SCAN, K_SCAN, "x", "", o)[0] is None
+    v, info = verify.look_near(lambda im, p: "", frame, T_SCAN, K_SCAN, "x", "", np.array([0.3, 0.6, 0.0]))
+    assert v is None and info["look_why"] == "原位置不在画面里"
+    far = np.eye(4)
+    far[:3, :3], far[:3, 3] = np.diag([1.0, -1.0, -1.0]), [0.3, 0.1, 1.5]  # 1.5 m up: the square is small, grown to 200 px
+    x0, y0, x1, y1 = verify.crop_box(np.array([0.3, 0.1, 0.0]), far, K_SCAN, frame.shape)
+    assert x1 - x0 == pytest.approx(200, abs=2) and y1 - y0 == pytest.approx(200, abs=2)
+    p = verify.table_point(K_SCAN.cx, K_SCAN.cy, far, K_SCAN, 0.0)
+    assert np.allclose(p, [0.3, 0.1, 0.0])
+
+
 def test_xsl_put_dropped_on_the_table_is_a_failure_and_the_history_says_so(make_agent, fake, monkeypatch):
     monkeypatch.setenv("DDC_VERIFY_AFTER", "on")
     s = Script({"content": "好，放进右上抽屉。", "tool_calls": [call("put_into_drawer", object="斜口钳", drawer="左上")]},
                {"content": "东西还在桌上，没夹起来。"})
     agent = make_agent(s, xsl=True)
+    lines = ["      Detected '斜口钳' (斜口钳, 0.90) at [ 0.31   0.181 -0.002] m.", "[DONE] Complete in 38.00s!"]
 
     def lend(cmd, timeout, on_line=None):
-        on_line("      Detected '斜口钳' (斜口钳, 0.90) at [ 0.31   0.181 -0.002] m.")
+        for ln in lines:
+            on_line(ln)
         return 0
 
     monkeypatch.setattr(agent.skills.arm, "lend", lend, raising=False)
     monkeypatch.setattr(teammate, "put_result", lambda code, since: {"ok": True, "summary": "已把斜口钳放进左上抽屉并关上，用时 38 秒"})
-    monkeypatch.setattr(agent, "_scan_frame", lambda: None)  # no pixels to compare: the look decides
-    agent.fast = SimpleNamespace()
-    monkeypatch.setattr(agent, "_t_look", lambda **_: {"ok": True, "objects": [{"name": "斜口钳", "position_m": [0.379, 0.225, 0.021]}]})
+    frames = iter([_table(0), *[_table(2)] * 9])  # before, then after: the old spot changed, the crop question decides
+    monkeypatch.setattr(agent, "_scan_frame", lambda: (SimpleNamespace(rgb=next(frames), intrinsics=K_SCAN), T_SCAN))
+    answer, asked = ['{"boxes": [[187, 54, 466, 420]]}'], []  # 05:11:48: dragged ~8-10 cm
+    agent.fast = SimpleNamespace(vlm=SimpleNamespace(timeout=60.0, _ask=lambda im, p, body_extra=None: asked.append(
+        (threading.current_thread().name, body_extra)) or answer[0]), entries=[])
     assert agent.handle("把斜口钳放进左上抽屉") == "东西还在桌上，没夹起来。"
+    assert asked == [("verify", {"enable_thinking": False})]  # one question, started on his "[DONE]" line
     r = json.loads([m for m in s.requests[-1]["messages"] if m["role"] == "tool"][-1]["content"])
     assert r["ok"] is False and r["error"] == "东西还在桌上，没夹起来" and r["teammate_said"].startswith("已把斜口钳")
     assert "put_into_drawer 斜口钳→左上：失败，东西还在桌上" in agent._history[-1]["content"]
-    # the look finds nothing like it: not judged, his ok stands, and the history says so
-    monkeypatch.setattr(agent, "_t_look", lambda **_: {"ok": True, "objects": [{"name": "新焊锡丝", "position_m": [0.32, 0.18, 0.03]}]})
+    # none in the crop: it left; verified, his ok stands
+    answer[0], lines[1:] = '{"boxes": []}', []  # no "[DONE]": checked after his flow
+    frames = iter([_table(0), _table(2)])
+    r = agent.run_tool("put_into_drawer", {"object": "斜口钳", "drawer": "左上"})
+    assert r["ok"] and r["verified"] is True and asked[-1][0] != "verify"
+    # no answer: not judged
+    agent.fast.vlm._ask = lambda *a, **k: 1 / 0
+    frames = iter([_table(0), _table(2)])
     r = agent.run_tool("put_into_drawer", {"object": "斜口钳", "drawer": "左上"})
     assert r["ok"] and r["verified"] is False
 

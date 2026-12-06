@@ -35,6 +35,8 @@ from .geometry import invert, make_transform, transform_points
 from .occupancy import CELL_M, ELEVATED_M, X_RANGE, Y_RANGE, HeightMap, arm_line, base_xyz, fit_plane, height
 from .world import FastPerception, mosaic, Segment, Track, WorldModel, _alike, appearance, box_mask, memory_on, metric_area, segment_of, bbox_of
 
+LOOK_TIMEOUT_S = 6.0  # 放完复核's crop question (12-07 real frames: 2.1-2.6 s): slower is no answer, not judged
+VERIFY_JOIN_S = 15.0  # 放完复核 started on his "[DONE]" line: wait this long for it after his flow, then not judged
 PRIME_S = 10.0  # a look made while the user said the arm's name stands for the utterance this long
 log = logging.getLogger(__name__)
 
@@ -1891,9 +1893,11 @@ class Agent:
         said: list[str] = []  # every line: where the object was (放完复核)
         unmoved = []  # his flow said the planning scene was unavailable: it died before moving
         # put prints no box: our own frame to verify against; pick and put: his detector's catalog call made meanwhile
-        before = self._scan_frame() if self._xsl and name in ("pick_into_box", "put_into_drawer") else None
+        verifying = self._xsl and name in ("pick_into_box", "put_into_drawer")
+        before = self._scan_frame() if verifying else None
         if before is not None:
             self._prefetch(cmd[2], before[0].rgb)  # cmd[2]: the object exactly as his task.sh gets it
+        early: dict = {}  # 放完复核 started on his "[DONE]" line (back at the scan pose): overlaps his exit, our settle and take-over
 
         def line(text: str) -> None:
             log.info("%s| %s", name, text)  # run.log
@@ -1901,6 +1905,10 @@ class Agent:
             tail[:] = (tail + [text])[-15:]
             if teammate.scene_unavailable(text):
                 unmoved.append(text)
+            if verifying and not early and text.lstrip().startswith("[DONE]"):
+                early["job"] = threading.Thread(target=lambda s=list(said): early.update(r=self._verify_check(name, s, since, before, obj)),
+                                                name="verify", daemon=True)
+                early["job"].start()
 
         for retry in (False, True):
             unmoved.clear()
@@ -1919,8 +1927,11 @@ class Agent:
             result["log_tail"] = tail[-5:]
             if trip := next((t for t in said if "OVERLOAD TRIPPED" in t), None):  # his torque watchdog: stopped, backed off
                 result["error"] = f"动作中关节力矩超限，机械臂自己停下退回了（{trip.split(']', 1)[-1].strip()[:60]}）"
-        elif self._xsl and name in ("pick_into_box", "put_into_drawer"):
-            result = self._verify_moved(name, result, said, since, before, obj)
+        elif verifying:
+            if (job := early.get("job")) is not None:
+                job.join(VERIFY_JOIN_S)
+            checked = early.get("r", (None, "复核超时", {}) if early else None)  # started but not done: never a second call
+            result = self._verify_moved(name, result, said, since, before, obj, checked, early=bool(early))
         if (st := arm.status()["arm_status"]) == "NOT_TAKEN_OVER":
             result["retake"] = f"流程结束后没能重新接管机械臂（{arm.detail}），需要按恢复"
         self._record(f"{name}:{where}", obj, result["ok"])
@@ -1961,12 +1972,34 @@ class Agent:
             log.exception("放完复核: no wrist frame")
             return None
 
-    def _verify_moved(self, name: str, result: dict, said: list[str], since: float, before, obj: str = "") -> dict:
-        """放完复核 (主人 12-07「准确优先」): his flow said ok; one wrist frame at the scan pose, compared with the scan
-        frame from before at the spot it was taken from (``verify``). Still there: ok false, his words kept as
+    def _verify_moved(self, name: str, result: dict, said: list[str], since: float, before, obj: str = "", checked=None,
+                      early: bool = False) -> dict:
+        """放完复核 (主人 12-07「准确优先」): his flow said ok; ``_verify_check``'s answer (``checked``, started on his
+        "[DONE]" line; None: not started or not finished, checked now). Still there: ok false, his words kept as
         ``teammate_said``. Not sure: ok kept, ``verified`` false and why."""
+        if checked is None:
+            checked = self._verify_check(name, said, since, before, obj)
+        v, why, info = checked
+        self.runlog.event("verify_moved", name=name, verdict=v, why=why, early=early, **info)
+        if v == "still" and os.environ.get("DDC_VERIFY_AFTER", "note") == "note":  # until checked on the real arm: log only
+            return {**result, "verified": False, "verify_note": "复核看着东西像还在桌上（复核还在试运行，以他的结果为准）"}
+        if v == "still":
+            return {"ok": False, "error": "东西还在桌上，没夹起来", "teammate_said": result.get("summary"), "verified": True,
+                    **({"seconds": result["seconds"]} if "seconds" in result else {})}
+        if v == "moved":
+            return {**result, "verified": True}
+        return {**result, "verified": False, "verify_note": f"放完没能复核：{why}"}
+
+    def _verify_check(self, name: str, said: list[str], since: float, before, obj: str) -> tuple[str | None, str, dict]:
+        """(verdict, why not judged, numbers and phase times): one wrist frame at the scan pose compared with the scan frame
+        from before at the spot it was taken from (``verify.verdict``); not "still" there: ``_look_near``. Runs on the
+        "[DONE]" thread too: no runlog here (its utterance id is the caller's)."""
         t0, why, info = time.monotonic(), "", {}
+        wrist = self.skills.wrist
+        if hasattr(wrist, "resume"):  # early: _quiet still has it paused; resume is idempotent
+            wrist.resume()
         after = self._scan_frame()
+        t1 = time.monotonic()
         if after is None:
             why = "流程结束后机械臂不在扫描位或拍不到画面"
         elif name == "pick_into_box":
@@ -1981,32 +2014,29 @@ class Agent:
         if not why:
             v, info = verify.verdict(then, after[0].rgb, box)
             why = info.pop("why", "")
-        if v != "still" and (d := self._left_on_table(name, said, obj)) is not None:  # dragged and dropped: the old spot changed
-            v, info["left_on_table_m"] = "still", round(d, 3)
-        self.runlog.event("verify_moved", name=name, verdict=v, seconds=round(time.monotonic() - t0, 3), why=why, **info)
-        if v == "still" and os.environ.get("DDC_VERIFY_AFTER", "note") == "note":  # until checked on the real arm: log only
-            return {**result, "verified": False, "verify_note": "复核看着东西像还在桌上（复核还在试运行，以他的结果为准）"}
-        if v == "still":
-            return {"ok": False, "error": "东西还在桌上，没夹起来", "teammate_said": result.get("summary"), "verified": True,
-                    **({"seconds": result["seconds"]} if "seconds" in result else {})}
-        if v == "moved":
-            return {**result, "verified": True}
-        return {**result, "verified": False, "verify_note": f"放完没能复核：{why}"}
+        t2 = time.monotonic()
+        if v != "still" and after is not None:  # dragged and dropped: the old spot changed; or nothing to see there
+            lv, li = self._look_near(name, said, obj, after)
+            info.update(li)
+            if lv is not None:
+                v, why = lv, ""
+        info.update(grab_s=round(t1 - t0, 3), pixel_s=round(t2 - t1, 3), seconds=round(time.monotonic() - t0, 3))
+        return v, why, info
 
-    def _left_on_table(self, name: str, said: list[str], obj: str) -> float | None:
-        """One look after his flow (~4 s): how far from where it was a same-named object still lies on the table, or None.
-        pick needs his release point (the work zone sits on the table next to things)."""
+    def _look_near(self, name: str, said: list[str], obj: str, after) -> tuple[str | None, dict]:
+        """``verify.look_near`` on the after frame with our catalog's vision model, no thinking (~2-2.6 s on 12-07 real
+        frames vs 6-7.5 s for a whole catalog look). pick needs his release point (the work zone sits on the table next to things)."""
+        from . import catalog
+
         origin, release = verify.point_from(said), verify.release_from(said)
-        if self.fast is None or not obj or origin is None or (name == "pick_into_box" and release is None):
-            return None
-        self._seen = None  # his flow moved things: a new snapshot
-        try:
-            seen = self._t_look().get("objects") or []
-        except Exception:  # noqa: BLE001 - no look: not judged
-            log.exception("放完复核: look failed")
-            return None
-        found = [o["position_m"] for o in seen if o.get("name") and o.get("position_m") and (o["name"] in obj or obj in o["name"])]
-        return verify.left_on_table(found, origin, release)
+        vlm = getattr(self.fast, "vlm", None)
+        if vlm is None or not obj or origin is None or (name == "pick_into_box" and release is None):
+            return None, {}
+        e = next((x for x in getattr(self.fast, "entries", ()) if x.id in catalog.named(obj, self.fast.entries)), None)
+        quick = copy.copy(vlm)
+        quick.timeout = LOOK_TIMEOUT_S  # shortcut: a 429 still retries within vlm's 60 s budget; VERIFY_JOIN_S bounds the wait when early
+        return verify.look_near(lambda im, p: quick._ask(im, p, body_extra={"enable_thinking": False}), after[0].rgb, after[1],
+                                after[0].intrinsics, e.name if e else obj, e.look if e else obj, origin, release)
 
     @contextmanager
     def _quiet(self):
