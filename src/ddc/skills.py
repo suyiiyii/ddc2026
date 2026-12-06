@@ -161,7 +161,7 @@ class Skills:
         the line is infeasible; ``self.infeasible`` says why. Callers go down and back up with ``move_j``
         to ``ap.low`` / ``ap.above``: the checked solution, never a fresh IK that could pick another branch
         near the table (the real ``move_l`` is joint-interpolated anyway)."""
-        if j6 is None and self.holding:  # carrying: the wrist stays as it picked up (Feasibility.yaws)
+        if j6 is None and self.holding:  # carrying: exactly ``yaw``, never + pi (Feasibility.yaws)
             j6 = float(self.arm.joint_angles()[5])
         ap = self.feas.top_down(xy, z_low, yaw, z_high, j6)
         if isinstance(ap, Infeasible):
@@ -227,9 +227,10 @@ class Skills:
         self.holding = self._held_w > 0.003
         return lifted and self.holding
 
-    def release_at(self, target, open_w: float | None = None) -> bool:
+    def release_at(self, target, open_w: float | None = None, yaw: float | None = None) -> bool:
         """Put the held object down with its top-centre at base-frame ``target`` and let go, opening to
-        ``open_w`` (the planner's, sized to the gap there; None = as wide as for the grasp); a taught
+        ``open_w`` (the planner's, sized to the gap there; None = as wide as for the grasp), the gripper at
+        ``yaw`` (the planner's; None = as carried, the wrist turns while crossing, never on the way down); a taught
         pose name (``slot_*``) releases at that pose and backs out upwards."""
         self._refused = self.infeasible = None
         if not self.holding:
@@ -239,11 +240,12 @@ class Skills:
         p = np.asarray(target, float)
         if not self.ws.contains_xy(p):
             return self._refuse()
-        return self._release_at_point(p, open_w)
+        return self._release_at_point(p, open_w, yaw)
 
-    def _release_at_point(self, p, open_w=None) -> bool:
+    def _release_at_point(self, p, open_w=None, yaw=None) -> bool:
         down = release_height(p[2])
-        ap = self._over(p, down, self._yaw(), j6=self.arm.joint_angles()[5])  # the wrist locked as it picked up: the object keeps its heading
+        # Carrying (j6): exactly this yaw, never + pi; the turn happens in _over's crossing move, before the descent.
+        ap = self._over(p, down, self._yaw() if yaw is None else yaw, j6=self.arm.joint_angles()[5])
         if ap is None:
             return False
         yaw = ap.yaw

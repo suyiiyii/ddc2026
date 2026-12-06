@@ -72,9 +72,9 @@ class Feasibility:
         return kinematics.dls(self.fk, T, seed, self.limits)
 
     def yaws(self, xy, yaw: float, j6: float | None = None) -> list[float]:
-        """θ and θ+π, the one with more joint-6 room first; with ``j6`` (holding something) only θ, the yaw it was
-        picked up with: the wrist stays locked while carrying, the held object is never turned round (the
-        teammate's grasp flow; before, the yaw that turned joint 6 least could be θ+π)."""
+        """θ and θ+π, the one with more joint-6 room first; with ``j6`` (holding something) only θ: the held object
+        is never turned round (the teammate's grasp flow; before, the yaw that turned joint 6 least could be θ+π).
+        θ itself may be turned while carrying (``planning.plan_place``, ``CARRY_TURNS``)."""
         if j6 is not None:
             return [wrap(yaw)]
         a = np.arctan2(xy[1], xy[0])

@@ -28,9 +28,10 @@ class Manipulator(Protocol):
         (``ddc.feasibility``; ``Skills`` drives to the checked joints with ``move_j``)."""
         ...
 
-    def release_at(self, point, open_w: float | None = None) -> bool:
+    def release_at(self, point, open_w: float | None = None, yaw: float | None = None) -> bool:
         """Carry the held object over ``point``, lower it until its top-centre is there, let go (opening to
-        ``open_w`` m if given, sized by the planner to the gap there).
+        ``open_w`` m if given, sized by the planner to the gap there; turned to gripper ``yaw`` if given, the
+        planner's heading for a narrow gap, else kept as carried).
         A taught pose name (e.g. ``"slot_1"``) releases at that pose instead."""
         ...
 

@@ -183,6 +183,24 @@ def test_place_opens_as_wide_as_the_gap_allows(feas):
     assert isinstance(res, Failure) and res.reason == "no_spot"
 
 
+def test_carried_object_turns_to_fit_a_gap_along_its_fingers(feas):
+    """Carrying, the gripper may turn up to 90 deg (a hand turns to slide its fingers into a slot): a 3 cm square
+    between walls 2.6 cm out fits (1.1 cm clear) but no fingers across the gap do, even at +1 cm; fingers along it do."""
+    shape = box(0, 0, 0.03, 0.03)[:, :2]
+    near = walls(0.026)
+    xy, ap, _, open_w = plan_place(np.array([[0.30, 0.0]]), 0.02, 0.0, shape, 0.0, 0.03, near, feas, j6=0.0)
+    assert abs(wrap(ap.yaw)) >= np.radians(60)  # turned (which way and how far: the j6 limit and the walls' grid)
+    unturned = plan_place(np.array([[0.30, 0.0]]), 0.02, 0.0, shape, 0.0, 0.03, near, feas)  # θ / θ+π only: fingers across
+    assert isinstance(unturned, Failure) and unturned.reason == "no_spot"
+    W = np.concatenate(list(near.values()))[:, :2]
+    t = ap.yaw
+    R = np.array([[np.cos(t), -np.sin(t)], [np.sin(t), np.cos(t)]])
+    assert np.linalg.norm((shape @ R.T + xy)[:, None] - W[None], axis=2).min() >= 0.01  # the object turned with it
+    h = open_w / 2 + 0.012  # FINGER_T
+    f = np.mgrid[-h : h + 1e-9 : 0.002, -0.0075 : 0.0075 + 1e-9 : 0.0025].reshape(2, -1).T @ R.T + xy
+    assert np.linalg.norm(f[:, None] - W[None], axis=2).min() >= 0.01
+
+
 def test_grasp_opens_as_wide_as_the_gap_allows(feas):
     """Same for picking: the finger landing spots decide the opening, +3 cm where there is room."""
     bar = box(0.30, 0.0, 0.03, 0.12)  # 12 cm along y: gripped across x only

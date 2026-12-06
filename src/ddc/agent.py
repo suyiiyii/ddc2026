@@ -775,8 +775,8 @@ class Agent:
                     self._failed_where.add(where)
                     self._record(f"place:{where}", k, False)
                     return res
-                target, spot, open_w = res
-                if (ok := self.m.release_at(target, open_w=open_w)) or self.m.state()["arm_status"] != "NO_SOLUTION":
+                target, spot, open_w, yaw = res
+                if (ok := self.m.release_at(target, open_w=open_w, yaw=yaw)) or self.m.state()["arm_status"] != "NO_SOLUTION":
                     break
                 spots = spots[np.linalg.norm(spots - spot, axis=1) >= 0.025]
             if zone is not None and not any(np.allclose(spot, q) for q in zone):  # say so: it is not where the user asked
@@ -799,8 +799,9 @@ class Agent:
             out["note"] = note
         return out
 
-    def _spot(self, spots: np.ndarray, held: str, origin: np.ndarray) -> tuple[np.ndarray, np.ndarray, float] | dict:
-        """(where L1 lets go, the spot of ``spots`` the object's middle lands on, how wide to open there): the planner's first spot
+    def _spot(self, spots: np.ndarray, held: str, origin: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, float] | dict:
+        """(where L1 lets go, the spot of ``spots`` the object's middle lands on, how wide to open there, the gripper's
+        yaw there): the planner's first spot
         where the held object fits and can be picked up again."""
         t = self.world.get(held)
         if self._held_shape is None:  # not picked by pick() (e.g. a lift that failed): its footprint at the grip
@@ -810,7 +811,7 @@ class Agent:
         st = self.m.state()
         res = planning.plan_place(spots, float(origin[2]), st["tcp_pose"][5], shape, shape_yaw, width,
                                   self._others(held), self.skills.feas, j6=st["joints"][5])
-        return self._why(res) if isinstance(res, planning.Failure) else (np.array([res[0][0], res[0][1], origin[2]]), res[2], res[3])
+        return self._why(res) if isinstance(res, planning.Failure) else (np.array([res[0][0], res[0][1], origin[2]]), res[2], res[3], res[1].yaw)
 
     def _where(self, where: str, held: str, origin: np.ndarray) -> tuple[np.ndarray, np.ndarray | None] | str | dict:
         """``place`` target: candidate spots for the planner (N x 2, preferred first, plus the user-zone part

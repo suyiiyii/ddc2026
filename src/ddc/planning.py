@@ -43,6 +43,7 @@ MAX_TAPER = 1.0  # width change per metre sideways across the finger pad: more =
 MAX_CHECKS = 12  # feasibility checks per plan (an infeasible one costs ~0.2 s)
 REGRASP_MARGIN = 0.01  # a placed object must stay re-graspable (inside the ring too) this far off its spot, radially
 PLACE_CLEAR_M = 0.01  # a placed object (and the fingers around it) keeps this far from everything else
+CARRY_TURNS = np.radians([0, 15, -15, 30, -30, 45, -45, 60, -60, 75, -75, 90, -90])  # carrying: headings tried, smallest turn first, never round by pi
 OPEN_MARGINS_M = (0.03, 0.02, 0.01)  # the gripper opens to the object's width + the widest of these its fingers have room for
 
 
@@ -329,7 +330,8 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
     order of preference) that the held object's middle can go to, fitting and re-graspable. ``yaw``: the
     gripper's yaw now; ``shape``: the held object's outline relative to the grip point when the gripper's
     yaw was ``shape_yaw``; ``width``: its width between the fingers; ``others``: the points of everything
-    else on the table; ``j6``: joint 6 now (carrying: only ``yaw``, the wrist stays locked, as L1 does)."""
+    else on the table; ``j6``: joint 6 now (carrying: ``yaw`` turned by up to 90 deg, ``CARRY_TURNS``; L1 releases
+    at ``ap.yaw``)."""
     ws = feas.ws
     O = np.concatenate(list(others.values())) if others else np.zeros((0, 3))
     tree = cKDTree(O[:, :2]) if len(O) else None
@@ -363,7 +365,9 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
     c = shape.mean(0) if len(shape) else np.zeros(2)  # the object's middle, from the grip point, at shape_yaw
     checked, last = 0, None
     for spot in spots[ok]:
-        for t in feas.yaws(spot, yaw, j6):  # the object turns with the gripper: its middle on the spot either way
+        # The object turns with the gripper: its middle on the spot either way. Carrying (j6), the gripper may turn up to
+        # 90 deg to line the fingers up with a narrow gap, as a hand does (the wrist lock only had to stop a turn by pi).
+        for t in (feas.yaws(spot, yaw) if j6 is None else [wrap(yaw + d) for d in CARRY_TURNS]):
             if checked >= max_checks:
                 break
             turn = t - shape_yaw
@@ -371,7 +375,7 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
             if not ws.contains_xy(xy) or (open_w := clear(xy, t)) is None:
                 continue
             checked += 1
-            ap = feas.top_down(xy, release_z, yaw, j6=j6)
+            ap = feas.top_down(xy, release_z, t, j6=j6)
             if isinstance(ap, Infeasible):
                 last = ap
                 continue
