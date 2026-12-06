@@ -35,6 +35,7 @@ PUT = {"query": "积木玩具", "drawer": "右上", "inspection": {"summary": "�
 @pytest.fixture
 def fake(tmp_path, monkeypatch):
     """A fake task.sh under a fake DDC_XSL_ROOT (his finger setting = ours) and result files under tmp_path."""
+    monkeypatch.setenv("DDC_XSL_NO_CONTAINERS", "0")  # the drawer flows' own tests; tonight's gate has its own test
     for sub in ("grasp_anything", "drawer_pull"):
         (tmp_path / sub).mkdir()
         sh = tmp_path / sub / "task.sh"
@@ -863,3 +864,18 @@ def test_xsl_table_flows_start_from_our_scan_pose_and_a_torque_trip_is_said_plai
     q["now"] = scan  # already there: no move
     agent.run_tool("tidy_desk", {})
     assert moves == ["scan"]
+
+
+def test_xsl_tonight_leaves_drawers_and_boxes_alone(make_agent, fake, monkeypatch):
+    """主人 12-07 05:5x: no drawer or box tonight; only the work zone. DDC_XSL_NO_CONTAINERS=0 brings them back."""
+    monkeypatch.setenv("DDC_XSL_NO_CONTAINERS", "1")
+    monkeypatch.setattr(make_agent(Script()).skills.arm.__class__, "lend", lambda *a, **k: 0, raising=False)
+    agent = make_agent(Script(), xsl=True)
+    names = {t[0] for t in agent._prompt()[1]}
+    assert "pick_into_box" in names and not names & {"open_drawer", "close_drawer", "put_into_drawer", "drawer_lookup"}
+    assert "今晚这个先不做" in agent._prompt()[0]
+    assert agent.run_tool("put_into_drawer", {"object": "黑胶带", "drawer": "左上"})["ok"] is False
+    r = agent.run_tool("pick_into_box", {"object": "黑胶带", "box": "透明零件盒"})
+    assert r["ok"] is False and "工作区" in r["error"]
+    monkeypatch.setenv("DDC_XSL_NO_CONTAINERS", "0")
+    assert "put_into_drawer" in {t[0] for t in agent._prompt()[1]}

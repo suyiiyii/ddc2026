@@ -194,6 +194,14 @@ TEAMMATE_TOOLS = frozenset({"pick_into_box", "put_into_drawer", "tidy_desk"})  #
 TEAMMATE_DRAWER = frozenset({"open_drawer", "close_drawer", "drawer_lookup"})
 # DDC_PROFILE=xsl on the real arm: of ours only these, then teammate.tools(); no motion of our own, no world note or view
 XSL_TOOL_NAMES = frozenset({"look", "recall"})
+# 主人 12-07 05:5x「透明的盒子和一整个白色的抽屉都是比较难搞的，需要复位……今天晚上我们就不测试这些相关的了」「不要让 Agent 去处理那个盒子」
+CONTAINER_FLOWS = frozenset({"open_drawer", "close_drawer", "put_into_drawer", "drawer_lookup"})
+XSL_NO_CONTAINERS = """
+- 抽屉柜和透明零件盒（还有白盒子）是背景，不要去动、不要开、不要往里放东西。用户要往抽屉或盒子里放、要开关抽屉，就说"今晚这个先不做"。拿东西只放到工作区（用户面前）：pick_into_box 的 box 一律填"工作区"。"""
+
+
+def _no_containers() -> bool:
+    return os.environ.get("DDC_XSL_NO_CONTAINERS", "1") != "0"
 # xsl: look takes the snapshot itself (主人 12-07「现在每一次操作，都要视觉理解，太慢了」); three views only when asked
 XSL_LOOK = ("look", "看一眼桌上现在有什么，列出物体（编号、名称、名字置信度、位置、大小）。query 不填列出全部，填了只列匹配的。"
             "full=true 转三个角度看全桌（慢约 10 秒），只在用户问桌上整体有什么时用；平时不填，只看正前方一眼。",
@@ -620,7 +628,9 @@ class Agent:
     def _prompt(self) -> tuple[str, list, bool]:
         """(system prompt, the TOOLS entries offered, whether each round sees the newest overhead view)."""
         if self._xsl:  # no motion of ours, no world note, no per-round view: the model looks with look
-            return XSL_SYSTEM + (OVERHEAR if self.overhear else ""), [XSL_LOOK if t[0] == "look" else t for t in TOOLS if t[0] in XSL_TOOL_NAMES] + ESTOP_TOOLS + teammate.tools(), False
+            flows = [t for t in teammate.tools() if not (_no_containers() and t[0] in CONTAINER_FLOWS)]
+            return (XSL_SYSTEM + (XSL_NO_CONTAINERS if _no_containers() else "") + (OVERHEAR if self.overhear else ""),
+                    [XSL_LOOK if t[0] == "look" else t for t in TOOLS if t[0] in XSL_TOOL_NAMES] + ESTOP_TOOLS + flows, False)
         system = SYSTEM + (OVERHEAR if self.overhear else "")
         if self._snapping:
             for old, new in SNAPSHOT_LINES.items():
@@ -995,6 +1005,8 @@ class Agent:
             return {"ok": False, "error": f"unknown tool {name}"}
         if self.skills.arm.halted and name not in ("recall", "view", "history", "estop", "resume"):
             return {"ok": False, "error": "机械臂已急停，需要先恢复"}
+        if self._xsl and _no_containers() and name in CONTAINER_FLOWS:
+            return {"ok": False, "error": "今晚抽屉和盒子先不碰（主人定的），这个先不做"}
         if self._xsl and name not in XSL_TOOL_NAMES | TEAMMATE_TOOLS | TEAMMATE_DRAWER | {"estop", "resume"}:
             return {"ok": False, "error": "队友模式下没有这个工具"}
         if name in TEAMMATE_TOOLS and not self._lendable:
@@ -1789,6 +1801,8 @@ class Agent:
         return {"ok": True, "note": why or "关合轨迹完成；未读取抽屉位置"} if ok else {"ok": False, "error": why}
 
     def _t_pick_into_box(self, object: str, box: str) -> dict:
+        if getattr(self, "_xsl", False) and _no_containers() and "工作区" not in box:  # 12-07 05:5x: only the work zone in front of the user
+            return {"ok": False, "error": f"今晚只放到工作区（你面前），「{box}」先不放（主人定的）"}
         if "抽屉" in box or any(d in box for d in teammate.drawer_names()):  # 12-07 04:13: 「右中抽屉」 was grounded onto pliers
             return {"ok": False, "error": f"「{box}」是抽屉，pick_into_box 只放桌上的敞口盒子或工作区；放抽屉用 put_into_drawer"}
         return self._lend("pick_into_box", teammate.pick_cmd(object, box), teammate.pick_result, object, box)
