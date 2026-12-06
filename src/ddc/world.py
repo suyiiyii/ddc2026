@@ -51,6 +51,10 @@ OCCLUDED = 0.5  # a mask below this share of the object's last full area is part
 EVENTS_KEPT = 500  # world events kept in memory for the agent's history tool (world.jsonl has them all)
 MISS_LIMIT = 3  # full observations without an object before it is gone
 HELD_Z = 0.10  # a top surface this high is in the gripper, not on the table
+# A carried object's top sits 0.5-2 cm below the TCP (fingertips 2 cm below it, 1.5 cm or half its height into the
+# object, skills.grasp_heights): a segment topping out this close under the TCP, within the held object's reach of
+# it, is that object. At the default transit (TCP 0.10 m) a 4 cm block hangs with its top at 0.095, under HELD_Z.
+IN_HAND_DZ = 0.025
 GONE_STANDING = 0.15  # footprint seen with less than this share still standing: the object left
 FAST_SCORE = 0.25  # YOLOE score threshold of the fast layer (scripts/eval_perception.py --score to compare)
 
@@ -488,8 +492,9 @@ class FastPerception:
     """
 
     def __init__(self, world: WorldModel, read: Callable[[], tuple[RGBDFrame, list[np.ndarray]]],
-                 T_base_cam: np.ndarray | Callable[[], np.ndarray], period: float = 0.5, min_area: int = 50, name: str = "seg"):
-        self.world, self.read, self.T = world, read, T_base_cam
+                 T_base_cam: np.ndarray | Callable[[], np.ndarray], period: float = 0.5, min_area: int = 50, name: str = "seg",
+                 arm=None):
+        self.world, self.read, self.T, self.arm = world, read, T_base_cam, arm
         self.period, self.min_area, self.name = period, min_area, name
         self._last = -math.inf
         self.seconds = 0.0  # duration of the last step
@@ -506,7 +511,20 @@ class FastPerception:
         return segs
 
     def keep(self, s: Segment) -> bool:
-        return s.located.top_z < HELD_Z  # higher up it is in the gripper
+        return s.located.top_z < HELD_Z and not self.in_hand(s)  # higher up it is in the gripper
+
+    def in_hand(self, s: Segment) -> bool:
+        """``s`` is (part of) what the gripper holds, wherever the arm carries it: the world model has something in the
+        hand, ``s`` tops out within ``IN_HAND_DZ`` under the TCP (from the arm's joint state) or above it, and lies
+        within that object's reach of the TCP (it can be gripped at one end). Never a new object on the table.
+        shortcut: a disc of the held object's diagonal, not its outline turned with the gripper; take the agent's held
+        shape if a neighbour standing as high as the hand gets dropped while carrying."""
+        held = self.world.tracks.get(self.world.held) if self.world.held else None
+        if self.arm is None or held is None:
+            return False
+        tcp = (self.arm.flange_pose() @ robot.T_FLANGE_TCP)[:3, 3]
+        reach = math.hypot(held.located.length, held.located.width) + 0.01
+        return s.located.top_z >= tcp[2] - IN_HAND_DZ and float(np.linalg.norm(s.located.position[:2] - tcp[:2])) <= reach
 
     def step(self) -> list[str]:
         t0 = time.monotonic()
@@ -576,7 +594,7 @@ class YoloeFastPerception(FastPerception):
 
     def __init__(self, world: WorldModel, camera, detector, T_base_cam, arm, workspace, **kw):
         self.camera, self.detector, self.arm, self.ws = camera, detector, arm, workspace
-        super().__init__(world, self._read, T_base_cam, name="yoloe", **kw)
+        super().__init__(world, self._read, T_base_cam, name="yoloe", arm=arm, **kw)
 
     def _read(self) -> tuple[RGBDFrame, list[np.ndarray]]:
         frame = self.camera.read()
@@ -598,6 +616,8 @@ class YoloeFastPerception(FastPerception):
         return out
 
     def keep(self, s: Segment) -> bool:
+        if self.in_hand(s):
+            return False  # what the gripper carries, however low it hangs (transit 0.10: under HELD_Z)
         p = s.located.position
         r = float(np.hypot(p[0], p[1]))
         if p[2] < -0.01 or p[0] < self.ws.min_x - 0.1 or r > self.BENCH_R_M:

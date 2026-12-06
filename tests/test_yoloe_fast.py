@@ -68,6 +68,21 @@ def test_keep_drops_off_bench_and_the_arm():
     assert not low.keep(_seg(0.31, 0.11, 0.05)) and low.keep(_seg(0.30, -0.10, 0.03))
 
 
+def test_carried_object_hanging_below_held_z_is_the_held_one_not_a_new_one():
+    """Transit 0.10 (the board's, now the default): a tool gripped 1.5 cm under its top hangs with its top at 0.095,
+    under HELD_Z, and gripped near one end its middle lies past the gripper's own 5 cm. While the world model holds it,
+    a segment there is that object, from any camera (the overhead, or the wrist camera looking down while carrying)."""
+    fp = _fp(tcp=(0.30, 0.0, 0.10), R=DOWN)
+    tool = _seg(0.30, 0.06, 0.095)
+    assert fp.keep(tool)  # nothing in the hand: an object
+    (k,) = fp.world.observe([_seg(0.25, 0.0, 0.03)], "f")
+    fp.world.tracks[k].located.length, fp.world.tracks[k].located.width = 0.12, 0.03
+    fp.world.hold(k)
+    assert not fp.keep(tool)  # carried: the held object
+    assert fp.keep(_seg(0.30, -0.08, 0.04))  # a block on the table beside the hand stays an object
+    assert fp.keep(_seg(0.50, 0.0, 0.095))  # as high, but beyond the held object's reach of the TCP
+
+
 @pytest.mark.skipif(not ONNX_PATH.exists(), reason="YOLOE ONNX not fetched (scripts/fetch_yoloe_onnx.sh)")
 def test_onnx_fast_layer_finds_the_real_scene_objects():
     from ddc.backend import open_rig
