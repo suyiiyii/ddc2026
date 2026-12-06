@@ -40,7 +40,12 @@ log = logging.getLogger(__name__)
 
 ASSOC_M = 0.03  # an observation overlapping a known object's footprint (or this close, xy) can be that object
 KEY_M = 0.005  # footprints are compared on a grid of this pitch
-MOVED_M = 0.01  # ...and counts as moved (world.jsonl "moved") past this
+# Moved (world.jsonl "moved"): past MOVED_M in two looks in a row that agree with each other, or past JUMP_M once.
+# Stationary jitter of the position (footprint centre), sim real scene, arm cycling, 30 looks (scratchpad jitter.py,
+# 2026-12-06): geometry p50 0.06 / p99 0.65 cm; YOLOE p50 0.09 / p90 0.3 cm, but a mask taking in or dropping a part
+# flips the box's centre by 3.8 cm and back. The old top-point position: p50 0.3, p90 2.7 cm (console logs: p50 2.2 cm).
+MOVED_M = 0.01
+JUMP_M = 0.05  # beyond any jitter seen (3.8 cm max, sim and console)
 APPEARANCE_SAME = 0.6  # histogram intersection: a far-moved or returning object must look this alike
 OCCLUDED = 0.5  # a mask below this share of the object's last full area is partly hidden: keep the old geometry
 EVENTS_KEPT = 500  # world events kept in memory for the agent's history tool (world.jsonl has them all)
@@ -94,6 +99,7 @@ class Track:
     frame_seq: int = -1  # world.frame_seq of the frame its mask came from
     confirmed: bool = False  # inspect() saw it again close up
     asked_turn: int | None = None  # Agent turn in which pick first answered need_confirm
+    jump: np.ndarray | None = None  # a look past MOVED_M not yet confirmed by the next one (kept out meanwhile)
     cover: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int64))  # footprint keys it has been seen on at this place, none of another object's
 
     @property
@@ -261,6 +267,18 @@ class WorldModel:
         t.present, t.missed, t.last_seen, t.source = True, 0, now, source
         if _occluded(t, s, hidden) and not (back or force):
             return  # partly hidden (the arm in front of it): keep the geometry from the full view
+        if not (back or force):
+            # Hysteresis: one look past MOVED_M is jitter (a mask taking in a part, then dropping it) until the next
+            # look agrees; within MOVED_M the position is smoothed so a pick's aim does not wander.
+            p = s.located.position
+            d = float(np.linalg.norm(p[:2] - t.position[:2]))
+            if d <= MOVED_M:
+                s.located.position, moved, t.jump = (t.position + p) / 2, False, None
+            elif d < JUMP_M and (t.jump is None or np.linalg.norm(p[:2] - t.jump[:2]) > MOVED_M):
+                t.jump = p.copy()
+                return
+            else:
+                moved, t.jump = True, None
         t.located, t.bbox, t.mask, t.area, t.appearance, t.frame_seq = s.located, s.bbox, s.mask, s.area, s.appearance, self.frame_seq
         if s.crop is not None and (t.pending or t.crop is None):
             t.crop = s.crop
@@ -326,7 +344,7 @@ class WorldModel:
                                     aim=at, footprint=np.asarray(outline, float))
             else:
                 t.located = replace(t.located, position=at, aim=at, footprint=None)
-            t.cover = _keys(footprint_xy(t.located))
+            t.cover, t.jump = _keys(footprint_xy(t.located)), None
             t.present, t.missed, t.last_seen = True, 0, time.time()
             t.mask = None  # it was drawn where the object used to be; the next frame brings the new one
             self._emit("placed", t)

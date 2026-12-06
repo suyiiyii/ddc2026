@@ -39,7 +39,9 @@ def test_tracking_keeps_ids_moves_adds_and_drops():
     assert w.observe([seg(0.301, 0.10, 0), seg(0.25, -0.12, 5)], "f2") == ["A", "B"]  # still: same ids, nothing to log
     assert w.version == v
     assert w.observe([seg(0.32, 0.10, 0), seg(0.25, -0.12, 5)], "f3") == ["A", "B"]  # nudged 2 cm
-    assert events[-1]["kind"] == "moved" and events[-1]["id"] == "A"
+    assert w.version == v  # one look could be jitter...
+    w.observe([seg(0.32, 0.10, 0), seg(0.25, -0.12, 5)], "f3b")
+    assert events[-1]["kind"] == "moved" and events[-1]["id"] == "A"  # ...the next one agrees
     np.testing.assert_allclose(w.get("A").position[:2], (0.32, 0.10))
     assert w.observe([seg(0.32, 0.10, 0), seg(0.25, -0.12, 5), seg(0.40, 0.0, 9)], "f4")[2] == "C"  # new object, new id
     for i in range(MISS_LIMIT):  # B taken away
@@ -83,8 +85,9 @@ def test_partly_hidden_object_keeps_its_geometry():
     np.testing.assert_allclose(w.get("A").position[:2], (0.30, 0.10))
     w.observe([seg(0.31, 0.10, 0, area=320)], "f3", hidden=lambda t: True)  # a fifth, with the arm right above it
     np.testing.assert_allclose(w.get("A").position[:2], (0.30, 0.10))
-    w.observe([seg(0.31, 0.10, 0, area=320)], "f4", hidden=lambda t: False)  # nothing in front: it really moved
-    np.testing.assert_allclose(w.get("A").position[:2], (0.31, 0.10))
+    for f in ("f4", "f5"):  # nothing in front: the full view counts (1 cm off: smoothed in, no jump)
+        w.observe([seg(0.31, 0.10, 0, area=320)], f, hidden=lambda t: False)
+    np.testing.assert_allclose(w.get("A").position[:2], (0.31, 0.10), atol=0.003)
 
 
 def test_visible_end_of_a_mostly_hidden_long_tool_is_that_tool():
@@ -430,3 +433,23 @@ def test_resolve_sends_the_namers_closeups_as_a_second_image(world, world_agent)
     agent = world_agent(Script(), resolver=R())
     agent.run_tool("look", {"query": "不存在的东西"})
     assert seen and seen[0][1] is not None and seen[0][1].shape[0] >= 192  # tiles of 192 px, not the 640x360 view
+
+
+def test_jitter_is_not_a_move_a_push_is_one():
+    """Console 2026-12-06: 952 of 983 world events were "moved", median shift 2.2 cm, nothing touched. A mask that takes
+    in a part and drops it again flips the position back and forth: no move, and the position stays put. A real
+    3 cm push is one move, confirmed by the second look."""
+    w = WorldModel()
+    events = []
+    w.listeners.append(lambda e: events.append(e["kind"]))
+    w.observe([seg(0.30, 0.10)], "f0")
+    rng = np.random.default_rng(0)
+    for i in range(40):
+        dx, dy = (0.02 if i % 2 else -0.02, 0.0) + rng.normal(0, 0.002, 2)  # +-2 cm flips plus mm jitter
+        w.observe([seg(0.30 + dx, 0.10 + dy)], f"f{i}")
+    assert "moved" not in events
+    np.testing.assert_allclose(w.get("A").position[:2], (0.30, 0.10), atol=0.01)
+    for i in range(3):
+        w.observe([seg(0.33, 0.10 + 0.001 * i)], f"p{i}")  # pushed 3 cm
+    assert events.count("moved") == 1
+    np.testing.assert_allclose(w.get("A").position[:2], (0.33, 0.10), atol=0.003)

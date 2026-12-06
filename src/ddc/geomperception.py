@@ -83,8 +83,9 @@ class GeometryFastPerception(YoloeFastPerception):
         changed = self.map.update(pts[ok, :2], h[ok], frame.depth_m[::st, ::st].ravel()[ok], frame.rgb[::st, ::st].reshape(-1, 3)[ok])
         changed = cv2.erode(changed.astype(np.uint8), np.ones((3, 3), np.uint8)).sum() >= MIN_CHANGED
         full = t0 - self._full_at >= FULL_EVERY_S  # the catch-all for what neither height nor colour shows
-        # A miss only counts on a changed step: keep stepping until a missing object is gone or back.
-        if self.ids is not None and not changed and not full and not any(t.missed for t in self.world.objects()):
+        # A miss only counts on a changed step: keep stepping until a missing object is gone or back (and a move
+        # seen once until the next look confirms or drops it).
+        if self.ids is not None and not changed and not full and not any(t.missed or t.jump is not None for t in self.world.objects()):
             self.skipped += 1
         else:
             if full and self.ids is not None:
