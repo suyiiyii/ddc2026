@@ -970,6 +970,12 @@ def test_history_is_a_bounded_timeline_per_object(make_agent):
     assert [e["kind"] for e in res["events"]] == ["new", "held", "placed"] and all(e["id"] == k for e in res["events"])
     assert res["events"][-1]["position_m"][0] > res["events"][0]["position_m"][0]
     assert agent.run_tool("history", {"id": w.get(k).name})["events"] == res["events"]  # by name too
+    t, name = w.get(k), w.get(k).name
+    t.name = ""
+    with w.changed:  # an event from before it had a name (the fast layer's "new" while the namer is still at it)
+        w._emit("changed", t)
+    t.name = name
+    assert agent.run_tool("history", {"id": name})["events"][-1]["kind"] == "changed"
     assert not agent.run_tool("history", {"id": "Z"})["ok"]
     with w.changed:
         for _ in range(EVENTS_KEPT + 5):

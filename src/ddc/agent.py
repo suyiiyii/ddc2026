@@ -1166,9 +1166,13 @@ class Agent:
         """The world model's change timeline (in-memory ring buffer) for one object (id or name), or the latest
         HISTORY_N changes, plus the arm's own action log over the same span."""
         now, q = time.time(), id.strip()
-        evs = [e for e in self.world.events if not since_s or now - e["t"] <= since_s]
+        with self.world.changed:  # the Namer thread appends concurrently
+            evs = list(self.world.events)
+        if q:  # by id, or every id whose events ever carried that name (so its events from before naming come too)
+            ids = {q.upper()} | {e["id"] for e in evs if e.get("name") and q in e["name"]}
+            evs = [e for e in evs if e.get("id") in ids]
+        evs = [e for e in evs if not since_s or now - e["t"] <= since_s]
         if q:
-            evs = [e for e in evs if e.get("id") == q.upper() or (e.get("name") and q in e["name"])]
             if not evs:
                 return {"ok": False, "error": f"没有 {q} 的变化记录"}
         else:
