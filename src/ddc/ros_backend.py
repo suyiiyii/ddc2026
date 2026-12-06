@@ -367,14 +367,14 @@ class ReadOnlyArm:
 BOX_PATH = Path("calib/ros_box.json")  # {"min": [x, y, z], "max": [x, y, z]} m, base frame
 ZONE_PATH = Path("calib/zone.json")  # copy of the owner's palm-follow zone (S100P /root/su-palm/zone.json)
 TABLE_Z = -0.008  # table height in the base frame (teammate's grasp_anything, 2026-12-05)
-# First-run box for every checked point (fingertips, flange, wrist camera), in front of the base, no farther out
-# than 0.40 m. Its floor is the fingertips': the table less 3 mm (table height and calibration error; the planner
+# First-run box for every checked point (fingertips, flange, wrist camera), in front of the base: the widened
+# standard the board ran on since 12-06 (owner 12-06: hard limits at the widened standard, "这个范围可以调大一些"). Its floor is the fingertips': the table less 3 mm (table height and calibration error; the planner
 # keeps them above it: grasp_heights >= 0.005, Workspace.min_z TCP 0.01 = tips -0.01). Until 12-06 the floor was
 # table + 2 cm (0.012) for every point, which refused the grip of every low object (1.8 cm tall: tips at ~0.005).
 # Top 0.55: after a power cycle the arm rested with the wrist camera at z 0.457 (12-06), above the old 0.40.
-DEFAULT_BOX = (np.array([0.05, -0.42, TABLE_Z - 0.003]), np.array([0.40, 0.42, 0.55]))
+DEFAULT_BOX = (np.array([0.05, -0.45, -0.005]), np.array([0.58, 0.45, 0.55]))
 BODY_MARGIN = 0.023  # m flange and wrist camera stay above the box floor (table + 2 cm with the default box)
-MAX_RADIUS = env_m("DDC_MAX_RADIUS", 0.50, Workspace().r_max)  # m from the base axis, every checked point; never inside the reach
+MAX_RADIUS = env_m("DDC_MAX_RADIUS", 0.58, Workspace().r_max)  # m from the base axis, every checked point; never inside the reach
 FINGER_PAD = 0.01  # m: a fingertip's outer face beyond half the opening
 MARK = "ddc_ros_arm"  # header.frame_id of our /control/move_j messages: anything else is someone else's command
 # Other nodes publishing here are driving the arm: palm following, grasp_anything, a teleop...
@@ -485,7 +485,7 @@ class RosArm(ReadOnlyArm):
     # segment needed <= 0.2 rad at ready / low / reach-edge poses, sim 12-06; a branch flip is > 1 rad)
     SEED_LIMIT = 0.3
 
-    def __init__(self, state, ros=None, box=None, zone=ZONE_PATH, camera=None, speed_scale: float = 0.15,
+    def __init__(self, state, ros=None, box=None, zone=ZONE_PATH, camera=None, speed_scale: float = 0.25,
                  grip_force=(0.5, 1.5), owners=process_owners, listen: float = 2.5):
         """``box``: (min, max) m, default ``calib/ros_box.json`` or ``DEFAULT_BOX``. ``zone``: a ``Zone`` or
         the path of the owner's zone.json (missing file / None: no zone). ``camera``: wrist camera origin

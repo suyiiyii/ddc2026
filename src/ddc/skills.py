@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -54,6 +54,9 @@ def env_m(name: str, default: float, lo: float, hi: float = float("inf")) -> flo
     return v
 
 
+REACH_LIMIT_M = 0.60  # past Workspace.r_max only with override; top-down IK gives out about here anyway
+
+
 @dataclass(frozen=True)
 class Workspace:
     """Safety envelope for the grasp point (TCP) in the base frame. Targets outside are refused.
@@ -62,14 +65,16 @@ class Workspace:
     at 0.25-0.30, 0.16 m at 0.40, 0.13 m at 0.45, 0.08 m at 0.50. Hence a ring of 0.15-0.42 m in
     front of the base with transit at 0.14 m. Keep demo objects within it and under ~6 cm tall.
     ``DDC_REACH_M`` (0.30-0.60) and ``DDC_TRANSIT_Z`` (0.06-0.25) override r_max and transit_z (owner 12-06:
-    widen the safe area on the board).
+    widen the safe area on the board; since then 0.50 / 0.10 by default). r_max is advice, not a wall: a tool called
+    with override goes past it up to ``REACH_LIMIT_M`` (``widened``), where IK and the arm's own safety region decide
+    (owner 12-06: "规划器只提供个参考，允许大模型控制超过规划器允许的范围").
     """
 
     r_min: float = 0.15
-    r_max: float = field(default_factory=lambda: env_m("DDC_REACH_M", 0.42, 0.30, 0.60))
+    r_max: float = field(default_factory=lambda: env_m("DDC_REACH_M", 0.50, 0.30, REACH_LIMIT_M))
     min_x: float = 0.05  # front half only: the cameras and people are not behind the arm
     min_z: float = 0.01  # never drive the TCP into the table
-    transit_z: float = field(default_factory=lambda: env_m("DDC_TRANSIT_Z", 0.14, 0.06, 0.25))  # travel height between targets
+    transit_z: float = field(default_factory=lambda: env_m("DDC_TRANSIT_Z", 0.10, 0.06, 0.25))  # travel height between targets
     hover_clearance: float = 0.05  # pointing height above an object's top face
     # User-zone centre x ("拿给我" / "我的X"), along the image-down axis; DDC_USER_ZONE_X. Lower bound is agent.GRID_CENTRE_X_M.
     user_zone_x: float = field(default_factory=lambda: env_m("DDC_USER_ZONE_X", 0.365, 0.285))
@@ -81,6 +86,10 @@ class Workspace:
     def contains_xy(self, p) -> bool:
         r = float(np.hypot(p[0], p[1]))
         return self.r_min <= r <= self.r_max and p[0] >= self.min_x
+
+    def widened(self) -> Workspace:
+        """This envelope with the reach advice dropped (a tool called with override): out to ``REACH_LIMIT_M``."""
+        return replace(self, r_max=max(self.r_max, REACH_LIMIT_M))
 
 
 @dataclass

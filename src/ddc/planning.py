@@ -15,8 +15,9 @@ world model's objects (their masks over the depth frame), so sim and real share 
   where the held object fits without touching anything, the release line is feasible, and it can be
   picked up again (the same line feasible ``REGRASP_MARGIN`` closer to and farther from the base).
 - ``Failure``: a structured reason (covered / too_wide / too_flat / no_grip / crowded / out_of_reach /
-  no_ik / no_spot)
-  plus a suggestion the LLM can act on or pass on.
+  no_ik / no_spot / tight)
+  plus a suggestion the LLM can act on or pass on. The planner's own rules of thumb (the reach ring, the 1 cm a placed
+  object keeps off the rest) are advice the model may override (owner 12-06); IK and joint limits are not.
 """
 
 from __future__ import annotations
@@ -42,7 +43,8 @@ FREE_TOL_M = 0.004  # a finger landing spot is free if nothing there is above th
 MAX_TAPER = 1.0  # width change per metre sideways across the finger pad: more = the faces slope, it squirts out (a box corner)
 MAX_CHECKS = 12  # feasibility checks per plan (an infeasible one costs ~0.2 s)
 REGRASP_MARGIN = 0.01  # a placed object must stay re-graspable (inside the ring too) this far off its spot, radially
-PLACE_CLEAR_M = 0.01  # a placed object (and the fingers around it) keeps this far from everything else
+PLACE_CLEAR_M = 0.01  # a placed object (and the fingers around it) keeps this far from everything else (advice: Failure "tight")
+TIGHT_CHECKS = 12  # plan_place: feasibility checks of spots closer than that, on top of max_checks
 CARRY_TURNS = np.radians([15, -15, 30, -30, 45, -45, 60, -60, 75, -75, 90, -90])  # carrying, where the yaw as carried does not fit (never by pi)
 OPEN_MARGINS_M = (0.03, 0.02, 0.01)  # the gripper opens to the object's width + the widest of these its fingers have room for
 
@@ -60,13 +62,14 @@ REASONS = {
     "crowded": "两边没有下手指的空隙（紧挨着 {by}）",
     "no_grip": "找不到两根手指能夹稳的部位（面都是斜的或圆的，会滑出去）",
     "too_flat": "太薄（{height_mm} 毫米），夹爪指尖最低只能到离桌面 5 毫米",
-    "out_of_reach": "够不着：离底座 {r_m} 米，能够到的是 0.15 到 0.42 米",
+    "out_of_reach": "够不着：离底座 {r_m} 米",
     "no_ik": "机械臂在这个位置和高度摆不出竖直向下的姿态",
     "no_spot": "那一带没有放得下、放下后还能再抓起来的空位",
     "not_open": "它不是开着口的容器：{why}",
     "box_too_high": "盒子太高：手里的东西要举到离桌面 {z_cm} 厘米以上才能越过盒沿，机械臂做不到",
     "opening_small": "盒口太小，手里的东西放不进去（离边沿要留 1 厘米）",
     "container_full": "盒子满了，里面的东西占着地方，放不进去",
+    "tight": "放得下的位置都离 {by} 只有 {gap_mm} 毫米（常规要留 10 毫米），可能碰到它",
 }
 SUGGEST = {
     "covered": "先把 {by} 挪开再抓",
@@ -81,6 +84,7 @@ SUGGEST = {
     "box_too_high": "换一个矮一点的盒子，或请用户直接放进去",
     "opening_small": "换一个大点的盒子，或请用户直接放进去",
     "container_full": "先把盒子里的东西拿出来，或换一个盒子",
+    "tight": "换个地方放；要放这里就带 override=true 和 reason 再调用（options 按风险从小到大排）",
 }
 
 
@@ -90,7 +94,7 @@ class Failure:
     detail: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
-        d = {k: v for k, v in self.detail.items() if k != "suggestion"}
+        d = {k: v for k, v in self.detail.items() if k != "suggestion" and not k.startswith("_")}  # _: for the caller only
         return {"ok": False, "reason": self.reason, **d, "error": REASONS[self.reason].format(**d),
                 "suggestion": self.detail.get("suggestion") or SUGGEST[self.reason].format(**d)}
 
@@ -347,12 +351,19 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
     yaw was ``shape_yaw``; ``width``: the fingers' width on it (gripper feedback): L1 lets go opening to it +
     ``RELEASE_MARGIN_M``, the sweep checked here; ``others``: the points of everything else on the table; ``j6``:
     joint 6 now (carrying: ``yaw``, turned by up to 90 deg at a spot where it does not fit as carried; L1 releases
-    at ``ap.yaw``)."""
+    at ``ap.yaw``).
+
+    ``PLACE_CLEAR_M`` is a rule of thumb, not a wall: where no spot keeps it, the spots that came closer are checked
+    the same way, largest gap first (the caller's order among equals), and returned as Failure("tight") with the best
+    few under ``options`` (gap and neighbour each) and their (grip xy, approach, spot) under ``_options``: the caller
+    may take one (the model's override)."""
     ws = feas.ws
     O = np.concatenate(list(others.values())) if others else np.zeros((0, 3))
     tree = cKDTree(O[:, :2]) if len(O) else None
     release_z, grip_z = release_height(top_z), grasp_heights(top_z)[0]
-    tall = O[O[:, 2] > grip_z - FINGERTIP_BELOW_TCP + FREE_TOL_M]  # what the fingertips would hit
+    ids = np.concatenate([np.full(len(Q), k) for k, Q in others.items()]) if others else np.zeros(0, str)
+    is_tall = O[:, 2] > grip_z - FINGERTIP_BELOW_TCP + FREE_TOL_M  # what the fingertips would hit
+    tall, tall_ids = O[is_tall], ids[is_tall]
     tall_tree = cKDTree(tall[:, :2]) if len(tall) else None
     half_open = (width + RELEASE_MARGIN_M) / 2 + FINGER_T  # letting go now; gripping it again later opens at least this
     fingers = np.mgrid[-half_open : half_open + 1e-9 : 0.004, -FINGER_W / 2 : FINGER_W / 2 + 1e-9 : 0.004].reshape(2, -1).T  # (along, across) the closing direction
@@ -364,21 +375,35 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
     if not ok.any():  # say why for the best spot (an exact x,y is the only one)
         inside = not len(spots) or ws.contains_xy(spots[0])
         return Failure("no_spot", {"why": "occupied"}) if inside else Failure("out_of_reach", {"r_m": round(float(r[0]), 3)})
-    def clear(xy, t: float) -> bool:
-        """At gripper yaw t the object is off everything else, and the fingers' sweep (letting go now,
-        gripping it again later) off everything taller than the fingertips."""
+    def gap(xy, t: float) -> tuple[float, str]:
+        """At gripper yaw t: the smaller of the object's gap to everything else and the fingers' sweep's (letting go
+        now, gripping it again later) to everything taller than the fingertips, and whose it is."""
         if tree is None:
-            return True
+            return np.inf, ""
         turn = t - shape_yaw  # the object turns with the gripper
         R = np.array([[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]])
         a, b = np.array([np.cos(t), np.sin(t)]), np.array([-np.sin(t), np.cos(t)])
-        if tree.query(shape @ R.T + xy)[0].min() < PLACE_CLEAR_M:
-            return False
-        return tall_tree is None or tall_tree.query(fingers[:, :1] * a + fingers[:, 1:] * b + xy)[0].min() >= PLACE_CLEAR_M
+        d, i = tree.query(shape @ R.T + xy)
+        best = (float(d.min()), str(ids[i[np.argmin(d)]]))
+        if tall_tree is not None:
+            d, i = tall_tree.query(fingers[:, :1] * a + fingers[:, 1:] * b + xy)
+            best = min(best, (float(d.min()), str(tall_ids[i[np.argmin(d)]])))
+        return best
+
+    def line(xy, t: float):
+        """L1's release line at yaw t, re-graspable: its Approach, else why not (Infeasible), None: L1 would turn it."""
+        ap = feas.top_down(xy, release_z, t, j6=j6)
+        if isinstance(ap, Infeasible):
+            return ap
+        if abs(wrap(ap.yaw - t)) > 1e-6:
+            return None  # L1 would turn it the other way round here
+        u = xy / np.hypot(*xy)
+        again = [feas.top_down(xy + s * REGRASP_MARGIN * u, grip_z, ap.yaw) for s in (0, -1, 1)]
+        return next((x for x in again if isinstance(x, Infeasible)), ap)
 
     c = shape.mean(0) if len(shape) else np.zeros(2)  # the object's middle, from the grip point, at shape_yaw
 
-    checked, last = 0, None
+    checked, last, tight = 0, None, []
     for spot in spots[ok]:
         yaws = feas.yaws(spot, yaw, j6)
         for t in yaws:  # the object turns with the gripper: its middle on the spot either way
@@ -388,7 +413,8 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
             xy = spot - np.array([[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]]) @ c  # where the grip goes
             if not ws.contains_xy(xy):
                 continue
-            if not clear(xy, t):
+            if (g := gap(xy, t))[0] < PLACE_CLEAR_M:
+                tight.append((g, spot, t, xy))
                 # Carrying, and it does not fit here as carried: turn it, up to 90 deg (a hand turns to slide its fingers
                 # into a slot; the wrist lock only had to stop a turn by pi), least joint-6 travel first (top-down,
                 # j6 = azimuth - yaw - pi/2; past its limit it is no IK). Not for reach or IK: turning rarely fixes those.
@@ -397,18 +423,29 @@ def plan_place(spots: np.ndarray, top_z: float, yaw: float, shape: np.ndarray, s
                     yaws += sorted((wrap(yaw + d) for d in CARRY_TURNS), key=lambda t: abs(wrap(az - t - np.pi / 2) - j6))
                 continue
             checked += 1
-            ap = feas.top_down(xy, release_z, t, j6=j6)
-            if isinstance(ap, Infeasible):
-                last = ap
-                continue
-            if abs(wrap(ap.yaw - t)) > 1e-6:
-                continue  # L1 would turn it the other way round here
-            u = xy / np.hypot(*xy)
-            again = [feas.top_down(xy + s * REGRASP_MARGIN * u, grip_z, ap.yaw) for s in (0, -1, 1)]
-            if bad := next((x for x in again if isinstance(x, Infeasible)), None):
-                last = bad
-                continue
-            return xy, ap, spot
+            ap = line(xy, t)
+            if isinstance(ap, Approach):
+                return xy, ap, spot
+            last = ap or last
+    # Nowhere keeps the 1 cm: the closest calls, least risky first, each spot once and 2 cm apart.
+    opts = []
+    for (g, who), spot, t, xy in sorted(tight, key=lambda c: -round(c[0][0], 3)):
+        if len(opts) >= 3 or checked >= max_checks + TIGHT_CHECKS:
+            break
+        if any(np.linalg.norm(spot - o[2][2]) < 0.02 for o in opts):
+            continue
+        checked += 1
+        ap = line(xy, t)
+        if isinstance(ap, Approach):
+            opts.append(((g, who), spot, (xy, ap, spot)))
+        else:
+            last = ap or last
+    if opts:
+        (g, who), spot, _ = opts[0]
+        return Failure("tight", {"by": who, "gap_mm": round(g * 1000, 1), "can_override": True,
+                                 "options": [{"position_m": [round(float(v), 3) for v in s], "gap_mm": round(gg * 1000, 1), "by": w}
+                                             for (gg, w), s, _ in opts],
+                                 "_options": [o[2] for o in opts]})
     return Failure("no_spot", {"why": last.reason} if last else {})
 
 

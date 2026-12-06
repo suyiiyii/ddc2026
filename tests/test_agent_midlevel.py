@@ -227,7 +227,8 @@ def beside_the_block(agent):
 def test_push_moves_the_object(world, make_agent):
     agent = make_agent(Script())
     beside_the_block(agent)
-    assert "要在 0 到" in agent.run_tool("push", {"target": "B", "direction_deg": 180, "distance_m": 0.15})["error"]
+    long = agent.run_tool("push", {"target": "B", "direction_deg": 180, "distance_m": 0.15})  # past 10 cm: advice (T14)
+    assert long["can_override"] and long["rule"] == "step" and "10 厘米" in long["risk"]
     block = world.object_pose("red_block")[:3, 3].copy()
     far = agent.run_tool("push", {"target": "B", "direction_deg": 180, "distance_m": 0.06, "height_m": 0.01})
     assert "看不见" in far["error"]  # past the block: its shadow from the camera, never seen, bounded at ~1.5 cm

@@ -85,7 +85,7 @@ class Feasibility:
         down to ``z_low`` at yaw θ, then θ+π (order: see ``yaws``); the first that works, else why not."""
         z_high = max(self.ws.transit_z, z_low) if z_high is None else max(z_high, z_low)
         first = self.yaws(xy, yaw, j6)[0]
-        key = (round(float(xy[0]), 4), round(float(xy[1]), 4), round(z_low, 4), round(z_high, 4), round(first, 3), j6 is None)
+        key = (round(float(xy[0]), 4), round(float(xy[1]), 4), round(z_low, 4), round(z_high, 4), round(first, 3), j6 is None, self.ws.r_max)  # r_max: widened by an override
         if key not in self._cache:
             self._cache[key] = self._top_down(np.asarray(xy[:2], float), z_low, z_high, yaw, j6)
         return self._cache[key]

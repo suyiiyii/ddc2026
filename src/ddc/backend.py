@@ -14,9 +14,9 @@ Real-backend settings come from the environment so the same command lines work o
     DDC_OVERHEAD_SERIAL=...  DDC_WRIST_SERIAL=...      (python -m ddc.selfcheck lists serials)
     DDC_OVERHEAD_MODE=1280x720@30  DDC_WRIST_MODE=1280x800@30
     DDC_SPEED_PERCENT=30
-    DDC_ROS_SPEED_SCALE=0.15 (ros: joint speed x 3 rad/s, at most 0.3)  DDC_ROS_GRIP_FORCE_MAX=1.5 (N)
+    DDC_ROS_SPEED_SCALE=0.25 (ros: joint speed x 3 rad/s, at most 0.3)  DDC_ROS_GRIP_FORCE_MAX=1.5 (N)
     DDC_ROS_ZONE=calib/zone.json   (ros: the owner's palm-follow zone, used if the file exists)
-    DDC_REACH_M=0.42 DDC_TRANSIT_Z=0.14 (m: Workspace)  DDC_MAX_RADIUS=0.50 (ros: m, at least the reach)
+    DDC_REACH_M=0.50 DDC_TRANSIT_Z=0.10 (m: Workspace)  DDC_MAX_RADIUS=0.58 (ros: m, at least the reach)
 """
 
 from __future__ import annotations
@@ -199,7 +199,7 @@ def open_rig(backend: str, board: str | None = None, drawers: bool = False, scen
         extrinsics = calib.load()  # copy of the teammate's calib/handeye.json
         T_flange_wrist = extrinsics["T_flange_wrist"]
         env = os.environ.get
-        scale = float(env("DDC_ROS_SPEED_SCALE", "0.15"))
+        scale = float(env("DDC_ROS_SPEED_SCALE", "0.25"))
         if backend == "ros" and not 0 < scale <= RosArm.MAX_SPEED_SCALE:  # before any ROS node exists
             raise ValueError(f"DDC_ROS_SPEED_SCALE must be in (0, {RosArm.MAX_SPEED_SCALE}], got {scale}")
         arm = (RosArm(RosArmState(), zone=env("DDC_ROS_ZONE", str(ZONE_PATH)), camera=T_flange_wrist[:3, 3], speed_scale=scale,

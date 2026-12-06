@@ -28,7 +28,7 @@ from .drawers import DrawerSkills
 from .manipulator import Manipulator
 from .perception import SCAN_QUERY, Detection
 from .runlog import MOTION_TOOLS, RunLog
-from .skills import FINGERTIP_BELOW_TCP, FindResult, Skills, tool_angles, tool_rotation
+from .skills import FINGERTIP_BELOW_TCP, REACH_LIMIT_M, FindResult, Skills, tool_angles, tool_rotation
 from .vlm import Transport, _http_post, numbered
 from .geometry import invert, make_transform, transform_points
 from .occupancy import CELL_M, ELEVATED_M, X_RANGE, Y_RANGE, HeightMap, arm_line, base_xyz, fit_plane, height
@@ -65,6 +65,7 @@ SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，队友�
 - 一次只处理用户这句话要求的事；需要几步就依次调用几个工具。
 - 工具失败时如实告诉用户原因，不要编造成功。
 - pick / place 背后有规划层：它按真实关节限位和桌面几何自己挑抓取部位和朝向、找放得下且放下后还能再抓起来的空位，失败了会自己换下一个候选。工具返回 reason 和 suggestion 时照 suggestion 做（比如先把压着它的东西挪开），不要原样重试同一个动作。只有规划层判定做不到时才请用户帮忙，并说清具体原因（被谁压着、太宽、够不着）。世界模型清单里每个物体的「能抓 / 不能抓」就是规划层的判断；被问「你能做什么」时以工具和这些判断为准。
+- 工具返回 can_override=true 和 risk 时，那是规划层的经验规则（常用范围、离旁边留 1 厘米、用户指定的那一侧、单步 10 厘米 / 45 度），不是做不到：你自己判断值不值得，值得就带 override=true 和 reason 再调用（不限次数）；越过了就在回复里说清冒了什么险。够不着、关节限位、安全区的拒绝不能越过。
 - 回复会被语音播报：一到两句中文，口语化，不要列表、不要 markdown、不要报坐标数字。
 - 只要这句话要调用工具（只查不动的 look、history、recall 也算），第一次调用工具的那条消息内容必须写一句开口说的话（20 字以内，第一人称，像真人动手前随口说的），如"好的，我把红胶带拿给你。""我先看一下桌上有什么。"；不提工具名、编号。它会马上播出去，所以之后再调用工具时消息内容留空，最后的回复也不要重复这句话。"""
 
@@ -92,7 +93,7 @@ TOOLS = [
     ("place", ("把手里的东西放到桌上并松开，会在那一带自动找放得下、不压别的东西、放下后还能再抓起来的空位。where 写法：user（桌上靠近用户的一侧，递给用户用它）；"
      "我的右上/我的左下…（靠近用户那条区域里的九宫格方位，用户说\"我的…\"时原样带上\"我的\"）；左上/上/右上/左/中/右/左下/下/右下（整张桌面的九宫格方位）；方位都按俯拍画面；back（放回抓起的位置）；slot_N（工具盒格位，可用格位见 recall 的 slots）；"
      "next_to:编号（放到某物体旁边，哪一侧都行）；next_to:编号:方位（放到它的某一侧：另一边=越过它、和手里东西原来所在相反的那侧，"
-     "左/右/上/下=俯拍画面里它的那一侧，我这边=靠用户那侧，机械臂那边；用户说了哪一侧就必须带方位，那一侧够不着或放不下会失败，如实告诉用户，不要改放到别的侧）；into:编号（放进某个开着口的盒子 / 容器里：对准盒口中心，在边沿上方松手；盒口太小、盒子满了、盒子太高、够不着时失败并说明原因，如实告诉用户）；x,y（基座坐标，米；精确点位，放不了就失败并说明原因、不自动挪）。"), {"where": "放置位置，写法见说明"}),
+     "左/右/上/下=俯拍画面里它的那一侧，我这边=靠用户那侧，机械臂那边；用户说了哪一侧就必须带方位；那一侧够不着或放不下时返回 risk（最近的可放点在哪一侧）和 can_override，如实告诉用户，带 override 才会改放到它旁边最近的可放点）；into:编号（放进某个开着口的盒子 / 容器里：对准盒口中心，在边沿上方松手；盒口太小、盒子满了、盒子太高、够不着时失败并说明原因，如实告诉用户）；x,y（基座坐标，米；精确点位，放不了就失败并说明原因、不自动挪）。"), {"where": "放置位置，写法见说明"}),
     ("point", "把夹爪悬停在物体正上方，指给用户看。", {"target": TARGET}),
     ("inspect", "用腕部相机凑近看物体并再认一次，返回看到的名字和是否确认（confirmed）。会移动机械臂。", {"target": TARGET}),
     ("go_home", "机械臂回到待命姿态。", {}),
@@ -137,7 +138,7 @@ TOOLS += [
      "一个都没有时返回 reason 和 suggestion（被压着、太宽、太薄、够不着……）。只查不动。"), {"target": TARGET}),
 ]
 _MOVE = ("；tilt（绕夹爪自身 y 轴前后倾）、roll（绕自身 x 轴侧倾）度可选，不填保持现在的，0 = 竖直朝下，合起来最多偏离竖直 30 度。"
-         "一次最多平移 10 厘米、转 45 度，更远分几次调用。走直线；路径上较低那根指尖要比下面的东西（或桌面）高 2 厘米以上，否则拒绝并说明原因。")
+         "常规每次不超过 10 厘米、45 度，更远分几次调用（超过时返回 risk 和 can_override）。走直线；路径上较低那根指尖要比下面的东西（或桌面）高 2 厘米以上，否则拒绝并说明原因。")
 _TILT = {"tilt": {"type": "number", "description": "可选：前后倾，度"}, "roll": {"type": "number", "description": "可选：侧倾，度"}}
 TOOLS += [
     ("move_tcp", "把 TCP（夹爪抓取点，get_state 的 tcp_m）直线移到基座坐标 (x, y, z) 米，yaw 度可选（不填保持现在的朝向）" + _MOVE,
@@ -145,7 +146,7 @@ TOOLS += [
     ("nudge", "从现在的位置相对移动 TCP：dx、dy、dz 米（基座坐标轴），dyaw 度（都可选，不填为 0）" + _MOVE,
      {**{k: {"type": "number"} for k in ("dx", "dy", "dz", "dyaw")}, **_TILT}),
 ]
-_SHOVE = ("，沿水平方向 direction_deg（基座坐标系，0 = +x 离开底座，90 = +y）直线走 distance_m 米（最多 0.10），夹爪朝向保持现在的。"
+_SHOVE = ("，沿水平方向 direction_deg（基座坐标系，0 = +x 离开底座，90 = +y）直线走 distance_m 米（常规不超过 0.10），夹爪朝向保持现在的。"
           "height_m 可选：先竖直降 / 升到指尖离桌这么高（不低于 0.005）再走，不填保持现在的高度。降的那一段和走的那一段都要求指尖离桌面 5 毫米以上、"
           "离其他物体顶面 2 厘米以上；走的那一段不算 target 这个物体（它就是被推的那个），但必须真的碰到它（指尖低于它的顶面、路径经过它）。"
           "做法：先 move_tcp / nudge 到它旁边的空地上方（离它 2 厘米以上），再调用这个工具并用 height_m 降到比它顶面低。做不到就拒绝并说明原因。")
@@ -176,6 +177,12 @@ TOOLS += [
      "真机的安全区；pick / place 跑规划层），返回 ok 或拒绝原因。拿不准一个动作做不做得到时先用它。"),
      {"tool": "要检查的工具名", "args": {"type": "object", "description": "那个工具的参数，和直接调用时一样"}}),
 ]
+# The planner's rules of thumb are advice (owner 12-06「允许大模型控制超过规划器允许的范围」「不用限制越过的次数」): these
+# tools take override + reason; IK, joint limits and the arm's safety region still refuse (run_tool).
+OVERRIDE_TOOLS = frozenset({"pick", "place", "move_tcp", "nudge", "push", "slide", "pull"})
+OVERRIDE = {"override": {"type": "boolean", "description": "可选：上次返回 can_override 的风险你判断可以接受时填 true，按你给的目标执行"},
+            "reason": {"type": "string", "description": "可选：带 override 时写为什么冒这个险"}}
+TOOLS[:] = [(n, d, {**p, **OVERRIDE}) if n in OVERRIDE_TOOLS else (n, d, p) for n, d, p in TOOLS]  # in place: tool_schemas' default
 READONLY_TOOL_NAMES |= {"get_state", "height_at", "grasp_options"}
 READONLY += "\n- 另外 get_state、height_at、grasp_options 也可用（只查不动）。"
 
@@ -341,6 +348,8 @@ class Agent:
     _pointed: bool = False  # this utterance ended pointing at something: leave the arm there
     _stopped: bool = False  # a tool asked to stop: nothing more may move
     _beyond: dict | None = None  # this place: the out_of_reach failure for the part of a side out of reach
+    _side: tuple | None = None  # this place: (reference, side) of a next_to:X:side
+    _over: dict | None = None  # this tool call was made with override: tool, reason, dry, the workspace before widening
     _held_shape: tuple | None = None  # (outline relative to the grip point, gripper yaw, width, grip z) of what pick took
     poses_file: Path | None = poses.DEFAULT_PATH  # save_pose writes here; None (sim): only in memory
     _hmap: HeightMap = field(default_factory=HeightMap)  # mid-level floor checks: _heights
@@ -668,12 +677,45 @@ class Agent:
         fn = getattr(self, f"_t_{name}", None)
         if fn is None:
             return {"ok": False, "error": f"unknown tool {name}"}
+        args, inner = dict(args), None
+        if name == "dry_run" and isinstance(args.get("args"), dict):
+            inner = args["args"] = dict(args["args"])
+        over = any([str(a.pop("override", "")).lower() == "true" for a in (args, inner) if a is not None])  # pop both
+        reason = " ".join(str(a.pop("reason", "") or "") for a in (args, inner) if a is not None).strip()
+        ws = self.skills.ws
+        if over:  # the reach advice off for this call (planner and L1 alike); the rule sites log what they let through
+            self._over = {"tool": str(args.get("tool")) if inner is not None else name, "reason": reason, "dry": inner is not None, "ws": ws}
+            self.skills.ws = self.skills.feas.ws = ws.widened()
         try:
             return fn(**args)
         except TypeError as e:
             return {"ok": False, "error": f"参数不对：{e}"}
         except Exception as e:  # noqa: BLE001 - a hardware/perception failure becomes a tool error the LLM can explain
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        finally:
+            if over:
+                self._over, self.skills.ws, self.skills.feas.ws = None, ws, ws
+
+    @property
+    def _ws0(self):
+        """The workspace as configured (the reach advice), also while an override has widened ``skills.ws``."""
+        return self._over["ws"] if self._over else self.skills.ws
+
+    def _overridable(self, rule: str, risk: str, **extra) -> dict | None:
+        """A planner rule of thumb broken: None when this call overrides it (logged), else the answer for the model."""
+        if self._over is None:
+            return {"ok": False, "reason": rule, "rule": rule, "error": risk, "risk": risk, "can_override": True, **extra,
+                    "suggestion": "照实说明风险；你判断可以接受就带 override=true 和 reason 再调用"}
+        if not self._over["dry"]:
+            o = self._over
+            self.runlog.event("override", tool=o["tool"], rule=rule, risk=risk, reason=o["reason"])
+            self._record(f"override:{o['tool']}", f"{rule}：{risk}；理由：{o['reason'] or '未说明'}", True)
+        return None
+
+    def _far(self, p) -> dict | None:
+        """The reach advice (``Workspace.r_max``) at TCP point ``p``: None inside it or overridden, else the risk."""
+        r, r_max = float(np.hypot(p[0], p[1])), self._ws0.r_max
+        return None if r <= r_max + 1e-6 else self._overridable("reach", f"离底座 {r:.2f} 米，超出常用范围 {r_max:.2f} 米，可能够不准")
 
     def _record(self, action: str, query: str, ok: bool, position=None) -> None:
         pos = None if position is None else [round(float(v), 3) for v in position]
@@ -852,6 +894,8 @@ class Agent:
                 return {**self._why(cand), **({"attempts": attempt - 1} if attempt > 1 else {})} if cand else {
                     "ok": False, "reason": "grasp_missed", "attempts": attempt - 1,
                     "error": f"试了 {attempt - 1} 个抓取点都没抓住", "suggestion": "请用户看一下它是不是卡住了或形状特殊"}
+            if (far := self._far(cand.point)) is not None:
+                return far
             tried.append(cand)
             pts, before = self._points(seen), copy.copy(seen)
             ok = self.m.grasp(cand.point, cand.width, cand.yaw, open_w=cand.open_w)  # default force: the SDK's 1 N
@@ -944,14 +988,21 @@ class Agent:
             if any(k[1:] != key[1:] for k in self._pick_notes):  # the world changed: the old verdicts are stale
                 self._pick_notes.clear()
             plan = self._grasp_plan(t, n=1)
-            self._pick_notes[key] = "能抓" if not isinstance(plan, planning.Failure) else "不能抓：" + self._why(plan)["error"]
+            why = self._why(plan) if isinstance(plan, planning.Failure) else None
+            self._pick_notes[key] = "能抓" if why is None else ("有风险，可越过：" if why.get("can_override") else "不能抓：") + why["error"]
         return self._pick_notes[key]
 
     def _why(self, f: planning.Failure) -> dict:
         """A planner failure for the LLM, with object ids spelled out with their names."""
         if (by := self.world.get(str(f.detail.get("by", "")))) is not None and by.name:
             f = planning.Failure(f.reason, {**f.detail, "by": f"{by.id}（{by.name}）"})
-        return f.to_dict()
+        d = f.to_dict()
+        r = f.detail.get("r_m", 0.0)
+        if f.reason == "out_of_reach" and self._over is None and self._ws0.r_max < r <= REACH_LIMIT_M:  # the advice, not IK
+            d.update(self._far((r, 0.0)), reason="out_of_reach")
+        if d.get("can_override"):
+            d.setdefault("risk", d["error"])
+        return d
 
     def _still_there(self, before: Track) -> str | None:
         """Post-condition of a grasp (world mode, the object already marked held): the id of an object a
@@ -994,9 +1045,11 @@ class Agent:
         if not self.m.state()["holding"] or self.world.held is None:
             return {"ok": False, "error": "手里没有东西，先 pick"}
         k, origin = self.world.held, self.world.held_from
-        self._asked_where, self._beyond = where, None
+        self._asked_where, self._beyond, self._side = where, None, None
         into = where.replace("：", ":").lower().startswith("into:")
         target = self._into(where, k, origin) if into else self._where(where, k, origin)
+        if isinstance(target, dict) and self._side:
+            target = self._sided(target, k, origin)
         if isinstance(target, dict):  # e.g. that side of it out of reach: the robot log says so too
             self._failed_where.add(where)
             self._record(f"place:{where}", k, False)
@@ -1012,10 +1065,16 @@ class Agent:
             for _ in range(4):  # the planner's spot; one L1 still refuses (it is not ours) drops out, next one
                 res = self._spot(spots, k, origin)
                 if isinstance(res, dict):
+                    res = self._beyond if self._beyond and res.get("reason") != "out_of_reach" else res
+                    if self._side and isinstance(res := self._sided(res, k, origin), tuple):
+                        spots = res[0]  # overridden: the nearest spots around it
+                        continue
                     self._failed_where.add(where)
                     self._record(f"place:{where}", k, False)
-                    return self._beyond if self._beyond and res.get("reason") != "out_of_reach" else res
+                    return res
                 target, spot, yaw = res
+                if (far := self._far(target)) is not None:
+                    return far
                 if (ok := self.m.release_at(target, yaw=yaw)) or self.m.state()["arm_status"] != "NO_SOLUTION":
                     break
                 spots = spots[np.linalg.norm(spots - spot, axis=1) >= 0.025]
@@ -1053,7 +1112,11 @@ class Agent:
         shape, shape_yaw, width, grip_z, st = self._held(held, origin)
         res = planning.plan_place(spots, grip_z, st["tcp_pose"][5], shape, shape_yaw, width,
                                   self._others(held), self.skills.feas, j6=st["joints"][5])
-        return self._why(res) if isinstance(res, planning.Failure) else (np.array([res[0][0], res[0][1], grip_z]), res[2], res[1].yaw)
+        if isinstance(res, planning.Failure):
+            if res.reason != "tight" or self._overridable("clearance", self._why(res)["error"]) is not None:
+                return self._why(res)
+            res = res.detail["_options"][0]  # overridden: the least risky of the close calls
+        return np.array([res[0][0], res[0][1], grip_z]), res[2], res[1].yaw
 
     def _held(self, held: str, origin: np.ndarray) -> tuple:
         """(outline relative to the grip, gripper yaw it was taken at, fingers' width on it, grip z, arm state now)."""
@@ -1134,12 +1197,13 @@ class Agent:
 
     def _beside(self, ref: Track, side: str, origin: np.ndarray) -> tuple[np.ndarray, None] | dict:
         """Spots on one ``side`` of ``ref`` (``SIDES``), nearest it first: the middle past its far edge that way, at
-        most 45 deg (or its own half-width) off straight across. Only there: that side out of reach or full is an
-        honest failure (the planner's), never another side (主人 12-06「放到剪刀另一边」went next to it, same side)."""
+        most 45 deg (or its own half-width) off straight across. Only there: that side out of reach or full is a
+        failure (主人 12-06「放到剪刀另一边」went next to it, same side); another side only with override (``_sided``)."""
         if side not in SIDES and side[:-1] in SIDES and side[-1] in "边侧":  # 左边, 右侧
             side = side[:-1]
         if side not in SIDES:
             return {"ok": False, "error": f"看不懂方位 {side!r}：用 {'、'.join(SIDES)}"}
+        self._side = (ref, side)
         loc = ref.located
         c = loc.position[:2]
         if SIDES[side] is None:  # across it from where the held object was picked
@@ -1168,6 +1232,27 @@ class Agent:
         # Part of that side out of reach and nothing fits in the rest: that is "out of reach", not "full" (place()).
         self._beyond = beyond
         return (g[reach], None) if reach.any() else beyond
+
+    def _sided(self, fail: dict, held: str, origin: np.ndarray) -> dict | tuple[np.ndarray, None]:
+        """``next_to:X:side`` that failed: another side of X is the model's call (owner 12-06). Overridden: the spots
+        around X nearest first (logged); else ``fail`` with the risk and the side the nearest spot is on, if any."""
+        ref, side = self._side
+        self._side = None  # once per place
+        c, name = ref.located.position[:2], ref.name or ref.id
+        g = self._table()
+        g = g[np.argsort(np.linalg.norm(g - c, axis=1))]
+        if self._over is not None:
+            self._overridable("side", f"{name}的{side}放不下（{fail.get('error', '')}），改放到它旁边最近的可放点")
+            self._beyond = None
+            return g, None
+        alt = self._spot(g, held, origin)
+        if isinstance(alt, dict):
+            return fail  # nowhere near it either
+        right, down = self._user_axes()
+        d = alt[1] - c
+        at = ("右" if d @ right > 0 else "左") if abs(d @ right) >= abs(d @ down) else ("下" if d @ down > 0 else "上")
+        risk = self._overridable("side", f"{name}的{side}放不下（{fail.get('error', '')}）；最近的可放点在{name}的{at}边，不是用户说的那一侧")
+        return {**fail, **risk, "reason": fail.get("reason", "side"), "alternative_m": [round(float(v), 3) for v in alt[1]]}
 
     def _grid(self, cell: tuple[int, int], user: bool = False) -> np.ndarray:
         """Centre of a 3x3 grid cell over the whole table, or over the user zone (``user``), laid out
@@ -1380,10 +1465,14 @@ class Agent:
         if (off := self._off_vertical(R)) > MAX_TILT_DEG + 1e-6:
             return {"ok": False, "error": f"夹爪最多偏离竖直 {MAX_TILT_DEG:.0f} 度，这次要 {off:.0f} 度"}
         step, turn = float(np.linalg.norm(xyz - T[:3, 3])), (want[0] - now[0] + 180.0) % 360.0 - 180.0
-        if step > MAX_STEP_M + 1e-6:
-            return {"ok": False, "error": f"一次最多平移 {MAX_STEP_M * 100:.0f} 厘米，这次要 {step * 100:.1f} 厘米：分几次调用"}
-        if abs(turn) > MAX_TURN_DEG + 1e-6:
-            return {"ok": False, "error": f"一次最多转 {MAX_TURN_DEG:.0f} 度，这次要 {abs(turn):.0f} 度：分几次调用"}
+        if step > MAX_STEP_M + 1e-6 and (r := self._overridable(
+                "step", f"一次平移 {step * 100:.1f} 厘米，超过常规的 {MAX_STEP_M * 100:.0f} 厘米：一步走得远，路上出意外来不及停；稳妥是分几次调用")):
+            return r
+        if abs(turn) > MAX_TURN_DEG + 1e-6 and (r := self._overridable(
+                "turn", f"一次转 {abs(turn):.0f} 度，超过常规的 {MAX_TURN_DEG:.0f} 度：手腕转得多，扫过的范围大；稳妥是分几次调用")):
+            return r
+        if (r := self._far(xyz)) is not None:
+            return r
         tip = lambda M, p: p[2] + min((M @ [h, 0.0, FINGERTIP_BELOW_TCP])[2] for h in (-HALF_OPEN_M, HALF_OPEN_M))
         if self.m.state()["holding"] and tip(R, xyz) < tip(T[:3, :3], T[:3, 3]) - 1e-3:  # it hangs below the fingertips
             return {"ok": False, "error": "手里拿着东西时不能往下移（会把它压到下面的东西上）：放下请用 place"}
@@ -1409,8 +1498,8 @@ class Agent:
                 return hit
             k = hit[0]
         d = float(distance_m)
-        if not 0.0 < d <= MAX_STEP_M + 1e-6:
-            return {"ok": False, "error": f"distance_m 要在 0 到 {MAX_STEP_M:.2f} 米之间，更远分几次调用"}
+        if not d > 0.0:  # past MAX_STEP_M: _line's step advice
+            return {"ok": False, "error": "distance_m 要大于 0"}
         if kind == "push" and self.m.state()["holding"]:
             return {"ok": False, "error": "手里拿着东西，推之前要合上手指：先 place 放下"}
         T = self.skills.tcp_pose()
@@ -1671,6 +1760,7 @@ class Agent:
         """dry_run of checked ``_line`` moves: the workspace, joints for each end from the one before (as RosArm.move_l:
         no more than 0.5 rad off), and the arm's safety region along the way (RosArm's box / radius / zone)."""
         arm, q = self.skills.arm, self.skills.arm.joint_angles()
+        here = self.skills.tcp_pose()[:3, 3]
         for xyz, yaw, tilt, roll in lines:
             if not self.skills.ws.contains_xy(xyz) or xyz[2] < self.skills.ws.min_z:
                 ws = self.skills.ws
@@ -1678,11 +1768,11 @@ class Agent:
             q1 = kinematics.dls(arm.fk, make_transform(tool_rotation(yaw, tilt, roll), xyz) @ invert(robot.T_FLANGE_TCP), q)
             if q1 is None:
                 return {"ok": False, "error": "这个位置和朝向解不出关节角（够不着或姿态做不到）"}
-            if np.linalg.norm(q1 - q) > 0.5:
+            if np.linalg.norm(q1 - q) > 0.5 * max(1, np.ceil(np.linalg.norm(xyz - here) / MAX_STEP_M - 1e-6)):  # per 10 cm (override: longer)
                 return {"ok": False, "error": "解出的关节角离现在太远，走不成直线：分小步或换个朝向"}
             if (why := self._joints_ok(q, q1)) is not None:
                 return why
-            q = q1
+            q, here = q1, np.asarray(xyz, float)
         return {"ok": True, "dry_run": True, "tcp_m": [round(float(v), 3) for v in lines[-1][0]]}
 
     def _joints_ok(self, q0, q1) -> dict | None:

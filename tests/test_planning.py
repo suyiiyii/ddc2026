@@ -12,7 +12,7 @@ from ddc.skills import Skills, Workspace, grasp_heights
 
 @pytest.fixture
 def feas(world):
-    return Feasibility(world.arm.fk, Workspace())
+    return Feasibility(world.arm.fk, Workspace(r_max=0.42, transit_z=0.14))  # the envelope these cases were measured in
 
 
 def flat(xy_fn, z=0.015, step=0.002, x=(0.2, 0.45), y=(-0.15, 0.15)):
@@ -159,7 +159,7 @@ def test_place_keeps_the_footprint_and_fingers_off_others(feas):
     shape = box(0, 0, 0.03, 0.06)[:, :2]  # 6 cm along y, gripped across its 3 cm (yaw 0: fingers along x)
     xy, _, _ = plan_place(np.array([[0.30, 0.0], [0.30, 0.05], [0.30, 0.10]]), 0.02, 0.0, shape, 0.0, 0.03, other, feas)
     np.testing.assert_allclose(xy, (0.30, 0.10))  # 5 cm off: its 3 cm half-length would reach 1 cm of B
-    res = plan_place(np.array([[0.30, 0.0]]), 0.02, 0.0, shape, 0.0, 0.03, other, feas)
+    res = plan_place(np.array([[0.30, 0.0]]), 0.02, 0.0, shape, 0.0, 0.03, other, feas)  # right on B: nothing to offer
     assert isinstance(res, Failure) and res.reason == "no_spot"
 
 
@@ -178,7 +178,12 @@ def test_place_checks_the_release_sweep_at_held_width_plus_1cm(feas):
     xy, _, _ = plan_place(spot, 0.02, 0.0, shape, 0.0, 0.03, near, feas)
     assert np.linalg.norm((shape + xy)[:, None] - np.concatenate(list(near.values()))[None, :, :2], axis=2).min() >= 0.01
     res = plan_place(spot, 0.02, 0.0, shape, 0.0, 0.03, walls(0.039), feas)  # the object fits (2.4 cm), no fingers do
-    assert isinstance(res, Failure) and res.reason == "no_spot"
+    assert isinstance(res, Failure) and res.reason == "tight" and res.detail["can_override"]  # advice (T14), with its risk
+    assert res.detail["by"] in "LR" and 0 < res.detail["gap_mm"] < 10
+    d = res.to_dict()
+    assert "_options" not in d and d["options"][0]["gap_mm"] == res.detail["gap_mm"] and "毫米" in d["error"]
+    xy, ap, _ = res.detail["_options"][0]  # what an override takes: a checked release line
+    assert isinstance(ap, Approach) and np.allclose(xy, (0.30, 0.0))
 
 
 def test_carried_object_turns_to_fit_a_gap_along_its_fingers(feas):
@@ -189,7 +194,7 @@ def test_carried_object_turns_to_fit_a_gap_along_its_fingers(feas):
     xy, ap, _ = plan_place(np.array([[0.30, 0.0]]), 0.02, 0.0, shape, 0.0, 0.03, near, feas, j6=0.0)
     assert abs(wrap(ap.yaw)) >= np.radians(60)  # turned (which way and how far: the j6 limit and the walls' grid)
     unturned = plan_place(np.array([[0.30, 0.0]]), 0.02, 0.0, shape, 0.0, 0.03, near, feas)  # θ / θ+π only: fingers across
-    assert isinstance(unturned, Failure) and unturned.reason == "no_spot"
+    assert isinstance(unturned, Failure) and unturned.reason == "tight"  # fits only closer than 1 cm: advice
     W = np.concatenate(list(near.values()))[:, :2]
     t = ap.yaw
     R = np.array([[np.cos(t), -np.sin(t)], [np.sin(t), np.cos(t)]])
@@ -356,11 +361,12 @@ def test_into_refusals(feas):
 def test_reach_env_parsed_and_validated(monkeypatch):
     """DDC_REACH_M / DDC_TRANSIT_Z set Workspace (owner 12-06: widen the safe area); out of range is an error."""
     ws = Workspace()
-    assert (ws.r_max, ws.transit_z) == (0.42, 0.14)
-    monkeypatch.setenv("DDC_REACH_M", "0.50")
-    monkeypatch.setenv("DDC_TRANSIT_Z", "0.10")
+    assert (ws.r_max, ws.transit_z) == (0.50, 0.10)  # the board's widened standard is the default since T14
+    assert ws.widened().r_max == 0.60  # override: past the advice, IK decides
+    monkeypatch.setenv("DDC_REACH_M", "0.42")
+    monkeypatch.setenv("DDC_TRANSIT_Z", "0.14")
     ws = Workspace()
-    assert (ws.r_max, ws.transit_z) == (0.50, 0.10)
+    assert (ws.r_max, ws.transit_z) == (0.42, 0.14)
     for name, bad in (("DDC_REACH_M", "0.29"), ("DDC_REACH_M", "0.61"), ("DDC_TRANSIT_Z", "0.05"), ("DDC_TRANSIT_Z", "0.26")):
         monkeypatch.setenv(name, bad)
         with pytest.raises(ValueError, match=name):
@@ -377,19 +383,20 @@ def test_max_radius_env_must_not_be_inside_the_reach():
         return subprocess.run([sys.executable, "-c", "from ddc import ros_backend as r; print(r.MAX_RADIUS)"],
                               env={**os.environ, **env}, capture_output=True, text=True)
 
-    assert run().stdout.strip() == "0.5"
+    assert run().stdout.strip() == "0.58"
     assert run(DDC_REACH_M="0.50", DDC_MAX_RADIUS="0.58").stdout.strip() == "0.58"
     bad = run(DDC_REACH_M="0.50", DDC_MAX_RADIUS="0.45")
     assert bad.returncode != 0 and "DDC_MAX_RADIUS" in bad.stderr
 
 
-def test_place_at_047_plans_with_the_board_reach(world, monkeypatch):
-    """The board's widened envelope (DDC_REACH_M=0.50, DDC_TRANSIT_Z=0.10): a spot at r 0.47 is placeable; the
-    default 0.42 ring refuses it."""
+def test_place_at_047_plans_with_the_board_reach(world):
+    """The board's widened envelope (r_max 0.50, transit 0.10, the default since T14): a spot at r 0.47 is placeable;
+    the old 0.42 ring calls it out_of_reach, and widened (override) plans it again."""
     shape = box(0, 0, 0.06, 0.03)[:, :2]
     spot = np.array([[0.47, 0.0]])
-    assert isinstance(plan_place(spot, 0.02, 0.0, shape, 0.0, 0.03, {}, Feasibility(world.arm.fk, Workspace())), Failure)
-    monkeypatch.setenv("DDC_REACH_M", "0.50")
-    monkeypatch.setenv("DDC_TRANSIT_Z", "0.10")
-    res = plan_place(spot, 0.02, 0.0, shape, 0.0, 0.03, {}, Feasibility(world.arm.fk, Workspace()))
-    assert isinstance(res, tuple) and np.allclose(res[0], (0.47, 0.0)), res
+    old = Workspace(r_max=0.42, transit_z=0.14)
+    far = plan_place(spot, 0.02, 0.0, shape, 0.0, 0.03, {}, Feasibility(world.arm.fk, old))
+    assert isinstance(far, Failure) and far.reason == "out_of_reach"
+    for ws in (Workspace(), Workspace(r_max=0.42).widened()):  # (at transit 0.14 there is no IK out there: physical)
+        res = plan_place(spot, 0.02, 0.0, shape, 0.0, 0.03, {}, Feasibility(world.arm.fk, ws))
+        assert isinstance(res, tuple) and np.allclose(res[0], (0.47, 0.0)), res
