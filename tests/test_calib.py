@@ -119,3 +119,38 @@ def test_board_config(tmp_path, monkeypatch):
     monkeypatch.setenv("DDC_CALIB_BOARD", str(tmp_path / "missing.json"))
     with pytest.raises(FileNotFoundError):  # asked for by name: never fall back silently
         calib.load_board()
+
+
+def test_small_far_board_is_found_whole():
+    """The 335 case: a 12 x 9 / 15 mm board ~230 px wide, slightly blurred. The default ArUco settings find only a
+    few corners; the upscaled retry finds all 88 and the pose distance follows from the image scale."""
+    import cv2
+
+    from ddc.interfaces import CameraIntrinsics
+
+    b = calib.Board((12, 9), 0.015, 0.01125)
+    img = b.image(px_per_m=1280)  # 230 x 173 px
+    gray = np.full((720, 1280), 128, np.uint8)
+    gray[300:300 + img.shape[0], 500:500 + img.shape[1]] = img
+    gray = cv2.GaussianBlur(gray, (0, 0), 1.0)
+    _, ids, _, _ = cv2.aruco.CharucoDetector(b.cv()).detectBoard(gray)
+    assert ids is None or len(ids) < 44
+    f = 640.0  # 1280 px per metre on a plane parallel to the image at f / 1280 = 0.5 m
+    bp = calib.detect_board(np.dstack([gray] * 3), CameraIntrinsics(1280, 720, f, f, 639.5, 359.5), b)
+    assert bp is not None and bp.n_corners == 88 and bp.reproj_px < 0.5
+    assert abs(bp.T_cam_board[2, 3] - 0.5) < 0.005 and abs(bp.T_cam_board[2, 2]) > 0.999
+    # The board's corner (pixel edge 499.5, 299.5) in metres: no half-pixel shift from scaling the corners back.
+    np.testing.assert_allclose(bp.T_cam_board[:2, 3], [(499.5 - 639.5) / 1280, (299.5 - 359.5) / 1280], atol=3e-4)
+
+
+def test_collect_waits_after_each_move_before_the_photo(monkeypatch):
+    """settle: the photo comes ``settle`` s after move_j returns (the real arm still sways); the sim default is 0."""
+    from types import SimpleNamespace as NS
+
+    log = []
+    arm = NS(fk=lambda q: make_transform(np.eye(3), (0.3, 0, 0.3)), move_j=lambda q: log.append("move") or True, joint_angles=lambda: np.zeros(6), flange_pose=lambda: np.eye(4))
+    cam = NS(read=lambda: log.append("read") or NS(rgb=None, intrinsics=None))
+    monkeypatch.setattr(calib.time, "sleep", lambda s: log.append(("sleep", s)))
+    monkeypatch.setattr(calib, "detect_board", lambda *a: calib.BoardPose(np.eye(4), 24, 0.2))
+    assert len(calib.collect(arm, cam, np.zeros(6), n=2, settle=0.6)) == 2
+    assert log == ["move", ("sleep", 0.6), "read"] * 2

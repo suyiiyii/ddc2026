@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -78,10 +79,34 @@ class BoardPose:
     reproj_px: float  # RMS reprojection error of the PnP solution
 
 
+UPSCALE = 2
+
+
+def _small_board_detector(cb: cv2.aruco.CharucoBoard) -> cv2.aruco.CharucoDetector:
+    """ArUco settings for markers of ~10-15 px (after UPSCALE): small adaptive-threshold windows, short perimeters."""
+    p = cv2.aruco.DetectorParameters()
+    p.adaptiveThreshWinSizeMin, p.adaptiveThreshWinSizeMax, p.adaptiveThreshWinSizeStep = 3, 63, 4
+    p.minMarkerPerimeterRate = 0.01
+    p.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    cp = cv2.aruco.CharucoParameters()
+    cp.tryRefineMarkers = True
+    return cv2.aruco.CharucoDetector(cb, cp, p)
+
+
 def detect_board(rgb: np.ndarray, intr: CameraIntrinsics, board: Board = BOARD, min_corners: int = 8) -> BoardPose | None:
+    """Board pose by PnP (+ LM refinement) on the ChArUco corners. When the default detector misses corners (a
+    small or far board: the 335 sees the 15 mm board's markers at ~13 px and found 8-16 of 88), it retries on a
+    UPSCALE x image with relaxed ArUco settings and keeps that if it finds more; the corners are scaled back so
+    the PnP uses the camera's real K."""
     cb = board.cv()
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     corners, ids, _, _ = cv2.aruco.CharucoDetector(cb).detectBoard(gray)
+    if ids is None or len(ids) < (board.squares[0] - 1) * (board.squares[1] - 1):
+        big = cv2.resize(gray, None, fx=UPSCALE, fy=UPSCALE, interpolation=cv2.INTER_CUBIC)
+        c2, i2, _, _ = _small_board_detector(cb).detectBoard(big)
+        if i2 is not None and (ids is None or len(i2) > len(ids)):
+            # pixel centres: x_src = (x_big + 0.5) / UPSCALE - 0.5
+            corners, ids = c2 / UPSCALE + (1 - UPSCALE) / (2 * UPSCALE), i2
     if ids is None or len(ids) < min_corners:
         return None
     obj = cb.getChessboardCorners()[ids.flatten()].astype(np.float64)
@@ -116,11 +141,14 @@ def collect(
     min_tcp_z: float = 0.05,
     seed: int = 0,
     board: Board = BOARD,
+    settle: float = 0.0,
 ) -> list[Sample]:
     """Visit perturbed poses around ``nominal_joints`` and keep those where the board is seen.
 
     ``max_delta`` (rad, per joint or scalar) is wide on the wrist joints on purpose: hand-eye
     translation is only well conditioned with large rotation differences between samples.
+    ``settle`` (s): wait after each move before the photo. The real arm still sways when move_j returns
+    (S100P 12-06: 0.6 s halved the angle residual, 0.64 -> 0.32 deg); the sim arm does not.
     """
     rng = np.random.default_rng(seed)
     lo, hi = robot.JOINT_LIMITS[:, 0], robot.JOINT_LIMITS[:, 1]
@@ -134,6 +162,7 @@ def collect(
             continue
         if not arm.move_j(q):
             continue
+        time.sleep(settle)
         frame = camera.read()
         bp = detect_board(frame.rgb, frame.intrinsics, board)
         if bp is None or bp.reproj_px > 1.0:

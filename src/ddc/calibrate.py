@@ -62,6 +62,7 @@ def main(argv=None) -> int:
     ap.add_argument("--i-am-at-estop", action="store_true", help="--backend ros: someone stands at the e-stop")
     ap.add_argument("-n", type=int, default=20, help="samples to collect")
     ap.add_argument("--out", default=str(calib.DEFAULT_PATH))
+    ap.add_argument("--settle", type=float, help="seconds to wait after each move before the photo (default 0.6 on hardware, 0 on sim)")
     args = ap.parse_args(argv)
     if args.camera == "board":
         return write_board(Path(args.out if args.out != str(calib.DEFAULT_PATH) else "calib/board_a4.png"))
@@ -97,7 +98,8 @@ def main(argv=None) -> int:
             print(f"board {board.squares} / {board.square * 1000:g} mm not visible at the nominal pose; reposition and retry")
             return 1
 
-        samples = calib.collect(rig.arm, cam, nominal, n=args.n, board=board)
+        settle = args.settle if args.settle is not None else 0.6 if hw else 0.0
+        samples = calib.collect(rig.arm, cam, nominal, n=args.n, board=board, settle=settle)
         rig.arm.move_j(nominal)
         print(f"kept {len(samples)}/{args.n} samples")
         if len(samples) < 3:
