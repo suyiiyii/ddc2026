@@ -50,6 +50,25 @@ def test_grasp_guards(skills):
     assert skills.holding
 
 
+def test_release_is_judged_with_the_fingers_lifted_clear(world, skills):
+    """Pliers (real-owner, 2026-12-06): the fingers stopped short of the opening down on the table, pinned on the
+    pliers already lying there, so "not put down", and the agent went back empty-handed to put them down again.
+    Up and clear, the fingers open fully: put down. Still short up there: it came up between them."""
+    red = skills.find("red").located
+    assert grasp(skills, red)
+    held, status = skills._held_w, world.arm.status
+
+    def pinned_low():  # fingers read as on the object whenever the TCP is within 3 cm of the table
+        st = status()
+        return {**st, "gripper_width": held} if skills.tcp_pose()[2, 3] < 0.03 + red.top_z else st
+
+    world.arm.status = pinned_low
+    assert skills.release_at((0.33, -0.22, red.top_z)) and not skills.holding
+    assert grasp(skills, skills.find("red").located)
+    world.arm.status = lambda: {**status(), "gripper_width": held}  # stuck in the fingers all the way up
+    assert not skills.release_at((0.33, -0.10, red.top_z)) and skills.holding
+
+
 def test_move_to_point_centres_object_in_wrist_camera(skills):
     loc = skills.find("red").located
     assert skills.move_to(loc.position + (0, 0, 0.12))

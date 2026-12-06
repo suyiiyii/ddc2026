@@ -408,6 +408,42 @@ def test_place_keeps_off_long_objects(make_agent):
     assert spot[0] <= 0.33 or abs(spot[1]) >= 0.105, spot
 
 
+def test_place_on_a_side_of_the_reference(make_agent):
+    """主人 12-06「放到剪刀另一边」: next_to put all three on the arm's side of the scissors and said done. A side
+    keeps every spot past the reference's far edge that way; nothing there in reach is an honest failure."""
+    from ddc.perception import Located
+    from ddc.world import Segment
+
+    agent = make_agent(Script())
+    agent.world.tracks.clear()
+    scissors = Segment(Located(np.array([0.30, 0.0, 0.015]), 0.015, 100, 0.19, 0.06, 0.0), (0, 0, 1, 1), None, np.zeros(14), area=1e-3)
+    agent.world.observe([scissors], "t", full=False)  # short axis along x: x 0.27-0.33, y -0.095-0.095
+    origin = np.array([0.22, 0.02, 0.02])  # the held object came from the arm's side
+
+    def spots(w, o=origin):
+        return agent._where(w, "Z", o)
+
+    across = spots("next_to:A:另一边")[0]
+    assert len(across) and (across[:, 0] >= 0.33 - 1e-9).all()
+    assert agent._spot(across, "Z", origin)[1][0] > 0.33  # the planner's spot: across, not beside
+    assert (spots("next_to:A:右")[0][:, 1] >= 0.095 - 1e-9).all()  # image right = base +y
+    assert (spots("next_to:A:我这边")[0][:, 0] >= 0.33 - 1e-9).all()  # image down = towards the user
+    assert spots("next_to:A:里面")["ok"] is False
+    agent.world.tracks.clear()
+    agent.world.observe([replace(scissors, located=replace(scissors.located, position=np.array([0.40, 0.0, 0.015])))], "t", full=False)
+    far = spots(f"next_to:{agent.world.objects()[0].id}:另一边", np.array([0.25, 0.0, 0.02]))  # past x 0.43: beyond reach
+    assert far["ok"] is False and far["reason"] == "out_of_reach"
+
+
+def test_place_lets_go_at_the_grip_height(make_agent):
+    """clutter-7: a banana leaning on something, gripped low, was let go at its top-centre's height and fell ~10 cm."""
+    agent = make_agent(Script())
+    agent.run_tool("look", {})
+    agent._held_shape = (np.zeros((1, 2)), 0.0, 0.03, 0.012)
+    target = agent._spot(agent._where("中", "Z", np.array([0.3, 0.0, 0.10]))[0], "Z", np.array([0.3, 0.0, 0.10]))[0]
+    assert target[2] == 0.012
+
+
 def test_settle_stops_on_an_arm_fault_and_never_raises(world, make_agent):
     s = Script({"tool_calls": [call("pick", target="红色方块")]}, {"content": "拿起来了。"})
     agent = make_agent(s)
@@ -475,6 +511,13 @@ def test_full_user_zone_says_where_it_went_instead(make_agent):
     agent.world.observe([board], "t", full=False)  # a board across the whole user zone
     res = agent.run_tool("place", {"where": "user"})
     assert res["ok"] and res["note"].startswith("用户区已满，改放在桌面")
+    # Past the zone: nearest the user's seat first, not the zone's centre (that ring reached as far to the arm's side
+    # as to the user's: real-owner's RDK box that did not fit went to the arm's side).
+    spots, part = agent._where("user", "Z", np.array([0.3, 0.0, 0.02]))
+    rest = spots[len(part):]
+    # Two spots as far from the zone's centre, one towards the user (image down = +x), one towards the arm.
+    first = {k: int(np.argmin(np.linalg.norm(rest - (zone + (0.035 * k, 0.10)), axis=1))) for k in (1, -1)}
+    assert first[1] < first[-1]
 
 
 def test_grasp_post_condition_ignores_what_the_object_uncovered(make_agent):
