@@ -1743,15 +1743,23 @@ class Agent:
             return {"ok": False, "error": why}
         arm, since, t0 = self.skills.arm, time.time() - 1.0, time.monotonic()  # 1 s: file mtime vs clock granularity
         tail: list[str] = []
+        unmoved = []  # his flow said the planning scene was unavailable: it died before moving
 
         def line(text: str) -> None:
             log.info("%s| %s", name, text)  # run.log
             tail[:] = (tail + [text])[-15:]
+            if teammate.scene_unavailable(text):
+                unmoved.append(text)
 
-        with self._quiet():
-            code = arm.lend(cmd, timeout, on_line=line)
-        dt = round(time.monotonic() - t0, 1)
-        self.runlog.event("lend", name=name, cmd=cmd, code=code, seconds=dt, tail=tail)
+        for retry in (False, True):
+            unmoved.clear()
+            with self._quiet():
+                code = arm.lend(cmd, timeout, on_line=line)
+            dt = round(time.monotonic() - t0, 1)
+            self.runlog.event("lend", name=name, cmd=cmd, code=code, seconds=dt, tail=tail)
+            if retry or arm.halted or code == 0 or not unmoved or name not in teammate.RETRY_ONCE:
+                break
+            log.warning("%s: planning scene unavailable, the arm did not move: running it once more", name)
         if arm.halted:
             self._record(f"{name}:{where}", obj, False)
             return {"ok": False, "error": "已急停，队友的流程已中止，需要先恢复", "stop": True}

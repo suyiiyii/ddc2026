@@ -453,3 +453,24 @@ def test_snapshot_drops_a_call_on_a_frame_from_before_it(monkeypatch):
     say[0] = []  # the model no longer reports it, its spot in view: gone at once (memory mode: two calls)
     _call(fl)
     assert world.objects() == []
+
+
+def test_ground_answers_only_for_catalog_targets():
+    """Board 12-07 02:47: the teammate's detector boxed the black pen for 焊锡丝; ``ground`` puts our catalog call first."""
+    entries = catalog.load()
+    calls = []
+
+    def ask(img, text, **kw):
+        calls.append(text)
+        return '{"found": [{"id": "solder_spool", "bbox_2d": [500, 400, 550, 450]}, {"id": "pen", "bbox_2d": [250, 560, 420, 610]}],' \
+               ' "absent": ["scissors"]}'
+
+    vlm, rgb = SimpleNamespace(_ask=ask), np.zeros((530, 848, 3), np.uint8)
+    got = catalog.ground(vlm, rgb, "那个焊锡丝", entries)
+    assert [(d.label, d.bbox) for d in got] == [("焊锡丝", (424, 212, 467, 239))] and "absent" in calls[0]
+    assert catalog.ground(vlm, rgb, "剪刀", entries) == []  # on the list, not on the desk: not found, no guess
+    n = len(calls)
+    for q in ("红色把手", "盒子", "抽屉", "工作区", "焊锡丝（不是盒子）", ""):  # not a pickable catalog item: his path, no call
+        assert catalog.ground(vlm, rgb, q, entries) is None
+    assert len(calls) == n
+    assert catalog.named("钳子", entries) == {"diagonal_cutters", "needle_nose_pliers"}

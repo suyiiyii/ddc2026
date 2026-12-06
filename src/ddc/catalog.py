@@ -166,6 +166,30 @@ def find(vlm, rgb: np.ndarray, entries: list[Entry], max_width: int = 848, think
     return out, absent
 
 
+# Wrappers a spoken target comes in (「把那个焊锡丝拿过来」 -> 那个焊锡丝): stripped before the whole-name match.
+_WRAP = re.compile(r"^(?:把|那个|这个|那|这)|(?:一下)$")
+
+
+def named(query: str, entries: list[Entry]) -> set[str]:
+    """Ids of the pickable entries ``query`` names as a whole (name or alias); containers and fixtures never (a box or a
+    drawer query keeps its old path). Ambiguous aliases (钳子) name every entry that has them."""
+    q = _WRAP.sub("", query.strip(" \t。，,.!！?？\"'“”「」")).strip()
+    return {e.id for e in entries if not (e.container or e.fixture) and q in (e.name, *e.aliases)} if q else set()
+
+
+def ground(vlm, rgb: np.ndarray, query: str, entries: list[Entry] | None = None) -> list[Detection] | None:
+    """The teammate's detectors with our catalog (board 12-07 02:47: his open-vocabulary 焊锡丝 boxed the black pen, our
+    catalog call found the spool): None when ``query`` names no catalog item (his path as before), else one ``find`` call
+    and the boxes of the named entries, [] when absent."""
+    entries = load() if entries is None else entries
+    ids = named(query, entries)
+    if not ids:
+        return None
+    found, _ = find(vlm, rgb, entries)
+    names = {e.id: e.name for e in entries}
+    return [Detection(names[k], box, CONFIDENCE, None) for k, box in found if k in ids]
+
+
 def _box_iou(a, b) -> float:
     w = max(0, min(a[2], b[2]) - max(a[0], b[0]))
     h = max(0, min(a[3], b[3]) - max(a[1], b[1]))

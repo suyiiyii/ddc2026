@@ -611,3 +611,29 @@ def test_xsl_a_sentence_during_a_flow_reaches_the_model_before_the_next(make_age
     assert agent.handle("把笔和胶带给我") == "好的，不放了。"
     second = s.requests[1]["messages"]
     assert second[-1] == {"role": "user", "content": "别放了"} and json.loads(second[-2]["content"]) == {"ok": True}
+
+
+def test_drawer_flow_runs_once_more_when_the_planning_scene_was_unavailable(make_agent, fake, tmp_path):
+    """Board 12-07 02:45: his drawer_pull died at /apply_planning_scene (3 s wait) before moving; once more, never twice."""
+    agent = make_agent(Script())
+    calls = []
+
+    def lend(cmd, timeout, on_line=None):
+        calls.append(cmd)
+        on_line("RuntimeError: /apply_planning_scene service unavailable")
+        return 1
+
+    agent.skills.arm.lend = lend
+    agent._perceive = lambda why, **k: None
+    try:
+        r = agent.run_tool("put_into_drawer", {"object": "积木玩具", "drawer": "右上"})
+        assert not r["ok"] and len(calls) == 2
+        calls.clear()
+        agent.run_tool("pick_into_box", {"object": "笔", "box": "盒子"})  # not a drawer flow: as before
+        assert len(calls) == 1
+        calls.clear()
+        agent.skills.arm.lend = lambda cmd, timeout, on_line=None: calls.append(cmd) or (on_line("other error") or 1)
+        agent.run_tool("put_into_drawer", {"object": "积木玩具", "drawer": "右上"})
+        assert len(calls) == 1
+    finally:
+        del agent.skills.arm.lend

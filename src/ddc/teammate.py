@@ -22,6 +22,13 @@ from . import robot
 ROOT = Path(os.environ.get("DDC_XSL_ROOT", "/root/agx_arm_ws"))
 RUN = Path(os.environ.get("DDC_XSL_RUN", "/run"))
 TIMEOUT_S = 150.0  # pick-place ~30 s, put + close ~75 s (12-06)
+# His drawer flows die before moving when MoveIt's /apply_planning_scene is not up within his 3 s wait (board 12-07 02:45):
+# those are run once more.
+RETRY_ONCE = ("open_drawer", "close_drawer", "put_into_drawer")
+
+
+def scene_unavailable(line: str) -> bool:
+    return "apply_planning_scene" in line and "unavailable" in line
 # gripper still this open after closing: it holds something (he does not check). 2 mm, not 3: his 手机 closed at 3.8 mm
 # (12-07); his tidy run had 3.7-4.5 mm with contacted=false (likely empty), so a thin object and a miss overlap here
 MIN_GRIP_M = 0.002
