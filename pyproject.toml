@@ -16,6 +16,8 @@ sim = [
     "mujoco>=3.3",
     "onnxruntime>=1.20",
 ]
+# DDC_AGENT_ENGINE=sdk (src/ddc/sdk_engine.py); the native engine never imports it. Minor version pinned.
+sdk = ["openai-agents>=0.26,<0.27"]
 # Only to rebuild assets/sim/real from the downloaded originals (assets/sim/real/build.py).
 assets = ["trimesh>=4", "fast-simplification>=0.1", "coacd>=1.0", "pillow>=10"]
 # Hardware backend (RDK S100P or X5 / any Linux with can0 + Orbbec cameras). Offline aarch64 wheels: vendor/.
@@ -29,7 +31,7 @@ real = [
 dev = [
     "pytest>=8",
     # Tests drive the real backend against a fake controller and cross-check FK with the vendor's.
-    "ddc[sim,real]",
+    "ddc[sim,real,sdk]",
 ]
 
 [build-system]

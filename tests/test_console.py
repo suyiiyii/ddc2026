@@ -451,3 +451,39 @@ def test_a_new_utterance_or_the_estop_drops_unspoken_segments(monkeypatch):
     req(base + "/api/say", {"text": "再来"})  # a new utterance: 五 is stale; its reply is spoken
     go.set()
     assert wait_for(lambda: played == ["一", "四", "一", "收到：再来"])
+
+
+def test_sdk_engine_speaks_itself_takes_a_sentence_mid_run_and_halts_on_estop(monkeypatch):
+    monkeypatch.setenv("DDC_AGENT_ENGINE", "sdk")
+    played, go, calls = [], threading.Event(), []
+
+    class Sdk:
+        def interject(self, text):
+            calls.append(("interject", text))
+            return True
+
+        def halt(self):
+            calls.append(("halt",))
+
+    class SdkAgent(FakeAgent):
+        sdk = Sdk()
+
+        def handle(self, text):
+            self.on_speech_chunk("好，")
+            self.on_preface("好，我看看。")
+            go.wait(5)
+            self.on_speech_chunk("看完了。")
+            return "看完了。"
+
+    fake_tts(monkeypatch, played.append)
+    console, base = serve(build=SdkAgent, tts=True)
+    req(base + "/api/say", {"text": "看看"})
+    assert wait_for(lambda: console.busy and played == ["好，"])
+    assert req(base + "/api/say", {"text": "换个地方"})["ok"] and calls == [("interject", "换个地方")]
+    req(base + "/api/estop", {})
+    assert calls[-1] == ("halt",)
+    go.set()
+    assert wait_for(lambda: any(e["kind"] == "reply" for e in console.events))
+    time.sleep(0.2)
+    assert played == ["好，", "看完了。"]  # the engine spoke the reply; the console does not say it again
+    assert [e["text"] for e in console.events if e["kind"] == "preface"] == ["好，我看看。"]

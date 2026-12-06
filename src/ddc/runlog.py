@@ -127,21 +127,24 @@ class RunLog:
                 err = f"{type(e).__name__}: {e}"
                 raise
             finally:
-                dt = time.monotonic() - t0
-                if uid in self._stats:
-                    self._stats[uid]["calls"].setdefault(purpose, []).append(dt)
                 msg = None
                 try:
                     msg = resp["choices"][0]["message"] if resp else None
                 except (KeyError, IndexError, TypeError):
                     msg = resp
-                self._write("llm", {
-                    "ts": time.time(), "utterance_id": uid, "purpose": purpose, "model": body.get("model"),
-                    "seconds": round(dt, 3), "request": self._strip(body.get("messages", []), purpose),
-                    "tools": [t["function"]["name"] for t in body.get("tools", [])], "response": msg,
-                    "usage": (resp or {}).get("usage") if isinstance(resp, dict) else None, "error": err, "retries": retries})
+                self.llm_call(purpose, time.monotonic() - t0, model=body.get("model"), messages=body.get("messages", []),
+                              tools=[t["function"]["name"] for t in body.get("tools", [])], response=msg,
+                              usage=(resp or {}).get("usage") if isinstance(resp, dict) else None, error=err, retries=retries, uid=uid)
 
         return post
+
+    def llm_call(self, purpose: str, seconds: float, *, messages: list[dict], uid: str | None = None, **rec) -> None:
+        """One model call into llm.jsonl and the utterance's summary (``transport``, and the SDK engine's hooks)."""
+        uid = uid or _utterance.get()
+        if uid in self._stats:
+            self._stats[uid]["calls"].setdefault(purpose, []).append(seconds)
+        self._write("llm", {"ts": time.time(), "utterance_id": uid, "purpose": purpose, "model": rec.pop("model", None),
+                            "seconds": round(seconds, 3), "request": self._strip(messages, purpose), **rec})
 
     def _strip(self, messages: list[dict], purpose: str) -> list[dict]:
         """Messages with inline images saved under frames/ and replaced by the file name."""

@@ -43,6 +43,13 @@ def _env_confident() -> float:
     return v
 
 
+def _env_engine() -> str:
+    v = os.environ.get("DDC_AGENT_ENGINE", "native")
+    if v not in ("native", "sdk"):
+        raise ValueError(f"DDC_AGENT_ENGINE must be native or sdk, got {v!r}")
+    return v
+
+
 def _env_auto_park() -> bool:
     v = os.environ.get("DDC_AUTO_PARK", "on")
     if v not in ("on", "off"):
@@ -280,7 +287,8 @@ for _code, _zh in {"NOT_TAKEN_OVER": "还没接管机械臂（控制台点恢复
 
 class LLM:
     def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 60.0, transport: Transport = _http_post):
-        self.url = base_url.rstrip("/") + "/chat/completions"
+        self.base_url, self.api_key = base_url.rstrip("/"), api_key  # the SDK engine's client (sdk_engine)
+        self.url = self.base_url + "/chat/completions"
         self._headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         self.model, self.timeout, self._post = model, timeout, transport
 
@@ -360,6 +368,7 @@ class Agent:
     _close: dict = field(default_factory=dict)  # id -> (world frame_seq, its 3D points from the close-up look before the grasp)
     _heights_job: threading.Thread | None = None  # the utterance look's height-map update, run while the LLM thinks
     _note_job: threading.Thread | None = None  # after a reply: the planner's verdicts for the next world note, ahead of time
+    sdk: object | None = None  # sdk_engine.SdkEngine when DDC_AGENT_ENGINE=sdk (built on the first handle); None: the loop below
 
     @property
     def m(self) -> Manipulator:
@@ -371,7 +380,11 @@ class Agent:
         uid = self.runlog.begin(utterance)
         reply = ""
         try:
-            reply = self._handle(utterance)
+            if self.sdk is None and _env_engine() == "sdk":
+                from .sdk_engine import SdkEngine  # only then: a board without openai-agents still runs native
+
+                self.sdk = SdkEngine(self)
+            reply = self.sdk.run(utterance) if self.sdk is not None else self._handle(utterance)
         except Exception as e:  # not KeyboardInterrupt: after Ctrl+C (the e-stop) nothing may move
             reply = f"出错了：{type(e).__name__}: {e}"
             try:  # the LLM / network died mid-task: still do not leave the arm holding something
@@ -389,27 +402,10 @@ class Agent:
         return reply
 
     def _handle(self, utterance: str) -> str:
-        self._asked_where, self._pointed, self._stopped = None, False, False
-        self._failed_where, self._utterance = set(), utterance
-        # The world as it is when the user speaks. Overheard chatter must not move the arm to the scan pose:
-        # then the look waits for the first tool call (the model took it as meant for us).
-        self._look_due = bool(self.scan_pose and self.overhear)
-        if not self._look_due:
-            self._perceive("utterance", fresh=bool(self.scan_pose), wait=False)  # the preface does not wait for the height map
-        system = SYSTEM + (OVERHEAR if self.overhear else "")
-        tools = TOOLS
-        if self.drawers:
-            tools = [tool for tool in TOOLS if tool[0] in DRAWER_TOOL_NAMES] + DRAWER_TOOLS
-            system += "\n- 当前是抽屉模式：先查清单，按请求开抽屉；取物时按开、取、递（place where=user）、关的顺序。不要把轨迹执行完说成实物已确认。"
-        if self.readonly:
-            tools = [tool for tool in tools if tool[0] in READONLY_TOOL_NAMES]
-            system += READONLY
-        tools = [(n, d + "现有位姿：" + "、".join(sorted(self.skills.poses)) + "。" if n == "go_pose" else d, p) for n, d, p in tools]
-        image = os.environ.get("DDC_AGENT_IMAGE", "on") != "off"  # each round sees the newest overhead view
-        system += (VIEW_NOTE if image else "") + self._world_note()
+        self._begin(utterance)
+        system, tools, image = self._prompt()
         messages = [{"role": "system", "content": system}, *self._history, {"role": "user", "content": utterance}]
         reply = "抱歉，这件事我没能在限定步数内完成。"
-        self.timings = []
         n, view = 0, None  # tools so far; the overhead view after the last one
         seen = None  # world.frame_seq of the view attached to messages
         prefaced = False  # one spoken line per utterance, before its first tool
@@ -442,35 +438,9 @@ class Agent:
                     args = json.loads(call["function"].get("arguments") or "{}")
                 except json.JSONDecodeError:
                     args = {}
-                if self.on_tool_start:
-                    self.on_tool_start(name, args)
                 n += 1
-                # The view before a tool is the one after the previous tool; only the first needs its own.
-                view = view or self.runlog.frame(f"{n:02d}-{name}-before", self._view())
-                self.runlog.event("tool_start", name=name, args=args, frame=view)
-                if self._look_due and name != "recall":
-                    self._look_due = False
-                    self._perceive("utterance")
-                q0 = self.skills.arm.joint_angles() if name in MOTION_TOOLS else None
-                t0 = time.monotonic()
-                result = self.run_tool(name, args)
-                if (img := result.pop("_image", None)) is not None:
-                    shown = img
-                    self.runlog.frame(f"{n:02d}-{name}-image", img)
-                dt = time.monotonic() - t0
-                self.timings.append((name, dt))
-                if q0 is not None and not result.get("ok") and np.max(np.abs(self.skills.arm.joint_angles() - q0)) > MOVED_RAD:
-                    # The arm moved and something went wrong (missed grasp, knocked object): look again before the next
-                    # try. A failure that moved nothing (a lookup that found nothing, a refused target) changed nothing
-                    # to look at. After a success the world model is already right (hold / release), and the next
-                    # utterance's look confirms it: ~0.4 s of sim rendering saved per motion.
-                    self._perceive(name)
-                view = self.runlog.frame(f"{n:02d}-{name}-after", self._view())
-                self.runlog.event("tool", name=name, args=args, result=result, seconds=round(dt, 3), frame=view)
-                if self.on_tool:
-                    self.on_tool(name, args, result)
-                if name in MOTION_TOOLS:
-                    self._pointed = name in KEEP_POSE and bool(result.get("ok"))
+                result, view, img = self._tool_step(name, args, n, view)
+                shown = img if img is not None else shown
                 if result.get("stop"):
                     # End this utterance without trying another movement or release.
                     reply = result["error"]
@@ -483,11 +453,73 @@ class Agent:
                     seen = self.world.frame_seq  # the zoom is the image in context: no whole-table view over it until the world changes
                 continue
             break
-        reply = self._settle(reply, utterance)
+        return self._finish(reply, [utterance])
+
+    def _begin(self, utterance: str) -> None:
+        """Per utterance, either engine: reset its state and look at the table."""
+        self._asked_where, self._pointed, self._stopped = None, False, False
+        self._failed_where, self._utterance = set(), utterance
+        self.timings = []
+        # The world as it is when the user speaks. Overheard chatter must not move the arm to the scan pose:
+        # then the look waits for the first tool call (the model took it as meant for us).
+        self._look_due = bool(self.scan_pose and self.overhear)
+        if not self._look_due:
+            self._perceive("utterance", fresh=bool(self.scan_pose), wait=False)  # the preface does not wait for the height map
+
+    def _prompt(self) -> tuple[str, list, bool]:
+        """(system prompt, the TOOLS entries offered, whether each round sees the newest overhead view)."""
+        system = SYSTEM + (OVERHEAR if self.overhear else "")
+        tools = TOOLS
+        if self.drawers:
+            tools = [tool for tool in TOOLS if tool[0] in DRAWER_TOOL_NAMES] + DRAWER_TOOLS
+            system += "\n- 当前是抽屉模式：先查清单，按请求开抽屉；取物时按开、取、递（place where=user）、关的顺序。不要把轨迹执行完说成实物已确认。"
+        if self.readonly:
+            tools = [tool for tool in tools if tool[0] in READONLY_TOOL_NAMES]
+            system += READONLY
+        tools = [(n, d + "现有位姿：" + "、".join(sorted(self.skills.poses)) + "。" if n == "go_pose" else d, p) for n, d, p in tools]
+        image = os.environ.get("DDC_AGENT_IMAGE", "on") != "off"  # each round sees the newest overhead view
+        system += (VIEW_NOTE if image else "") + self._world_note()
+        return system, tools, image
+
+    def _tool_step(self, name: str, args: dict, n: int, view) -> tuple[dict, object, np.ndarray | None]:
+        """Run the n-th tool call of the utterance, logged, either engine: (result, the view after it, view()'s picture or None)."""
+        if self.on_tool_start:
+            self.on_tool_start(name, args)
+        # The view before a tool is the one after the previous tool; only the first needs its own.
+        view = view or self.runlog.frame(f"{n:02d}-{name}-before", self._view())
+        self.runlog.event("tool_start", name=name, args=args, frame=view)
+        if self._look_due and name != "recall":
+            self._look_due = False
+            self._perceive("utterance")
+        q0 = self.skills.arm.joint_angles() if name in MOTION_TOOLS else None
+        t0 = time.monotonic()
+        result = self.run_tool(name, args)
+        shown = result.pop("_image", None)
+        if shown is not None:
+            self.runlog.frame(f"{n:02d}-{name}-image", shown)
+        dt = time.monotonic() - t0
+        self.timings.append((name, dt))
+        if q0 is not None and not result.get("ok") and np.max(np.abs(self.skills.arm.joint_angles() - q0)) > MOVED_RAD:
+            # The arm moved and something went wrong (missed grasp, knocked object): look again before the next
+            # try. A failure that moved nothing (a lookup that found nothing, a refused target) changed nothing
+            # to look at. After a success the world model is already right (hold / release), and the next
+            # utterance's look confirms it: ~0.4 s of sim rendering saved per motion.
+            self._perceive(name)
+        view = self.runlog.frame(f"{n:02d}-{name}-after", self._view())
+        self.runlog.event("tool", name=name, args=args, result=result, seconds=round(dt, 3), frame=view)
+        if self.on_tool:
+            self.on_tool(name, args, result)
+        if name in MOTION_TOOLS:
+            self._pointed = name in KEEP_POSE and bool(result.get("ok"))
+        return result, view, shown
+
+    def _finish(self, reply: str, said: list[str]) -> str:
+        """Settle, then keep the exchange (``said``: what the user said, in order) for the next utterance."""
+        reply = self._settle(reply, "\n".join(said))
         if self.overhear and IGNORE in reply:
             return ""  # not for us: keep it out of the history too
         # Keep only user/assistant text across turns: tool chatter would bloat every later request.
-        self._history = (self._history + [{"role": "user", "content": utterance}, {"role": "assistant", "content": reply}])[-2 * self.history_turns :]
+        self._history = (self._history + [{"role": "user", "content": u} for u in said] + [{"role": "assistant", "content": reply}])[-2 * self.history_turns :]
         return reply
 
     def _settle(self, reply: str, utterance: str) -> str:
@@ -613,6 +645,11 @@ class Agent:
 
     def _attach_view(self, messages: list[dict]) -> None:
         """Show the model the world's newest view, outlined and labelled with the world model's ids, as the user sees the table."""
+        if (parts := self._view_parts()) is not None:
+            self._insert(messages, parts)
+
+    def _view_parts(self) -> list[dict] | None:
+        """The world's newest view as message parts (_image_parts), None before the first frame."""
         w = self.world
         with w.changed:
             frame = w.frame
@@ -620,23 +657,33 @@ class Agent:
         if frame is None:
             return
         rgb, dets = self._upright(frame.rgb, [Detection(t.id, t.bbox, 1.0, t.mask) for t in objs])
-        self._show(messages, numbered(rgb, dets, [t.id for t in objs]), "（这是最新的俯拍画面）", frame_seq=w.frame_seq, ids=[t.id for t in objs])
+        return self._image_parts(numbered(rgb, dets, [t.id for t in objs]), "（这是最新的俯拍画面）", frame_seq=w.frame_seq, ids=[t.id for t in objs])
 
     def _show(self, messages: list[dict], rgb: np.ndarray, caption: str, **event) -> None:
-        """The one place an image enters ``messages``: every earlier image becomes a line of text (only the newest is paid
-        for in tokens), then ``rgb`` goes in as a JPEG with ``caption``, inside the utterance when it is the last message."""
+        """The one place an image enters ``messages`` (_image_parts, then _insert)."""
+        if (parts := self._image_parts(rgb, caption, **event)) is not None:
+            self._insert(messages, parts)
+
+    def _image_parts(self, rgb: np.ndarray, caption: str, **event) -> list[dict] | None:
+        """``rgb`` as a JPEG message part with ``caption`` (logged once here); None if it does not encode."""
         ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 80])
         if not ok:
-            return
+            return None
+        self.runlog.event("agent_image", bytes=len(jpg), caption=caption, **event)
+        return [{"type": "text", "text": caption}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpg).decode()}}]
+
+    @staticmethod
+    def _insert(messages: list[dict], parts: list[dict]) -> None:
+        """Every earlier image in ``messages`` becomes a line of text (only the newest is paid for in tokens), then
+        ``parts`` go in, inside the utterance when it is the last message. Items without a role or content (the SDK
+        engine's tool calls and results) are passed over."""
         for m in messages:
-            if isinstance(m["content"], list):
-                m["content"] = [p if p["type"] != "image_url" else {"type": "text", "text": "（之前的画面已省略）"} for p in m["content"]]
-        parts = [{"type": "text", "text": caption}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpg).decode()}}]
-        if messages[-1]["role"] == "user" and isinstance(messages[-1]["content"], str):  # the utterance itself: the view the user spoke over
+            if isinstance(m.get("content"), list):
+                m["content"] = [p if p.get("type") != "image_url" else {"type": "text", "text": "（之前的画面已省略）"} for p in m["content"]]
+        if messages[-1].get("role") == "user" and isinstance(messages[-1].get("content"), str):  # the utterance itself: the view the user spoke over
             messages[-1]["content"] = [{"type": "text", "text": messages[-1]["content"]}, *parts]
         else:
             messages.append({"role": "user", "content": parts})
-        self.runlog.event("agent_image", bytes=len(jpg), caption=caption, **event)
 
     def _upright(self, rgb: np.ndarray, dets: list[Detection]) -> tuple[np.ndarray, list[Detection]]:
         """A view turned round (the wrist scan pose has the camera in front of the gripper) turned back to how the user

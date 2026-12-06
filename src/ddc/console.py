@@ -45,7 +45,7 @@ from urllib.parse import parse_qs, urlparse
 import cv2
 
 from . import voice
-from .agent import STOP_WORDS
+from .agent import STOP_WORDS, _env_engine
 
 log = logging.getLogger(__name__)
 FRAME_PERIOD = 1 / float(os.environ.get("DDC_CONSOLE_FPS", "10"))  # preview refresh; set DDC_CONSOLE_FPS=0.3 on slow boards (a sim render costs ~1.1 s on the X5 CPU)
@@ -164,6 +164,10 @@ class Console:
         self.views = {n for n in ("overhead", "wrist") if getattr(agent.skills, n) is not None}
         agent.on_think = lambda text: self.emit("think", text=text)
         agent.on_preface = self._preface
+        sdk = _env_engine() == "sdk"  # that engine speaks every segment itself (on_speech_chunk), the reply included
+        if sdk:
+            agent.on_speech_chunk = self.on_speech_chunk
+            agent.on_preface = lambda text: self.emit("preface", text=text)  # shown; its words are already in the queue
         agent.on_tool_start = lambda name, args: self.emit("tool_start", name=name, args=args)
         agent.on_tool = lambda name, args, res: (self.emit("tool", name=name, args=args, result=res), self._annotate(), self._grab(force=True))
         world = self._world = getattr(agent.skills.arm, "world", None)
@@ -201,17 +205,19 @@ class Console:
                 self.speaker.clear()  # a new utterance: the last one's unspoken segments are stale
             self.emit("user", text=text)
             t0 = time.monotonic()
+            failed = False
             try:
                 reply = agent.handle(text)
             except Exception as e:  # noqa: BLE001 - LLM/network failure: show it, keep serving
                 log.exception("utterance failed")
-                reply = f"出错了：{type(e).__name__}: {e}"
+                reply, failed = f"出错了：{type(e).__name__}: {e}", True
             self.emit("reply", text=reply, seconds=round(time.monotonic() - t0, 1))
             if getattr(agent, "summary", None):
                 self.emit("summary", text=agent.summary["text"])
             self.busy = False
             self._grab(force=True)
-            self.on_speech_chunk(reply)  # after the preface, never over it: one queue
+            if not sdk or failed:
+                self.on_speech_chunk(reply)  # after the preface, never over it: one queue
 
     def on_speech_chunk(self, text: str) -> None:
         """Queue one segment to be spoken (in order, never overlapping); text only while the page toggle is off."""
@@ -233,7 +239,25 @@ class Console:
             self.agent.m.stop()
             if self.speaker:
                 self.speaker.clear()
+            if (sdk := getattr(self.agent, "sdk", None)) is not None:  # DDC_AGENT_ENGINE=sdk: end the model run too
+                sdk.halt()
             self.emit("estop")
+
+    def interject(self, text: str) -> bool:
+        """A sentence while the agent works (DDC_AGENT_ENGINE=sdk): a stop word e-stops; anything else joins the run
+        after the current tool. False when it cannot (native engine, or nothing running)."""
+        sdk = getattr(self.agent, "sdk", None)
+        if not self.busy or sdk is None:
+            return False
+        if any(w in text for w in STOP_WORDS):
+            self.estop()
+            return True
+        if not sdk.interject(text):
+            return False
+        if self.speaker:
+            self.speaker.clear()  # the user spoke over it: the segments not yet started are stale
+        self.emit("user", text=text)
+        return True
 
     def resume(self) -> bool:
         if self.agent is None:
@@ -296,6 +320,8 @@ class Console:
         if self.busy or not self.inbox.empty():
             if any(w in text for w in STOP_WORDS):
                 return {"ok": True, "text": text}  # _heard has stopped the arm
+            if self.interject(text):
+                return {"ok": True, "text": text}
             return {"ok": False, "text": text, "error": f"听到“{text}”，但机械臂正忙，等这一句做完"}
         self.inbox.put(text)
         return {"ok": True, "text": text}
@@ -444,6 +470,8 @@ def make_handler(console: Console, token: str | None, backend: str = "sim"):
                 if not text:
                     return self._json({"ok": False, "error": "empty"}, 400)
                 if console.busy or not console.inbox.empty():
+                    if console.interject(text):
+                        return self._json({"ok": True})
                     return self._json({"ok": False, "error": "机械臂正忙，等这一句做完"}, 409)
                 console.inbox.put(text)
                 return self._json({"ok": True})
