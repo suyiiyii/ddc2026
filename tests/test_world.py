@@ -350,7 +350,8 @@ def test_run_log_files_and_trace(world, world_agent, tmp_path, capsys):
     llm = [json.loads(line) for line in (run / "llm.jsonl").read_text().splitlines()]
     agent_calls = [c for c in llm if c["purpose"] == "agent"]
     assert len(agent_calls) == 2 and agent_calls[0]["usage"] == {"prompt_tokens": 10, "completion_tokens": 2}
-    assert (run / agent_calls[0]["request"][-1]["content"][1]["file"]).suffix == ".jpg"  # the agent's view, saved as sent
+    sent = [c["request"][1]["content"][2]["file"] for c in agent_calls]
+    assert (run / sent[0]).suffix == ".jpg" and sent[0] == sent[1]  # the agent's view, saved as sent, once for both calls
     assert "secret-key" not in (run / "llm.jsonl").read_text()
     world_log = [json.loads(line) for line in (run / "world.jsonl").read_text().splitlines()]
     assert any(e["kind"] == "named" and e["name"] == "新名字" for e in world_log)
@@ -379,7 +380,7 @@ def test_each_round_carries_only_the_newest_labelled_view(world, world_agent, mo
     assert jpg.shape[1] <= 640
     agent.world.frame_seq += 1  # a new look mid-utterance (as after a failed motion): the next round gets that view only
     agent._attach_view(msgs := json.loads(json.dumps(s.requests[0]["messages"])))
-    assert len(images({"messages": msgs})) == 1 and msgs[-2]["content"][1] == {"type": "text", "text": "（之前的画面已省略）"}
+    assert len(images({"messages": msgs})) == 1 and msgs[-2]["content"][2] == {"type": "text", "text": "（之前的画面已省略）"}
     assert msgs[-1]["role"] == "user" and "最新" in msgs[-1]["content"][0]["text"]
     agent.world.frame_seq -= 1
     labels = []
@@ -390,6 +391,16 @@ def test_each_round_carries_only_the_newest_labelled_view(world, world_agent, mo
     agent.handle("好的")
     assert images(s.requests[-1]) == [] and s.requests[-1]["messages"][-1]["content"] == "好的"
     assert "俯拍图" in s.requests[0]["messages"][0]["content"] and "俯拍图" not in s.requests[-1]["messages"][0]["content"]
+
+
+def test_a_failed_tool_that_moved_nothing_does_not_look_again(world, world_agent):
+    s = Script({"tool_calls": [call("pick", target="不存在的东西")]}, {"content": "没找到。"})
+    agent = world_agent(s, resolver=Resolver())  # the vision model finds nothing
+    whys = []
+    perceive = agent._perceive
+    agent._perceive = lambda why, fresh=True: (whys.append(why), perceive(why, fresh))[1]
+    agent.handle("把不存在的东西拿给我")
+    assert not json.loads(s.requests[-1]["messages"][-1]["content"])["ok"] and "pick" not in whys
 
 
 def test_printed_text_is_parsed_strictly_listed_and_survives_a_rename(world, world_agent):

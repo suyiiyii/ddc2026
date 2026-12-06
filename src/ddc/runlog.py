@@ -17,6 +17,7 @@ A ``RunLog()`` without a directory writes nothing but still sums up timings (tes
 from __future__ import annotations
 
 import base64
+import hashlib
 import contextvars
 import json
 import logging
@@ -150,7 +151,7 @@ class RunLog:
                 for p in m["content"]:
                     url = (p.get("image_url") or {}).get("url", "") if p.get("type") == "image_url" else ""
                     if url.startswith("data:"):
-                        parts.append({"type": "image", "file": self._save_bytes(purpose, base64.b64decode(url.split(",", 1)[1]), ".jpg" if url.startswith("data:image/jpeg") else ".png")})
+                        parts.append({"type": "image", "file": self._save_once(purpose, base64.b64decode(url.split(",", 1)[1]), ".jpg" if url.startswith("data:image/jpeg") else ".png")})
                     else:
                         parts.append(p)
                 m = {**m, "content": parts}
@@ -164,6 +165,15 @@ class RunLog:
             self._frames += 1
             name = f"frames/{self._frames:04d}-{_utterance.get() or 'bg'}-{tag}{ext}"
         (self.path / name).write_bytes(data)
+        return name
+
+    def _save_once(self, tag: str, data: bytes, ext: str) -> str | None:
+        """Save ``data`` under a name from its content: an image resent on every call of a tool loop is stored once."""
+        if self.path is None:
+            return None
+        name = f"frames/{tag}-{hashlib.sha1(data).hexdigest()[:16]}{ext}"
+        if not (self.path / name).exists():
+            (self.path / name).write_bytes(data)
         return name
 
     def frame(self, tag: str, rgb: np.ndarray | None, max_width: int = 480) -> str | None:

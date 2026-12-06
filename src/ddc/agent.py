@@ -66,6 +66,7 @@ SYSTEM = """你是焊接/装配工作台上的机械臂助手"小臂"，队友�
 IGNORE = "<忽略>"
 STOP_WORDS = ("停", "别动", "stop", "Stop", "STOP")  # a sentence with one of these never makes the arm move on its own
 SETTLE_OK = ("NORMAL", "NO_SOLUTION")  # arm_status in which the agent still moves on its own (put down, park)
+MOVED_RAD = 0.01  # a joint further than this from where it was before a tool: the tool moved the arm
 VIEW_NOTE = "\n- 用户消息里附的俯拍图上，物体轮廓里写的编号就是世界模型清单的编号；位置、尺寸以清单数字为准，图用来看清单里没有的信息（乱不乱、倒没倒、是什么样子）和核对清单。"
 OVERHEAR = f"""
 - 你在持续收音，会听到队友之间的闲聊，转写可能有错字。只有当这句话是对你说的（叫了"小臂"，或明显是要机械臂做事、在问你问题）才处理；否则不要调用工具，只回复 {IGNORE}"""
@@ -322,13 +323,15 @@ class Agent:
                 if self._look_due and name != "recall":
                     self._look_due = False
                     self._perceive("utterance")
+                q0 = self.skills.arm.joint_angles() if name in MOTION_TOOLS else None
                 t0 = time.monotonic()
                 result = self.run_tool(name, args)
                 dt = time.monotonic() - t0
                 self.timings.append((name, dt))
-                if name in MOTION_TOOLS and not result.get("ok"):
-                    # Something went wrong (missed grasp, knocked object): look again before the next try.
-                    # After a success the world model is already right (hold / release), and the next
+                if q0 is not None and not result.get("ok") and np.max(np.abs(self.skills.arm.joint_angles() - q0)) > MOVED_RAD:
+                    # The arm moved and something went wrong (missed grasp, knocked object): look again before the next
+                    # try. A failure that moved nothing (a lookup that found nothing, a refused target) changed nothing
+                    # to look at. After a success the world model is already right (hold / release), and the next
                     # utterance's look confirms it: ~0.4 s of sim rendering saved per motion.
                     self._perceive(name)
                 view = self.runlog.frame(f"{n:02d}-{name}-after", self._view())
@@ -461,8 +464,7 @@ class Agent:
             self.runlog.event("log_frame", seconds=round(time.monotonic() - t0, 3))
 
     def _attach_view(self, messages: list[dict]) -> None:
-        """Give the model the world's newest view, outlined and labelled with the world model's ids, as the user sees the
-        table; earlier views in ``messages`` become a line of text (only the newest one is paid for in tokens)."""
+        """Show the model the world's newest view, outlined and labelled with the world model's ids, as the user sees the table."""
         w = self.world
         with w.changed:
             frame = w.frame
@@ -470,18 +472,23 @@ class Agent:
         if frame is None:
             return
         rgb, dets = self._upright(frame.rgb, [Detection(t.id, t.bbox, 1.0, t.mask) for t in objs])
-        ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(numbered(rgb, dets, [t.id for t in objs]), cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 80])
+        self._show(messages, numbered(rgb, dets, [t.id for t in objs]), "（这是最新的俯拍画面）", frame_seq=w.frame_seq, ids=[t.id for t in objs])
+
+    def _show(self, messages: list[dict], rgb: np.ndarray, caption: str, **event) -> None:
+        """The one place an image enters ``messages``: every earlier image becomes a line of text (only the newest is paid
+        for in tokens), then ``rgb`` goes in as a JPEG with ``caption``, inside the utterance when it is the last message."""
+        ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 80])
         if not ok:
             return
         for m in messages:
             if isinstance(m["content"], list):
                 m["content"] = [p if p["type"] != "image_url" else {"type": "text", "text": "（之前的画面已省略）"} for p in m["content"]]
-        image = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpg).decode()}}
+        parts = [{"type": "text", "text": caption}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpg).decode()}}]
         if messages[-1]["role"] == "user" and isinstance(messages[-1]["content"], str):  # the utterance itself: the view the user spoke over
-            messages[-1]["content"] = [{"type": "text", "text": messages[-1]["content"]}, image]
+            messages[-1]["content"] = [{"type": "text", "text": messages[-1]["content"]}, *parts]
         else:
-            messages.append({"role": "user", "content": [{"type": "text", "text": "（动作后重新看了一眼，这是最新的俯拍画面）"}, image]})
-        self.runlog.event("agent_image", bytes=len(jpg), frame_seq=w.frame_seq, ids=[t.id for t in objs])
+            messages.append({"role": "user", "content": parts})
+        self.runlog.event("agent_image", bytes=len(jpg), caption=caption, **event)
 
     def _upright(self, rgb: np.ndarray, dets: list[Detection]) -> tuple[np.ndarray, list[Detection]]:
         """A view turned round (the wrist scan pose has the camera in front of the gripper) turned back to how the user
