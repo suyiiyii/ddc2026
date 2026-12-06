@@ -327,3 +327,30 @@ def test_a_press_never_released_ends_without_acting(monkeypatch):
     time.sleep(0.3)
     r = req(base + "/api/ptt/stop", {})
     assert r["ok"], r
+
+
+def test_a_failed_start_says_why_and_leaves_nothing_behind(monkeypatch):
+    from ddc import voice
+
+    fake_voice(monkeypatch, "你好")
+    monkeypatch.setattr(voice, "record_command", lambda: ["/nonexistent/arecord"])
+    console, base = serve()
+    threads = threading.active_count()
+    try:
+        req(base + "/api/ptt/start", {})
+        assert False, "expected 409"
+    except urllib.error.HTTPError as e:
+        assert e.code == 409 and "录音启动失败" in json.load(e)["error"]
+    assert console.ptt is None and console.mic._taps == [] and console.mic._p is None
+    assert threading.active_count() <= threads  # no ASR thread or socket left
+
+
+def test_no_press_while_speaking(monkeypatch):
+    fake_voice(monkeypatch, "你好")
+    console, base = serve()
+    console.speaking = True
+    try:
+        req(base + "/api/ptt/start", {})
+        assert False, "expected 409"
+    except urllib.error.HTTPError as e:
+        assert "正在播报" in json.load(e)["error"]

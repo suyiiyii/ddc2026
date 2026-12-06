@@ -262,9 +262,9 @@ class Mic:
 
     def tap(self, fn) -> None:
         with self._lock:  # pre-roll under the lock, so the pump's next chunk comes after it
-            self._taps.append(fn)
             if self._p is None:
-                self._spawn()  # clears the pre-roll: audio from an earlier run is not "just now"
+                self._spawn()  # raises before ``fn`` is added; clears the pre-roll: an earlier run is not "just now"
+            self._taps.append(fn)
             for chunk in self._recent:
                 fn(chunk)
 
@@ -314,9 +314,9 @@ class PushToTalk:
         self._texts: list[str] = []
         self._bytes = 0
         self._error: Exception | None = None
+        mic.tap(self._feed)  # first: a recorder that will not start leaves no ASR thread or socket behind
         self._th = threading.Thread(target=self._run, daemon=True)
         self._th.start()
-        mic.tap(self._feed)
 
     def _run(self) -> None:
         try:

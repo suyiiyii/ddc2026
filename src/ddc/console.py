@@ -232,7 +232,13 @@ class Console:
         with self._ptt_lock:
             if self.ptt is not None:
                 return "已经在听了"
-            self.ptt = ptt = voice.PushToTalk(self.mic, self._heard)
+            if self.speaking:
+                return "正在播报，播完再说"  # the mic hears silence while we speak
+            try:
+                self.ptt = ptt = voice.PushToTalk(self.mic, self._heard)
+            except Exception as e:  # noqa: BLE001 - recorder missing or refused: say so, keep serving
+                log.exception("push-to-talk start failed")
+                return f"录音启动失败：{e}"
         timer = threading.Timer(MAX_PTT_S, self._expire, args=(ptt,))
         timer.daemon = True
         timer.start()
