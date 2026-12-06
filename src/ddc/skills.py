@@ -359,11 +359,17 @@ class Skills:
     def stop(self) -> None:
         self.arm.stop()
 
+    resume_reason = ""  # Chinese why the last resume() failed, for the console
+
     def resume(self) -> bool:
+        self.resume_reason = ""
         try:
             self.arm.resume()
-        except ArmError:  # e.g. the real arm did not re-enable: stays halted
+        except ArmError as e:  # e.g. the real arm did not re-enable: stays halted
+            self.resume_reason = e.cn or f"恢复失败：{e}"
             return False
+        if self.arm.halted:
+            self.resume_reason = "机械臂仍处于急停状态"
         return not self.arm.halted
 
     def state(self) -> dict:

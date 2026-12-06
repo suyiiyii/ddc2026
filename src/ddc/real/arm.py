@@ -16,7 +16,9 @@ from ..geometry import pose6_to_matrix
 
 
 class ArmError(RuntimeError):
-    pass
+    def __init__(self, msg: str = "", cn: str = ""):
+        super().__init__(msg)
+        self.cn = cn  # the same reason in Chinese, for the console page (optional)
 
 
 def can_config(channel: str, interface: str) -> dict:

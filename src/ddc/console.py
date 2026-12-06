@@ -273,14 +273,18 @@ class Console:
         self.emit("user", text=text)
         return True
 
-    def resume(self) -> bool:
+    def resume(self) -> dict:
+        """{"ok", "reason"}: reason (Chinese) says why a failed resume failed; also in the event and run.log."""
         if self.agent is None:
-            return False
-        if self.agent.m.resume():
+            reason = "控制台还在初始化，几秒后再点"
+        elif self.agent.m.resume():
             self.emit("resume")
-            return True
-        self.emit("resume_failed")
-        return False
+            return {"ok": True}
+        else:
+            reason = getattr(self.agent.m, "resume_reason", "") or "恢复失败，机械臂仍在急停"
+        log.warning("resume failed: %s", reason)
+        self.emit("resume_failed", reason=reason)
+        return {"ok": False, "reason": reason}
 
     def _heard(self, text: str) -> None:
         """Running transcript of the press: a stop word while the arm works halts it at once."""
@@ -505,7 +509,7 @@ def make_handler(console: Console, token: str | None, backend: str = "sim"):
                 console.estop()
                 return self._json({"ok": True})
             if path == "/api/resume":
-                return self._json({"ok": console.resume()})
+                return self._json(console.resume())
             if path == "/api/ptt/start":
                 err = console.ptt_start()
                 return self._json({"ok": not err, **({"error": err} if err else {})}, 409 if err else 200)
@@ -599,7 +603,7 @@ function show(e){const t=new Date(e.t*1000).toLocaleTimeString();
  else if(e.kind==='reply')line('reply',t+' 机械臂：'+e.text+'（'+e.seconds+' s）');
  else if(e.kind==='summary')line('think',e.text);
  else if(e.kind==='ptt_expired')line('bad',t+' 按住说话超过 30 秒没有松开，已自动结束，没有交给机械臂：'+e.text);
- else if(e.kind==='estop')line('bad',t+' 已急停');else if(e.kind==='resume')line('okc',t+' 已恢复');else if(e.kind==='resume_failed')line('bad',t+' 恢复失败，仍在急停');
+ else if(e.kind==='estop')line('bad',t+' 已急停');else if(e.kind==='resume')line('okc',t+' 已恢复');else if(e.kind==='resume_failed')line('bad',t+' 恢复失败：'+(e.reason||'仍在急停'));
  else if(e.kind==='ready_pose')line('okc',t+' 已回到 READY');else if(e.kind==='ready_pose_failed')line('bad',t+' 没回到 READY：机械臂 '+e.arm_status);}
 async function poll(){try{const ev=await (await fetch(q('/api/events?after='+after),{headers:H})).json();
  if(Array.isArray(ev))for(const e of ev){show(e);after=e.seq}

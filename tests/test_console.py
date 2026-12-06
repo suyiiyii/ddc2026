@@ -106,8 +106,10 @@ def test_failed_resume_is_reported():
     console, base = serve()
     req(base + "/api/estop", {})
     console.agent.skills.arm.stuck = True
-    assert req(base + "/api/resume", {}) == {"ok": False}
-    assert [e["kind"] for e in req(base + "/api/events?after=-1")][-2:] == ["estop", "resume_failed"]
+    r = req(base + "/api/resume", {})
+    assert r["ok"] is False and r["reason"]
+    ev = req(base + "/api/events?after=-1")
+    assert [e["kind"] for e in ev][-2:] == ["estop", "resume_failed"] and ev[-1]["reason"] == r["reason"]
     assert req(base + "/api/state")["halted"] is True
 
 
@@ -614,3 +616,18 @@ def test_script_lines_and_the_demo_script_parse():
     assert script.parse("# 注释\n0 A：明天焊板子\n\n2.5 B: 小B，帮个忙  # 叫它\n3 没人说是谁") == [
         (0.0, "A", "明天焊板子"), (2.5, "B", "小B，帮个忙"), (3.0, "", "没人说是谁")]
     assert sum(1 for *_, text in script.parse(Path("docs/demo-script-solder.txt").read_text(encoding="utf-8")) if text.startswith("小B")) == 2
+
+
+def test_resume_says_why_while_initialising():
+    console = Console(FakeAgent, tts=False)  # worker not started: no agent yet
+    r = console.resume()
+    assert r["ok"] is False and "初始化" in r["reason"]
+    assert console.events[-1]["kind"] == "resume_failed" and console.events[-1]["reason"] == r["reason"]
+
+
+def test_resume_carries_the_manipulators_reason():
+    console, base = serve()
+    console.agent.m.resume_reason = "机械臂在示教模式（ctrl_mode=2），请在臂上按示教键退出后再点恢复"
+    console.agent.skills.arm.stuck = True
+    r = req(base + "/api/resume", {})
+    assert r == {"ok": False, "reason": console.agent.m.resume_reason}

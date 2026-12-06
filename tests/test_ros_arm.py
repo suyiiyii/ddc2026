@@ -585,3 +585,22 @@ def test_fingertip_floor_uses_the_extended_tip(monkeypatch):
     assert arm._why_outside(q, arm._opening()) is None
     monkeypatch.setattr(robot, "FINGERTIP_Z", robot.FINGERTIP_Z + 0.05)  # same joints, tips 5 cm longer: 2 cm into the table
     assert "fingertip" in arm._why_outside(q, arm._opening())
+
+
+def test_resume_reason_in_chinese_for_teach_mode_and_generic_failure():
+    from ddc.skills import Skills
+    state = FakeState()
+    state.ctrl_mode = "2"
+    ros = FakeRos(state)
+    ros.on_publish = lambda n: setattr(state, "ctrl_mode", "2")  # the arm ignores the hold: still in teach mode
+    arm, _, _ = make(state, ros, take_over=False)
+    m = Skills.__new__(Skills)
+    m.arm = arm
+    arm.take_over = lambda timeout=0.1, f=arm.take_over: f(timeout)
+    assert m.resume() is False
+    assert "示教模式（ctrl_mode=2）" in m.resume_reason
+    state.ctrl_mode, state.arm_status = "1", "COLLISION_OCCURRED"
+    assert m.resume() is False and "arm_status=COLLISION" in m.resume_reason
+    state.arm_status, state.fresh = "NORMAL", True
+    arm._service = lambda *a, **k: (_ for _ in ()).throw(rb.ArmError("x"))
+    assert m.resume() is False and "x" in m.resume_reason

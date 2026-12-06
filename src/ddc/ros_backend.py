@@ -528,7 +528,7 @@ class RosArm(ReadOnlyArm):
     def _service(self, srv_type, name: str, request, timeout: float = 3.0):
         res = self._ros.call(srv_type, name, request, timeout)
         if hasattr(res, "success") and not res.success:
-            raise ArmError(f"{name}: {res.message}")
+            raise ArmError(f"{name}: {res.message}", f"驱动拒绝了 {name}：{res.message}（控制闸门或使能被拒）")
         return res
 
     def _graph_owners(self) -> list[str]:
@@ -543,15 +543,16 @@ class RosArm(ReadOnlyArm):
         false), open the control gate, send the measured joints 5 times (su-palm hold.py: leaving teach mode
         otherwise jumps to the last CAN target) and wait for ctrl_mode 1. Raises ``ArmError`` with the reason."""
         if self._child is not None:
-            raise ArmBusy("arm lent to another program (lend)")
+            raise ArmBusy("arm lent to another program (lend)", "机械臂借给队友的脚本在用，等它结束后再点恢复")
         if busy := self._graph_owners():
-            raise ArmBusy("arm in use: " + "; ".join(busy))
+            raise ArmBusy("arm in use: " + "; ".join(busy), "机械臂正被别的程序控制：" + "; ".join(busy))
         if time.monotonic() - self.state.joints_at > self.stale:
-            raise ArmError("no /feedback/joint_states")
+            raise ArmError("no /feedback/joint_states", "收不到机械臂反馈（/feedback/joint_states），检查驱动和 CAN 线")
         if (st := self.state.status()["arm_status"]) != "NORMAL":
-            raise ArmError(f"arm_status {st}")
+            raise ArmError(f"arm_status {st}", f"机械臂报故障（arm_status={st}），先排除故障再点恢复")
         if (v := self.state.values()).get("teach_status") == "1":
-            raise ArmError("someone is dragging the arm (teach_status 1): finish teaching first")
+            raise ArmError("someone is dragging the arm (teach_status 1): finish teaching first",
+                           "有人正在拖动机械臂（teach_status=1），松手并退出示教后再点恢复")
         self._service(self._SetBool, "/enable_agx_arm", self._SetBool.Request(data=True), timeout=8.0)
         self._service(self._SetBool, "/control_enable", self._SetBool.Request(data=True))
         self._gate = True
@@ -564,7 +565,9 @@ class RosArm(ReadOnlyArm):
         while (v := self.state.values()).get("ctrl_mode") != "1":
             if time.monotonic() > deadline:
                 self.halted = was_halted
-                raise ArmError(f"ctrl_mode stays {v.get('ctrl_mode')} (teach_status {v.get('teach_status')}) after the hold")
+                raise ArmError(f"ctrl_mode stays {v.get('ctrl_mode')} (teach_status {v.get('teach_status')}) after the hold",
+                               "机械臂在示教模式（ctrl_mode=2），请在臂上按示教键退出后再点恢复" if v.get("ctrl_mode") == "2"
+                               else f"机械臂没进入 CAN 控制（ctrl_mode={v.get('ctrl_mode')}），检查臂上模式后再点恢复")
             time.sleep(0.02)
         self._taken, self._refused, self.detail = True, None, ""
 
