@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>手眼标定 · Gemini 305</title>
+<style>
+:root{font-family:Inter,-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:#eef1ed;background:#141715;color-scheme:dark;--muted:#a3aea4;--line:#363e37;--lime:#bbf28b}
+*{box-sizing:border-box}body{margin:0}main{max-width:1460px;margin:auto;padding:0 clamp(18px,4.5vw,70px) 40px}
+header{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);min-height:77px;gap:12px}
+.brand,.device,.status{display:inline-flex;align-items:center;gap:10px}.brand{font-weight:650;letter-spacing:.055em;font-size:14px}.device,.mono,.count,.time,pre{font-family:"SFMono-Regular","IBM Plex Mono",Menlo,monospace;font-variant-numeric:tabular-nums}.device{color:var(--muted);font-size:12px}
+h1{font-size:clamp(30px,3.3vw,52px);line-height:1.18;margin:30px 0 24px;font-weight:650;letter-spacing:-.04em}h2{font-size:17px;margin:0;font-weight:600}p{line-height:1.6}
+.layout{display:grid;grid-template-columns:minmax(0,2.3fr) minmax(275px,1fr);gap:20px;align-items:start}.panel{background:#1b201c;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.panelhead,.foot,.row{display:flex;align-items:center;justify-content:space-between;gap:12px}.panelhead{padding:16px 19px}.status{font-size:12px;color:var(--muted);gap:7px}
+.dot{width:7px;height:7px;border-radius:50%;background:#c3a063}.dot.live{background:var(--lime);box-shadow:0 0 0 3px #bbf28b18}
+.screen{aspect-ratio:848/530;background:#0b0e0c;position:relative}.screen img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}.empty{display:grid;place-items:center;position:absolute;inset:0;font-size:14px;color:var(--muted)}[hidden]{display:none!important}
+.foot{padding:13px 18px;color:var(--muted);font-size:12px;flex-wrap:wrap}.side{padding:21px}.count{font-size:53px;line-height:1.1;letter-spacing:-.065em;margin:18px 0 8px}.count small{font:14px -apple-system,"PingFang SC",sans-serif;letter-spacing:0;color:var(--muted)}
+progress{display:block;width:100%;height:4px;border:0;appearance:none;border-radius:3px;overflow:hidden;background:#323a33}progress::-webkit-progress-bar{background:#323a33}progress::-webkit-progress-value{background:var(--lime)}progress::-moz-progress-bar{background:var(--lime)}
+.hint{font-size:13px;color:var(--muted);margin:12px 0 20px}.controls{display:grid;gap:9px}button{font-family:inherit;font-size:15px;font-weight:600;cursor:pointer;border-radius:7px;min-height:44px;border:1px solid #5b695e;background:#292f2a;color:#f2f4f0}button.primary{color:#11210f;background:var(--lime);border-color:var(--lime)}button:not(:disabled):hover{filter:brightness(1.08)}button:disabled{opacity:.46;cursor:default}button:focus-visible,a:focus-visible{outline:2px solid var(--lime);outline-offset:3px}
+.notice{font-size:13px;line-height:1.55;margin:14px 0 0}.notice:empty{display:none}.error{color:#ffbf9f}
+.details{margin-top:20px;padding-top:15px;border-top:1px solid var(--line);font-size:12px}.row{margin:8px 0;color:var(--muted)}.row span:last-child{color:#dce4dc}.result{margin-top:16px;padding:18px}.result p{font-size:13px;color:var(--muted);margin:10px 0}.result a{font-size:13px;color:var(--lime)}pre{font-size:12px;line-height:1.6;color:#e0e7df;margin:10px 0 0;overflow:auto}
+@media(max-width:820px){.layout{grid-template-columns:1fr}.side{padding:18px}.controls{grid-template-columns:1fr 1fr}h1{margin:22px 0 16px}header{min-height:58px}.panelhead{padding:12px 15px}}
+</style>
+<main>
+<header><div class="brand"><svg aria-hidden="true" width="26" height="26" viewBox="0 0 26 26" fill="none" stroke="#bbf28b" stroke-width="1.6"><path d="M10 3H3v7m13-7h7v7M3 16v7h7m13-7v7h-7"/><circle cx="13" cy="13" r="4"/></svg>PiPER-X</div><div class="device">S100P / Gemini 305</div></header>
+<h1>手眼标定</h1>
+<div class="layout">
+<section class="panel"><div class="panelhead"><h2>实时画面</h2><div class="status"><span id="dot" class="dot"></span><span id="live">正在连接</span></div></div>
+<div class="screen"><img id="photo" alt="Gemini 305 的实时彩色画面" hidden><div class="empty" id="empty">正在连接相机…</div></div>
+<div class="foot"><span id="geometry">彩色相机</span><span class="time" id="clock"></span></div></section>
+<div><section class="panel side"><h2>采集样本</h2><div class="count"><span id="count">0</span> <small>组已记录</small></div><progress id="bar" aria-label="标定样本数" max="12" value="0"></progress>
+<p class="hint" id="hint">至少记录 12 个稳定姿态，让标定板保持固定。</p>
+<div class="controls"><button id="record" class="primary" disabled>记录</button><button id="solve" disabled>计算外参</button></div>
+<p class="notice" id="notice" role="status" aria-live="polite"></p>
+<div class="details"><div class="row"><span>位姿配对</span><span id="pair">等待反馈</span></div><div class="row"><span>标定板</span><span class="mono">ChArUco · 12 × 9</span></div><div class="row"><span>方格 / 标记</span><span class="mono">15 / 11.25 mm</span></div><div class="row" id="lastRow" hidden><span>上次记录</span><span class="mono" id="last"></span></div></div>
+</section><section class="panel result" id="result" hidden><div class="row"><h2>相机到法兰外参</h2><a href="/extrinsics.json" download>下载 JSON</a></div><p id="residual"></p><pre id="matrix"></pre></section></div></div>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+let stamp='', paired=false, count=0, minimum=12, busy=false, objectUrl='', stateKnown=false;
+const fmtTime=date=>date.toLocaleTimeString('zh-CN',{hour12:false,hour:'2-digit',minute:'2-digit',second:'2-digit'});
+function buttons(){
+  el('record').disabled=busy || !paired || !stamp;
+  el('solve').disabled=busy || !stateKnown || count<minimum;
+}
+function displayStatus(text,ready){
+  el('live').textContent=text; el('dot').classList.toggle('live',ready);
+}
+function notice(text,error=false){
+  el('notice').textContent=text; el('notice').classList.toggle('error',error);
+}
+async function state(){
+  const response=await fetch('/api/state',{cache:'no-store',signal:AbortSignal.timeout(3500)});
+  if(!response.ok) throw Error('未能读取样本状态');
+  const data=await response.json();
+  stateKnown=true; count=data.count; minimum=data.minimum;
+  el('count').textContent=count; el('bar').max=minimum; el('bar').value=count;
+  el('hint').textContent=count<minimum?'还需 '+(minimum-count)+' 个不同姿态。保持标定板固定，每次停稳后记录。':'已达到最低样本数。请确认样本覆盖多个旋转方向。';
+  el('lastRow').hidden=!data.last;
+  if(data.last) el('last').textContent=fmtTime(new Date(data.last));
+  const r=data.result; el('result').hidden=!r;
+  if(r){
+    const stale=r.sample_count!==count?' · 新样本尚未参与计算':'';
+    el('residual').textContent=r.sample_count+' 组样本'+stale+'。标定板位姿均方根偏差 '+r.residual_mm.toFixed(2)+' mm / '+r.residual_deg.toFixed(2)+'°。矩阵平移单位为米。';
+    el('matrix').textContent=r.T_flange_camera.map(row=>row.map(v=>v.toFixed(5).padStart(9)).join(' ')).join('\n');
+  }
+  buttons();
+}
+async function frames(){
+  try{
+    const response=await fetch('/api/frame',{cache:'no-store',signal:AbortSignal.timeout(3000)});
+    if(!response.ok) throw Error(response.status===409?'等待相机画面':'连接中断');
+    const blob=await response.blob(), next=URL.createObjectURL(blob), decoded=new Image();
+    decoded.src=next;
+    try{await decoded.decode()}catch(e){URL.revokeObjectURL(next);throw e}
+    const previous=objectUrl; objectUrl=next; el('photo').src=next;
+    if(previous) URL.revokeObjectURL(previous);
+    el('photo').hidden=false; el('empty').hidden=true;
+    stamp=response.headers.get('X-Stamp'); paired=response.headers.get('X-Paired')==='1';
+    el('geometry').textContent='RGB  /  '+decoded.naturalWidth+' × '+decoded.naturalHeight;
+    el('clock').textContent=fmtTime(new Date(Number(BigInt(stamp)/1000000n)));
+    el('pair').textContent=paired?'已匹配':'等待标定板或法兰';
+    displayStatus('实时',true);
+  }catch(e){
+    stamp=''; paired=false; displayStatus('等待相机',false); el('pair').textContent='等待反馈';
+    el('photo').hidden=true; el('empty').hidden=false; el('empty').textContent='正在等待相机画面…';
+  }finally{buttons();setTimeout(frames,100)}
+}
+async function action(path){
+  if(busy) return;
+  const headers={'X-Wrist-Action':'1','X-Stamp':stamp};
+  busy=true;buttons();notice(path==='record'?'正在保存…':'正在计算…');
+  try{
+    const response=await fetch('/api/'+path,{method:'POST',headers,signal:AbortSignal.timeout(12000)});
+    const data=await response.json(); notice(data.message,!response.ok);
+    await state();
+  }catch(e){notice('连接中断，请确认 SSH 隧道，并检查样本数。',true)}
+  finally{busy=false;buttons()}
+}
+el('record').onclick=()=>action('record');el('solve').onclick=()=>action('solve');
+async function refresh(){try{await state()}catch(e){stateKnown=false;buttons()}setTimeout(refresh,2500)}
+frames();refresh();
+</script>
+</html>

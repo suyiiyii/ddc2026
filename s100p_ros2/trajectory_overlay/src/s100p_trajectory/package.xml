@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>s100p_trajectory</name>
+  <version>0.1.0</version>
+  <description>PiPER-X encoder and command interface for the ROS 2 trajectory controller.</description>
+  <maintainer email="maintainer@example.invalid">S100P workspace</maintainer>
+  <license>Unspecified</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>hardware_interface</depend>
+  <depend>pluginlib</depend>
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>diagnostic_msgs</depend>
+  <exec_depend>controller_manager</exec_depend>
+  <exec_depend>joint_trajectory_controller</exec_depend>
+  <exec_depend>agx_arm_moveit</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>xacro</exec_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

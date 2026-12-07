@@ -1,0 +1,6 @@
+<library path="s100p_joints">
+  <class name="s100p_trajectory/EncoderJoints" type="s100p_trajectory::EncoderJoints"
+         base_class_type="hardware_interface::SystemInterface">
+    <description>Six joint positions and velocities from the S100P driver.</description>
+  </class>
+</library>
