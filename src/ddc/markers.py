@@ -19,6 +19,12 @@ tilt. Which markers place it:
 3. no depth (an RGB-only frame): a PnP on the centres of four or more known markers;
 4. fewer than two: no pose this frame; ``MarkerRegistration`` then tries the tapes if they are measured, else keeps
    its last pose (``TapeRegistration``: median of the last good frames, 「335 挪了」 on a jump).
+
+The printed side (主人 12-07 16:4x: 「36mm 左右，可能有 0.5mm 的误差」; the wrist depth reads 33.5-34.8, unexplained)
+never enters placing the 335: only the markers' centres (and, with depth, the table plane) are used. It enters only a
+single marker's own pose (``marker_pose`` / ``locate`` / ``calibrate markers``): its distance from the camera scales
+with the side, so a side 1 mm off (2.8 %) puts a marker 0.45 m away ~12 mm off along the line of sight; with depth,
+``marker_pose`` moves the centre onto the depth plane, which takes that out.
 """
 
 from __future__ import annotations
