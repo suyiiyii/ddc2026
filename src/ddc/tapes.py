@@ -262,8 +262,11 @@ class TapeRegistration:
         self.moves = 0
         self._lock = threading.Lock()
 
+    def _estimate(self, frame: RGBDFrame):  # markers.MarkerRegistration: the ArUco markers first
+        return estimate(frame, self.tapes, prior=self.T)
+
     def update(self, frame: RGBDFrame) -> bool:
-        T, q = estimate(frame, self.tapes, prior=self.T)
+        T, q = self._estimate(frame)
         with self._lock:
             if q.get("dropped") and not self.quality.get("dropped"):
                 log.warning("桌面胶带被挪了：%s 离底座胶带算出的位置超过 %.0f mm，先不用它", q["dropped"], TABLE_TOL_M * 1000)

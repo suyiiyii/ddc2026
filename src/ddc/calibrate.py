@@ -7,6 +7,12 @@
     python -m ddc.calibrate tapes --backend ros --i-am-at-estop       # the same, the arm takes the wrist camera there
     python -m ddc.calibrate tapes --set "x,y,z;x,y,z[;x,y,z...]"     # or typed in (base frame, m): base_left, base_right, table_1 ...
     python -m ddc.calibrate tapes --add-table-from-overhead           # then the tapes on the table, placed by the 335 (read-only)
+    python -m ddc.calibrate markers --side-mm 40                      # S100P: the ArUco markers, read-only (teach mode)
+
+``markers``: the printed ArUco markers that place the 335 instead of the tapes (``ddc.markers``): each one's corners
+measured in the base frame by the calibrated wrist camera, saved as ``overhead_markers`` (merged by id) with
+``aruco_side_m``. ``--side-mm`` is the black square's side as printed (calipers; later runs reuse the saved one).
+Read-only like ``tapes``: drag the arm in teach mode until the wrist camera sees marker(s), hold still, Enter.
 
 ``tapes``: the 335 has no fixed mount (主人 12-06), so its pose is solved live from red tape squares: two on the arm's
 base plate and any stuck on the table (``ddc.tapes``); this measures them once in the base frame with the calibrated
@@ -274,9 +280,50 @@ def _tapes(args) -> int:
     return 0
 
 
+def _markers(args) -> int:
+    from .markers import ANCHOR_IDS, measure
+    from .ros_backend import fk
+
+    path = Path(args.out)
+    old = calib.load(path) if path.exists() else {}
+    side = args.side_mm / 1000 if args.side_mm else float(old["aruco_side_m"]) if "aruco_side_m" in old else None
+    if side is None:
+        print("need --side-mm: the printed black square's side (calipers)")
+        return 1
+    rig = open_rig("ros-readonly")
+    pairs = []
+    try:
+        T_fw = calib.load()["T_flange_wrist"]
+        cam = rig.cameras["wrist"]
+        i = 0
+        while (i := i + 1) == 1 or input("another look? Enter = yes, q + Enter = done ").strip().lower() != "q":
+            input(f"[{i}] drag the arm (teach mode) so the wrist camera sees marker(s) from ~20-30 cm, hold still, Enter ")
+            pairs += [(cam.read(), fk(rig.arm.joint_angles()) @ T_fw) for _ in range(args.n)]
+    except Exception as e:
+        print(f"{type(e).__name__}: {e}")
+        return 1
+    finally:
+        rig.close()
+    found, spread, implied = measure(pairs, side)
+    for m, c in sorted(found.items()):
+        print(f"id {m}: centre {np.round(c.mean(0), 4).tolist()} spread {spread[m]:.1f} mm{'  (> 3 mm: look again)' if spread[m] > 3 else ''}")
+    if implied is not None:
+        print(f"depth camera says the side is ~{implied * 1000:.1f} mm (typed {side * 1000:.1f}){'  CHECK --side-mm' if abs(implied - side) > 0.05 * side else ''}")
+    if not found:
+        print("no marker seen in enough frames")
+        return 1
+    rows = {int(r[0]): r for r in old.get("overhead_markers", np.zeros((0, 13))).reshape(-1, 13)}
+    rows.update({m: np.r_[m, c.ravel()] for m, c in found.items()})
+    if len([m for m in rows if m in ANCHOR_IDS]) < 2:
+        print(f"only {[m for m in rows if m in ANCHOR_IDS]} of the anchors {ANCHOR_IDS} measured: the 335 needs two in view")
+    calib.save(args.out, overhead_markers=np.array([rows[m] for m in sorted(rows)]), aruco_side_m=side)
+    print(f"saved overhead_markers ids {sorted(rows)} -> {args.out}")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("camera", choices=["overhead", "wrist", "board", "tapes"],
+    ap.add_argument("camera", choices=["overhead", "wrist", "board", "tapes", "markers"],
                     help="board: write the printable A4 PNG to --out; tapes: measure the base-plate tapes the 335 is placed by")
     ap.add_argument("--backend", choices=["sim", "real", "ros"], default="sim")
     ap.add_argument("--i-am-at-estop", action="store_true", help="--backend ros: someone stands at the e-stop")
@@ -290,7 +337,11 @@ def main(argv=None) -> int:
     ap.add_argument("--add-table-from-overhead", action="store_true",
                     help="tapes: place the tapes stuck on the table with the 335, registered by the measured base tapes (read-only)")
     ap.add_argument("--look", default=LOOKS, help='tapes --backend ros: TCP points "x,y,z[,yaw];..." to look from')
+    ap.add_argument("--side-mm", type=float, help="markers: the printed black square's side (mm)")
     args = ap.parse_args(argv)
+    if args.camera == "markers":
+        args.n = min(args.n, 10)
+        return _markers(args)
     if args.camera == "tapes":
         if args.backend not in ("sim", "ros"):
             ap.error("tapes: read-only by default, or --backend ros --i-am-at-estop to let the arm move")

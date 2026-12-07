@@ -2,8 +2,8 @@
 
 ``ros-readonly`` reads the cameras and arm state from the teammate's ROS 2 topics on the S100P and never
 moves the arm (``ros_backend.ReadOnlyArm``). Cameras: the wrist one (``/wrist``; ``T_base_wrist``: the live
-flange pose x calibrated ``T_flange_wrist`` on every look) and, once calib/handeye.json has ``overhead_tapes`` (its
-pose solved live from two tapes on the base plate, ``tapes.py``) or a fixed ``T_base_overhead``, the overhead 335
+flange pose x calibrated ``T_flange_wrist`` on every look) and, once calib/handeye.json has ``overhead_markers`` or ``overhead_tapes`` (its
+pose solved live from ArUco markers, ``markers.py``, or two tapes on the base plate, ``tapes.py``) or a fixed ``T_base_overhead``, the overhead 335
 (``/top``), which is then the agent's global view; without it the wrist camera stands in
 (``assistant.build_agent``: from the taught scan pose when the arm may move). ``ros`` is the same rig with
 an arm that moves (``ros_backend.RosArm``, through the agx_arm_ros driver); it needs
@@ -213,22 +213,24 @@ def open_rig(backend: str, board: str | None = None, drawers: bool = False, scen
                       grip_force=(0.5, float(env("DDC_ROS_GRIP_FORCE_MAX", "1.5"))))
                if backend == "ros" else ReadOnlyArm(RosArmState()))
         rig = Rig(backend, arm, {}, None, [arm.close])  # extrinsics: Rig.T_base_wrist / Rig.T_base_overhead
-        # The overhead 335 (/top) only once it can be placed: live from the base-plate tapes (overhead_tapes, the 335
-        # has no fixed mount: tapes.py), else a one-off T_base_overhead.
+        # The overhead 335 (/top) only once it can be placed: live from the ArUco markers (overhead_markers, markers.py)
+        # or the base-plate tapes (overhead_tapes, tapes.py; the 335 has no fixed mount), else a one-off T_base_overhead.
         cams = {"wrist": "/wrist"}
-        if "overhead_tapes" in extrinsics or "T_base_overhead" in extrinsics:
+        from .markers import registration
+
+        if registration(extrinsics) is not None or "T_base_overhead" in extrinsics:
             cams["overhead"] = "/top"
         else:
-            log.warning("%s has neither overhead_tapes nor T_base_overhead: ros rig without the overhead camera "
+            log.warning("%s has no overhead_markers, overhead_tapes or T_base_overhead: ros rig without the overhead camera "
                         "(python -m ddc.calibrate tapes)", calib.DEFAULT_PATH)
         try:
             for name, prefix in cams.items():
                 cam = RosCamera(name, prefix)
                 rig._closers.append(cam.close)
-                if name == "overhead" and "overhead_tapes" in extrinsics:
-                    from .tapes import LiveOverhead, TapeRegistration
+                if name == "overhead" and (reg := registration(extrinsics)) is not None:  # markers, else tapes
+                    from .tapes import LiveOverhead
 
-                    cam = LiveOverhead(cam, TapeRegistration(extrinsics["overhead_tapes"]))
+                    cam = LiveOverhead(cam, reg)
                 rig.cameras[name] = cam
         except Exception:
             rig.close()

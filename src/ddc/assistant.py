@@ -16,8 +16,8 @@ E-stop while the arm moves: say "ÂÅú" (with --voice), or Ctrl+C. Say or type "ÊÅ
 detector looks on demand when the Agent asks.
 --overview (env DDC_OVERVIEW): which camera the world model's global view comes from. overhead = the
 overhead camera with the arm parked out of its view (default whenever the rig has one: sim, real, and ros once
-calib/handeye.json has overhead_tapes or T_base_overhead; with overhead_tapes the 335's pose is solved live from the
-two red tapes on the base plate, and if they cannot be found at start the global view falls back to wrist); wrist = the arm's wrist camera from the taught "scan" pose at the start
+calib/handeye.json has overhead_markers, overhead_tapes or T_base_overhead; with overhead_markers the 335's pose is solved
+live from the ArUco markers (markers.py, the tapes as a fallback), with overhead_tapes from the two red tapes on the base plate, and if they cannot be found at start the global view falls back to wrist); wrist = the arm's wrist camera from the taught "scan" pose at the start
 of every utterance (default on a rig without the overhead camera). DDC_CLOSEUP=on|off (default on): the close-up look before each grasp.
 Every run logs to runs/<time>/ (see ddc.runlog; replay with ``python -m ddc.trace runs/<time>``).
 
