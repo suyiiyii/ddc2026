@@ -19,7 +19,8 @@ from ddc.interfaces import CameraIntrinsics, RGBDFrame
 K = CameraIntrinsics(1280, 720, 691.8, 691.9, 637.5, 359.2)  # the real 335's colour camera_info
 SIDE = 0.036  # black square (m), 主人 12-07
 PLACES = {1: (0.0, 0.10, 0.01, 0.2), 2: (0.0, -0.10, 0.01, -0.1),  # x, y, z, yaw: base plate, 10 mm above the table
-          0: (0.42, 0.10, 0.0005, 0.3), 3: (0.42, -0.11, 0.0005, 0.0), 4: (0.26, -0.01, 0.0005, 1.2)}  # cloth
+          0: (0.42, 0.10, 0.0005, 0.3), 3: (0.42, -0.11, 0.0005, 0.0), 4: (0.26, -0.01, 0.0005, 1.2),  # cloth
+          5: (0.48, 0.25, 0.0005, 0.0), 7: (0.30, 0.25, 0.0005, 0.5)}  # the drawer cabinet's (here flat on the table)
 TRUTH = {i: np.array(p[:3]) for i, p in PLACES.items()}
 RIGID_ROWS = np.array([np.r_[i, TRUTH[i]] for i in (1, 2)])
 
@@ -92,11 +93,29 @@ def learned(T=POSES["bench"], frames=3):
 @pytest.mark.parametrize("name", sorted(POSES))
 def test_base_pair_places_the_335_and_the_cloth_ones_are_learned(name):
     T, q = mk.estimate(render(POSES[name]), mk.table(RIGID_ROWS))
-    assert q["ok"] and q["used"] == [1, 2] and q["rigid"] == 2 and q["seen"] == [0, 1, 2, 3, 4], q
+    assert q["ok"] and q["used"] == [1, 2] and q["rigid"] == 2 and {0, 1, 2, 3, 4} <= set(q["seen"]), q
     assert table_mm(T, POSES[name]) < 4.0 and tp.pose_delta(T, POSES[name])[1] < 0.4, (tp.pose_delta(T, POSES[name]), q)
     reg = learned(POSES[name])
     for i in (0, 3, 4):
         assert np.linalg.norm(reg.known[i] - TRUTH[i]) < 0.005, (i, reg.known[i] - TRUTH[i])
+    assert 5 not in reg.known and 7 not in reg.known  # the cabinet's: located, never learned as anchors
+
+
+def test_cabinet_markers_are_located_never_used():
+    reg = learned()
+    for i in (5, 7):
+        if i in reg.located:
+            assert np.linalg.norm(reg.located[i] - TRUTH[i]) < 0.005, (i, reg.located[i] - TRUTH[i])
+    assert reg.located, "neither cabinet marker in view"
+    T, q = mk.estimate(render(POSES["bench"], without(1)), {**reg.known, 5: TRUTH[5], 7: TRUTH[7]})
+    assert 5 not in q["used"] and 7 not in q["used"], q
+
+
+def test_start_with_id1_under_the_arm_from_the_saved_positions():
+    """ID 1 stands by the column, the arm parked over it (X5 16:4x): the cloth positions saved in handeye.json place it."""
+    reg = mk.MarkerRegistration(np.array([np.r_[i, TRUTH[i]] for i in (0, 1, 2, 3, 4)]))
+    assert reg.update(render(POSES["bench"], without(1))), reg.quality
+    assert reg.quality["rigid"] == 1 and table_mm(reg.T, POSES["bench"]) < 4.0
 
 
 @pytest.mark.parametrize("hidden, rigid", [((1,), 1), ((1, 2), 0)])
@@ -200,7 +219,7 @@ def test_calibrate_markers_from_overhead(monkeypatch, tmp_path):
     calib.save(out, overhead_markers=RIGID_ROWS, aruco_side_m=SIDE)
     assert calibrate.main(["markers", "--from-overhead", "-n", "3", "--out", str(out)]) == 0
     got = mk.table(calib.load(out)["overhead_markers"])
-    assert set(got) == {0, 1, 2, 3, 4} and np.array_equal(got[1], TRUTH[1])
+    assert set(got) == {0, 1, 2, 3, 4} and np.array_equal(got[1], TRUTH[1])  # the cabinet's 5, 7 not saved
     assert max(np.linalg.norm(got[i] - TRUTH[i]) for i in (0, 3, 4)) < 0.005
 
 

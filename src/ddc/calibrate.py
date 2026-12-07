@@ -284,7 +284,7 @@ def _tapes(args) -> int:
 
 
 def _markers(args) -> int:
-    from .markers import RIGID_IDS, learn, measure
+    from .markers import CLOTH_IDS, RIGID_IDS, learn, measure
     from .ros_backend import fk
 
     path = Path(args.out)
@@ -336,7 +336,7 @@ def _markers(args) -> int:
         return 1
     rows.update({m: np.r_[m, p] for m, p in found.items()})
     for m in sorted(rows):
-        print(f"id {m} ({'base plate' if m in RIGID_IDS else 'cloth'}): {np.round(rows[m][1:], 4).tolist()}")
+        print(f"id {m} ({'base plate' if m in RIGID_IDS else 'cloth' if m in CLOTH_IDS else 'cabinet: located only'}): {np.round(rows[m][1:], 4).tolist()}")
     if all(i in rows for i in RIGID_IDS):
         print(f"base markers {RIGID_IDS} spacing {np.linalg.norm(rows[RIGID_IDS[0]][1:] - rows[RIGID_IDS[1]][1:]) * 1000:.1f} mm")
     else:

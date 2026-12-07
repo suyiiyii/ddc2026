@@ -5,7 +5,8 @@ cell around it); 「两个在机械臂底座上，两个在场地中间的桌布
 「腕部相机一次只能看到两个标定点」; 「335 不管放在什么地方，都能快速定位到自己的位置」. So (ops-74's 335 shot 16:24):
 ``RIGID_IDS`` 1, 2 are on the arm's base plate, measured once in the base frame with the wrist camera (``python -m
 ddc.calibrate markers --side-mm 36``, one look sees both); the others (0, 3, 4 on the cloth) are learned by the 335
-itself from every frame that shows 1 and 2, and keep being re-learned, so a bumped cloth is followed.
+itself from every frame that shows 1 and 2, and keep being re-learned, so a bumped cloth is followed (seeded from
+calib/handeye.json, so a start with ID 1 under the arm works). The cabinet's 5 and 7 are only located.
 
 One frame (``estimate``), as the tapes do: the table plane from the 335's depth gives roll, pitch and height; the
 markers' centres (each one's height above that plane from the depth inside it) give x, y and yaw (``tapes.solve``).
@@ -32,7 +33,9 @@ from .geometry import transform_points
 from .interfaces import RGBDFrame
 from .tapes import NEAR_M, TapeRegistration, estimate as tapes_estimate, fit_plane, solve
 
-RIGID_IDS = (1, 2)  # on the arm's base plate; every other id lies on the table cloth (may shift ~1 cm)
+RIGID_IDS = (1, 2)  # on the arm's base plate
+CLOTH_IDS = (0, 3, 4)  # on the table cloth (may shift ~1 cm); learned. Any other id (5, 7 on the drawer cabinet,
+# 主人 12-07 16:4x) never places the 335: only located, ``MarkerRegistration.located``
 REPROJ_PX = 3.0  # RGB-only frames: a centre further off than this after the PnP
 CLOTH_TOL_M = 0.012  # a marker further than this (on the table) from where the others put it has moved
 IDS = range(8)  # the ids printed: a misread outside them is dropped
@@ -166,7 +169,7 @@ def estimate(frame: RGBDFrame, known: dict[int, np.ndarray], prior=None, obs=Non
     plane, cam, seen = obs if obs is not None else observe(frame)
     q: dict = {"ok": False, "via": "markers", "seen": sorted(seen), "dropped": [], "cam": cam}
     if plane is None:  # an RGB-only frame (the 335 over UVC on a laptop): a PnP on four or more known centres
-        ids = sorted(i for i in seen if i in known)
+        ids = sorted(i for i in seen if i in known and i in RIGID_IDS + CLOTH_IDS)
         if len(ids) < 4:
             q["why"] = "定位码处没有深度" if seen else "没看到定位码"
             return None, q
@@ -182,7 +185,7 @@ def estimate(frame: RGBDFrame, known: dict[int, np.ndarray], prior=None, obs=Non
         return np.linalg.inv(_T(rvec, tvec)), q
     n = plane[0]
     rigid = [i for i in RIGID_IDS if i in cam and i in known]
-    use = rigid if len(rigid) == 2 else sorted(i for i in cam if i in known)
+    use = rigid if len(rigid) == 2 else sorted(i for i in cam if i in known and i in RIGID_IDS + CLOTH_IDS)
     if len(use) < 2:
         q["why"] = "认出的定位码不到两个"
         return None, q
@@ -210,13 +213,16 @@ class MarkerRegistration(TapeRegistration):
         super().__init__(np.zeros((2, 3)) if tapes is None else tapes, **kw)
         self.known, self.has_tapes = table(markers_rows), tapes is not None
         self._seen: dict[int, deque] = {}
+        self.located: dict[int, np.ndarray] = {}  # id -> base-frame centre, last seen, of markers that place nothing
 
     def _estimate(self, frame):
         T, q = estimate(frame, self.known)
         cam = q.pop("cam")
+        if T is not None:
+            self.located.update({i: transform_points(T, p[None])[0] for i, p in cam.items() if i not in RIGID_IDS + CLOTH_IDS})
         if T is not None and q["rigid"] == 2:
             for i, p in cam.items():
-                if i not in RIGID_IDS:
+                if i in CLOTH_IDS:
                     self._seen.setdefault(i, deque(maxlen=LEARN_N)).append(transform_points(T, p[None])[0])
                     self.known[i] = np.median(self._seen[i], axis=0)
         if T is None and self.has_tapes:
