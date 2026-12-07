@@ -7,12 +7,15 @@
     python -m ddc.calibrate tapes --backend ros --i-am-at-estop       # the same, the arm takes the wrist camera there
     python -m ddc.calibrate tapes --set "x,y,z;x,y,z[;x,y,z...]"     # or typed in (base frame, m): base_left, base_right, table_1 ...
     python -m ddc.calibrate tapes --add-table-from-overhead           # then the tapes on the table, placed by the 335 (read-only)
-    python -m ddc.calibrate markers --side-mm 40                      # S100P: the ArUco markers, read-only (teach mode)
+    python -m ddc.calibrate markers --side-mm 36                      # S100P: the ArUco markers, read-only (teach mode)
+    python -m ddc.calibrate markers --from-overhead                   # the cloth ones placed by the 335 from base 1, 2
 
-``markers``: the printed ArUco markers that place the 335 instead of the tapes (``ddc.markers``): each one's corners
-measured in the base frame by the calibrated wrist camera, saved as ``overhead_markers`` (merged by id) with
-``aruco_side_m``. ``--side-mm`` is the black square's side as printed (calipers; later runs reuse the saved one).
-Read-only like ``tapes``: drag the arm in teach mode until the wrist camera sees marker(s), hold still, Enter.
+``markers``: the printed ArUco markers that place the 335 instead of the tapes (``ddc.markers``): each one's centre
+measured in the base frame by the calibrated wrist camera, saved as ``overhead_markers`` (id, x, y, z; merged by id)
+with ``aruco_side_m``. The base-plate ones (1, 2) are the ones that matter; the cloth ones are re-learned live by the
+335 anyway, measuring them only seeds that. ``--side-mm`` is the black square's side as printed (later runs reuse
+the saved one). Read-only like ``tapes``: drag the arm in teach mode until the wrist camera sees marker(s), hold
+still, Enter; as many looks as it takes.
 
 ``tapes``: the 335 has no fixed mount (主人 12-06), so its pose is solved live from red tape squares: two on the arm's
 base plate and any stuck on the table (``ddc.tapes``); this measures them once in the base frame with the calibrated
@@ -281,42 +284,64 @@ def _tapes(args) -> int:
 
 
 def _markers(args) -> int:
-    from .markers import ANCHOR_IDS, measure
+    from .markers import RIGID_IDS, learn, measure
     from .ros_backend import fk
 
     path = Path(args.out)
     old = calib.load(path) if path.exists() else {}
-    side = args.side_mm / 1000 if args.side_mm else float(old["aruco_side_m"]) if "aruco_side_m" in old else None
-    if side is None:
-        print("need --side-mm: the printed black square's side (calipers)")
-        return 1
-    rig = open_rig("ros-readonly")
-    pairs = []
-    try:
-        T_fw = calib.load()["T_flange_wrist"]
-        cam = rig.cameras["wrist"]
-        i = 0
-        while (i := i + 1) == 1 or input("another look? Enter = yes, q + Enter = done ").strip().lower() != "q":
-            input(f"[{i}] drag the arm (teach mode) so the wrist camera sees marker(s) from ~20-30 cm, hold still, Enter ")
-            pairs += [(cam.read(), fk(rig.arm.joint_angles()) @ T_fw) for _ in range(args.n)]
-    except Exception as e:
-        print(f"{type(e).__name__}: {e}")
-        return 1
-    finally:
-        rig.close()
-    found, spread, implied = measure(pairs, side)
-    for m, c in sorted(found.items()):
-        print(f"id {m}: centre {np.round(c.mean(0), 4).tolist()} spread {spread[m]:.1f} mm{'  (> 3 mm: look again)' if spread[m] > 3 else ''}")
-    if implied is not None:
-        print(f"depth camera says the side is ~{implied * 1000:.1f} mm (typed {side * 1000:.1f}){'  CHECK --side-mm' if abs(implied - side) > 0.05 * side else ''}")
+    rows = {int(r[0]): r for r in old.get("overhead_markers", np.zeros((0, 4))).reshape(-1, 4)}
+    if args.from_overhead:
+        if not all(i in rows for i in RIGID_IDS):
+            print(f"{path}: measure the base-plate markers {RIGID_IDS} first (python -m ddc.calibrate markers --side-mm ...)")
+            return 1
+        rig = open_rig("ros-readonly")
+        try:
+            cam = rig.cameras["overhead"]
+            cam = getattr(cam, "camera", cam)  # the raw 335 under LiveOverhead
+            print(f"keep the arm off markers {RIGID_IDS}; {args.n} frames from the 335 ...")
+            learned = learn([cam.read() for _ in range(args.n)], np.array(list(rows.values())))
+        except Exception as e:
+            print(f"{type(e).__name__}: {e}")
+            return 1
+        finally:
+            rig.close()
+        found = {int(r[0]): r[1:] for r in learned if int(r[0]) not in RIGID_IDS}
+    else:
+        side = args.side_mm / 1000 if args.side_mm else float(old["aruco_side_m"]) if "aruco_side_m" in old else None
+        if side is None:
+            print("need --side-mm: the printed black square's side (calipers)")
+            return 1
+        rig = open_rig("ros-readonly")
+        pairs = []
+        try:
+            T_fw = calib.load()["T_flange_wrist"]
+            cam = rig.cameras["wrist"]
+            i = 0
+            while (i := i + 1) == 1 or input("another look? Enter = yes, q + Enter = done ").strip().lower() != "q":
+                input(f"[{i}] drag the arm (teach mode) so the wrist camera sees marker(s) from ~20-30 cm, hold still, Enter ")
+                pairs += [(cam.read(), fk(rig.arm.joint_angles()) @ T_fw) for _ in range(args.n)]
+        except Exception as e:
+            print(f"{type(e).__name__}: {e}")
+            return 1
+        finally:
+            rig.close()
+        found, spread, implied = measure(pairs, side)
+        for m in sorted(found):
+            print(f"id {m}: spread {spread[m]:.1f} mm{'  (> 3 mm: look again)' if spread[m] > 3 else ''}")
+        if implied is not None:
+            print(f"depth camera says the side is ~{implied * 1000:.1f} mm (typed {side * 1000:.1f}){'  CHECK --side-mm' if abs(implied - side) > 0.05 * side else ''}")
+        old["aruco_side_m"] = side
     if not found:
         print("no marker seen in enough frames")
         return 1
-    rows = {int(r[0]): r for r in old.get("overhead_markers", np.zeros((0, 13))).reshape(-1, 13)}
-    rows.update({m: np.r_[m, c.ravel()] for m, c in found.items()})
-    if len([m for m in rows if m in ANCHOR_IDS]) < 2:
-        print(f"only {[m for m in rows if m in ANCHOR_IDS]} of the anchors {ANCHOR_IDS} measured: the 335 needs two in view")
-    calib.save(args.out, overhead_markers=np.array([rows[m] for m in sorted(rows)]), aruco_side_m=side)
+    rows.update({m: np.r_[m, p] for m, p in found.items()})
+    for m in sorted(rows):
+        print(f"id {m} ({'base plate' if m in RIGID_IDS else 'cloth'}): {np.round(rows[m][1:], 4).tolist()}")
+    if all(i in rows for i in RIGID_IDS):
+        print(f"base markers {RIGID_IDS} spacing {np.linalg.norm(rows[RIGID_IDS[0]][1:] - rows[RIGID_IDS[1]][1:]) * 1000:.1f} mm")
+    else:
+        print(f"base-plate markers {RIGID_IDS} not both measured yet: the 335 needs them (look at them again)")
+    calib.save(args.out, overhead_markers=np.array([rows[m] for m in sorted(rows)]), aruco_side_m=old["aruco_side_m"])
     print(f"saved overhead_markers ids {sorted(rows)} -> {args.out}")
     return 0
 
@@ -338,6 +363,7 @@ def main(argv=None) -> int:
                     help="tapes: place the tapes stuck on the table with the 335, registered by the measured base tapes (read-only)")
     ap.add_argument("--look", default=LOOKS, help='tapes --backend ros: TCP points "x,y,z[,yaw];..." to look from')
     ap.add_argument("--side-mm", type=float, help="markers: the printed black square's side (mm)")
+    ap.add_argument("--from-overhead", action="store_true", help="markers: the cloth markers placed by the 335 from the base-plate ones (read-only)")
     args = ap.parse_args(argv)
     if args.camera == "markers":
         args.n = min(args.n, 10)
